@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Install Foil for the current user (no root needed): binary, launcher, icon.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --release --quiet
+install -Dm755 target/release/foil "$HOME/.local/bin/foil"
+install -Dm644 data/com.cpointlabs.Foil.desktop "$HOME/.local/share/applications/com.cpointlabs.Foil.desktop"
+install -Dm644 data/com.cpointlabs.Foil.svg "$HOME/.local/share/icons/hicolor/scalable/apps/com.cpointlabs.Foil.svg"
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+echo "Installed: $HOME/.local/bin/foil (launch 'Foil' from the app launcher)"

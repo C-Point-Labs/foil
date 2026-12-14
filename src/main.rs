@@ -1,0 +1,124 @@
+//! Foil: security at a glance for Omarchy.
+
+mod ai;
+mod icons;
+mod net;
+mod scan;
+mod status;
+mod theme;
+mod ui;
+
+const HELP: &str = "Foil: security at a glance for Omarchy
+
+Usage:
+  foil                 Open the dashboard
+  foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
+  foil --scan [PATH…]  Scan PATHs (default: Downloads, Documents, Desktop, autostart)
+                       and save the result for the dashboard (exit 1 if infected)
+  foil --version
+";
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => {
+            let code = ui::run();
+            if code == gtk::glib::ExitCode::SUCCESS {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+        Some("--self-check") => self_check(),
+        Some("--scan") => scan_cli(&args[1..]),
+        Some("--version") => {
+            println!("foil {}", env!("CARGO_PKG_VERSION"));
+            std::process::ExitCode::SUCCESS
+        }
+        Some("-h" | "--help") => {
+            print!("{HELP}");
+            std::process::ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprint!("foil: unknown option {other}\n\n{HELP}");
+            std::process::ExitCode::from(3)
+        }
+    }
+}
+
+/// Headless status report: used by the smoke test and handy in a terminal.
+fn self_check() -> std::process::ExitCode {
+    let (palette, theme_dir) = theme::load_active();
+    let engine = scan::detect_engine();
+    let snap = net::snapshot();
+    let report = scan::load_report();
+    let verdict = status::evaluate(
+        engine,
+        scan::signature_age(),
+        report.as_ref(),
+        &snap,
+        scan::now(),
+    );
+    println!("verdict:  {} ({:?})", verdict.headline, verdict.level);
+    for c in &verdict.checks {
+        println!("  [{:<4}] {}", c.level.css(), c.text);
+    }
+    println!(
+        "theme:    {} (accent {}, {})",
+        theme_dir
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "built-in default".into()),
+        palette.accent,
+        if palette.dark { "dark" } else { "light" }
+    );
+    println!("scanner:  {}", engine.map(|e| e.label()).unwrap_or("none"));
+    println!(
+        "network:  {} listening, {} open to the network, {} established",
+        snap.listening().count(),
+        snap.exposed().count(),
+        snap.established().count()
+    );
+    match ai::backend() {
+        Ok(ai::Backend::Api(src)) => {
+            println!("claude:   API ready ({}, model {})", src.label(), ai::MODEL)
+        }
+        Ok(ai::Backend::OmarchyAgent) => println!("claude:   via omarchy agent (no API key set)"),
+        Err(e) => println!("claude:   not configured: {e}"),
+    }
+    if verdict.level == status::Level::Ok {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::from(1)
+    }
+}
+
+fn scan_cli(paths: &[String]) -> std::process::ExitCode {
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let targets: Vec<std::path::PathBuf> = if paths.is_empty() {
+        scan::default_targets(&home)
+    } else {
+        paths.iter().map(std::path::PathBuf::from).collect()
+    };
+    let report = scan::run(&targets);
+    if let Err(e) = scan::save_report(&report) {
+        eprintln!("foil: could not save the result: {e}");
+    }
+    for f in &report.findings {
+        println!("FOUND  {}  {}", f.signature, f.path);
+    }
+    for e in &report.errors {
+        eprintln!("error  {e}");
+    }
+    println!(
+        "{:?} with {} in {:.1} s: {} finding(s)",
+        report.outcome,
+        report.engine,
+        report.duration_ms as f64 / 1000.0,
+        report.findings.len()
+    );
+    match report.outcome {
+        scan::Outcome::Clean => std::process::ExitCode::SUCCESS,
+        scan::Outcome::Infected => std::process::ExitCode::from(1),
+        scan::Outcome::Failed => std::process::ExitCode::from(2),
+    }
+}
