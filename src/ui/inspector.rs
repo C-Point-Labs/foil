@@ -938,7 +938,7 @@ fn check_why(c: &Check) -> String {
         Kind::OldScan => "scan to check your files again".into(),
         Kind::Threats | Kind::OpenPorts => "go through them one by one".into(),
         Kind::FirewallOff => "your network can reach what is open here".into(),
-        Kind::FirewallMissing => "ufw, Omarchy's firewall · under 1 MB".into(),
+        Kind::FirewallMissing => "ufw, Omarchy's firewall".into(),
         Kind::FirewallUnreadable => "Foil looks again by itself".into(),
         Kind::MapMissing | Kind::MapUnreadable => {
             format!("free city database · {} MB", crate::setup::MAP_MB)
