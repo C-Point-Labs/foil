@@ -1879,10 +1879,7 @@ mod tests {
         assert_eq!(shorten_middle("short.pdf", 60), "short.pdf");
         let s = shorten_middle("/home/me/Documents/a/very/long/folder/name/report.pdf", 20);
         assert_eq!(s.chars().count(), 20);
-        assert!(
-            s == "/home/me/…report.pdf",
-            "{s}"
-        );
+        assert!(s == "/home/me/…report.pdf", "{s}");
         assert_eq!(shorten_middle("evil\nname\u{1b}[2J", 60), "evil?name?[2J");
         assert_eq!(short_duration(75), "1 min 15 s");
         assert_eq!(short_duration(3700), "1 h 1 min");
