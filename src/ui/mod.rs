@@ -1063,7 +1063,7 @@ fn poll(app: &Rc<App>) {
         let rev = model::revision();
         let changed = rev != seen.get();
         seen.set(rev);
-        if shown && (running || changed || n % 4 == 0) {
+        if shown && (running || changed || n.is_multiple_of(4)) {
             app.reload();
         }
         glib::ControlFlow::Continue
