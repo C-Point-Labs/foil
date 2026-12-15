@@ -983,7 +983,7 @@ pub fn facts(snap: &crate::net::Snapshot) -> Vec<String> {
         match fw.status {
             Status::On => "on",
             Status::Off => "off",
-            Status::Missing => "ufw is not installed",
+            Status::Missing => "not installed",
             Status::Unreadable => "on or off, its rules are not readable",
         },
         match helper() {

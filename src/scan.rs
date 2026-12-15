@@ -646,7 +646,7 @@ impl Progress {
             }
         }
         if self.slow_scanner {
-            s.push_str(" [slow scanner: clamd is not running]");
+            s.push_str(" [slower scanner: the fast one is not running]");
         }
         s
     }
@@ -1955,7 +1955,7 @@ mod tests {
         m.set_engine(Engine::Standalone);
         let p = m.snapshot(0.1);
         assert!(p.slow_scanner && p.engine == Some("clamscan"));
-        assert!(p.line().contains("slow scanner"));
+        assert!(p.line().contains("slower scanner"));
     }
 
     #[test]

@@ -100,7 +100,14 @@ fn self_check() -> std::process::ExitCode {
         palette.accent,
         if palette.dark { "dark" } else { "light" }
     );
-    println!("scanner:  {}", engine.map(|e| e.label()).unwrap_or("none"));
+    println!(
+        "scanner:  {}",
+        match engine {
+            Some(scan::Engine::Daemon) => "ClamAV, the fast scanner",
+            Some(scan::Engine::Standalone) => "ClamAV, the slower scanner",
+            None => "none",
+        }
+    );
     println!(
         "network:  {} listening, {} open to the network, {} established",
         snap.listening().count(),
@@ -213,7 +220,11 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
     println!(
         "{:?} with {} in {:.1} s: {}{}, {} finding(s)",
         report.outcome,
-        report.engine,
+        match report.engine.as_str() {
+            "clamd" => "ClamAV's fast scanner",
+            "clamscan" => "ClamAV's slower scanner",
+            other => other,
+        },
         report.duration_ms as f64 / 1000.0,
         scan::files(total),
         match report.warnings.unchanged {

@@ -989,8 +989,8 @@ pub fn facts() -> Vec<String> {
     lock(&live.shared).counting.extend(missing.iter().cloned());
     live.count(missing);
     let m = live.model();
-    let mut out = vec![format!("verdict:  {}", m.verdict.text)];
-    out.push(match live.geo_db() {
+    // The verdict is printed above, check by check.
+    let mut out = vec![match live.geo_db() {
         Some(db) => format!(
             "geoip:    {} at {}",
             db.describe(),
@@ -1004,7 +1004,7 @@ pub fn facts() -> Vec<String> {
             },
             geo::db_path().display()
         ),
-    });
+    }];
     let held = crate::quarantine::Quarantine::default();
     out.push(format!(
         "quarantine: {} file(s) in {}",

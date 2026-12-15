@@ -174,7 +174,7 @@ pub fn lookup_credential(
         return Ok((Credential::Bearer(token), CredentialSource::AntCli));
     }
     Err(format!(
-        "No Claude API key was found. Put a key in {} (readable only by you) or in ANTHROPIC_API_KEY, or sign in with Anthropic's ant program.",
+        "No Claude API key was found. Put a key in {} (readable only by you) or in ANTHROPIC_API_KEY.",
         file.display()
     ))
 }
@@ -1679,7 +1679,7 @@ pub fn api_failure(status: u16, source: &CredentialSource) -> Failure {
     let other = "Or choose another agent under Settings.";
     match (status, source) {
         (401 | 403, CredentialSource::AntCli) => Failure::with_fix(
-            "Your Claude sign-in through Anthropic's ant program has expired or was refused.",
+            "Your Anthropic sign-in has expired or was refused.",
             &format!("Sign in again; Foil asks again when you come back. {other}"),
         )
         .signing_in(SignIn::Ant),

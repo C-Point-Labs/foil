@@ -323,7 +323,11 @@ pub fn scanner_check(engine: Option<Engine>) -> Check {
             Level::Bad,
             "No virus scanner is installed",
         ),
-        Some(Engine::Daemon) => Check::new(Kind::Scanner, Level::Ok, "ClamAV daemon running"),
+        Some(Engine::Daemon) => Check::new(
+            Kind::Scanner,
+            Level::Ok,
+            "ClamAV ready, with its fast scanner",
+        ),
         Some(Engine::Standalone) => Check::new(
             Kind::SlowScanner,
             Level::Ok,
