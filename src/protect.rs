@@ -24,9 +24,17 @@ pub enum Act {
     Unblock(Vec<Target>),
     UnblockAll,
     FirewallOn,
-    /// Stop every running copy of one of the user's own programs.
+    /// Stop one of the user's own programs: its processes that hold a
+    /// network connection or an open port right now.
     StopProgram {
         name: String,
+    },
+    /// Stop exactly these processes of one of the user's own programs
+    /// (the ones behind one port or connection). Each must still be that
+    /// program and still hold a network socket.
+    Stop {
+        name: String,
+        pids: Vec<u32>,
     },
 }
 
@@ -82,7 +90,7 @@ impl Protection {
 pub fn sample(act: &Act) -> Confirm {
     match (request(act), act) {
         (Some(r), _) => words(act, &firewall::sample(&r)),
-        (None, Act::StopProgram { name }) => stop_words(name, 1),
+        (None, Act::StopProgram { name } | Act::Stop { name, .. }) => stop_words(name, 1),
         (None, _) => Confirm::default(),
     }
 }
@@ -122,8 +130,18 @@ fn request(act: &Act) -> Option<Request> {
         Act::Unblock(targets) => Request::Remove(targets.clone()),
         Act::UnblockAll => Request::RemoveAll,
         Act::FirewallOn => Request::FirewallOn,
-        Act::StopProgram { .. } => return None,
+        Act::StopProgram { .. } | Act::Stop { .. } => return None,
     })
+}
+
+/// The program and the processes a stop is about (`None`: every process of
+/// it that holds a socket).
+fn stopping(act: &Act) -> Option<(&str, Option<&[u32]>)> {
+    match act {
+        Act::StopProgram { name } => Some((name, None)),
+        Act::Stop { name, pids } => Some((name, Some(pids))),
+        _ => None,
+    }
 }
 
 /// What `act` would do, or the sentence why Foil refuses it. Changes nothing.
@@ -131,16 +149,55 @@ pub fn confirm(act: &Act) -> Result<Confirm, String> {
     match request(act) {
         Some(r) => {
             let preview = firewall::preview(&r)?;
-            Ok(words(act, &preview))
+            let mut c = words(act, &preview);
+            if let Act::Block { targets, .. } = act
+                && containers(targets)
+            {
+                container_caveat(&mut c);
+            }
+            Ok(c)
         }
         None => {
-            let Act::StopProgram { name } = act else {
-                unreachable!()
-            };
-            let pids = running(Path::new("/proc"), name)?;
-            Ok(stop_words(name, pids.len()))
+            let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
+            let procs = running(Path::new("/proc"), name, pids, &holders(name))?;
+            Ok(stop_words(name, procs.len()))
         }
     }
+}
+
+/// One of these ports may be a container's, which a firewall rule on this
+/// computer does not close (Docker forwards it past ufw's input rules).
+fn containers(targets: &[Target]) -> bool {
+    let ports: Vec<(u16, firewall::Proto)> = targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::Port(n, p) => Some((*n, *p)),
+            Target::Address(_) => None,
+        })
+        .collect();
+    if ports.is_empty() {
+        return false;
+    }
+    let fw = firewall::read();
+    let snap = crate::net::snapshot();
+    snap.listening().any(|s| {
+        let proto = match s.proto {
+            crate::net::Proto::Tcp => firewall::Proto::Tcp,
+            crate::net::Proto::Udp => firewall::Proto::Udp,
+        };
+        ports.contains(&(s.local_port, proto)) && fw.container(s)
+    })
+}
+
+/// For a port that may be a container's: say what closing it does and does
+/// not do, instead of promising other computers are kept out.
+fn container_caveat(c: &mut Confirm) {
+    if let Some(first) = c.consequences.first_mut() {
+        *first = "This port may belong to a container. Docker lets other computers reach a container's port past this firewall rule, so they may still get in; Foil cannot promise they are kept out.".into();
+    }
+    c.question = c
+        .question
+        .replace(" to other computers?", "? It may belong to a container.");
 }
 
 /// Carry out `act`, blocking: for a firewall change the password prompt
@@ -152,10 +209,8 @@ pub fn perform(act: &Act) -> Result<Option<String>, String> {
             Ok((!notes.is_empty()).then(|| notes.join(" ")))
         }
         None => {
-            let Act::StopProgram { name } = act else {
-                unreachable!()
-            };
-            stop(name).map(|()| None)
+            let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
+            stop(name, pids).map(|()| None)
         }
     }
 }
@@ -170,7 +225,7 @@ pub fn done(act: &Act) -> String {
         Act::Unblock(targets) => format!("Removed the block on {}.", list(targets)),
         Act::UnblockAll => "Removed every block Foil added.".into(),
         Act::FirewallOn => "The firewall is on.".into(),
-        Act::StopProgram { name } => format!("Stopped {name}."),
+        Act::StopProgram { name } | Act::Stop { name, .. } => format!("Stopped {name}."),
     }
 }
 
@@ -238,9 +293,18 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
             let what = list(targets);
             c.question = format!("Block {what}?");
             c.confirm = "Block".into();
+            // `ss` closes TCP connections; other traffic that is already
+            // flowing (UDP: calls, QUIC) stops only when the helper can also
+            // make the firewall forget it (conntrack).
+            let all_cut =
+                !preview.cut.is_empty() && preview.cut.iter().all(|ip| preview.flows.contains(ip));
             c.consequences = vec![
                 format!("No program on this computer can reach {what} any more."),
-                "Connections that are open now are closed.".into(),
+                if all_cut {
+                    "Connections that are open now are closed.".into()
+                } else {
+                    "Open TCP connections (most web pages) are closed now. Other traffic that is already flowing, such as a call or a stream, may go on until it ends; new connections are blocked.".into()
+                },
                 lasts(*keep).into(),
             ];
             if targets.len() > 1 {
@@ -272,7 +336,7 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
                 "Programs on this computer keep working. Foil never turns the firewall off.".into(),
             ];
         }
-        Act::StopProgram { .. } => {}
+        Act::StopProgram { .. } | Act::Stop { .. } => {}
     }
     c.consequences.extend(preview.notes.iter().cloned());
     if preview.set_up && c.password {
@@ -305,69 +369,245 @@ fn stop_words(name: &str, copies: usize) -> Confirm {
     }
 }
 
-/// Programs the desktop itself stands on: stopping one ends the session.
+/// Programs the desktop itself stands on: stopping one ends the session,
+/// locks the user out of the screen or leaves them without a prompt. A
+/// trailing `*`: every name that starts so; around: every name with it.
 const SESSION: &[&str] = &[
     "systemd",
+    "(sd-pam)",
     "Hyprland",
+    "Xwayland",
     "dbus-broker",
     "dbus-daemon",
-    "dbus-broker-lau",
+    "dbus-broker-launch",
     "foil",
     "pipewire",
+    "pipewire-pulse",
     "wireplumber",
     "uwsm",
     "sddm",
     "login",
+    "xdg-desktop-portal*",
+    "xdg-document-portal",
+    "xdg-permission-store",
+    "gnome-keyring-daemon",
+    "hypridle",
+    "hyprlock",
+    "hyprpaper",
+    "waybar",
+    "mako",
+    "walker",
+    "elephant",
+    "swayosd-server",
+    "quickshell",
+    "qs",
+    "*polkit*",
+    "gpg-agent",
+    "ssh-agent",
 ];
 
-/// The user's own running processes with this name. Refuses names Foil
-/// cannot or should not stop.
-fn running(proc: &Path, name: &str) -> Result<Vec<u32>, String> {
+/// The kernel keeps 15 bytes of a program's name (`/proc/<pid>/comm`).
+fn comm(name: &str) -> &str {
+    let mut end = name.len().min(15);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// `name`, as the kernel shows it, is one of the desktop's own programs.
+fn session(name: &str) -> bool {
+    SESSION.iter().any(|entry| {
+        if let Some(part) = entry.strip_prefix('*').and_then(|e| e.strip_suffix('*')) {
+            name.to_ascii_lowercase().contains(part)
+        } else if let Some(prefix) = entry.strip_suffix('*') {
+            name.starts_with(comm(prefix))
+        } else {
+            name == *entry || name == comm(entry)
+        }
+    })
+}
+
+/// One process, as it was when Foil picked it: the start time tells it
+/// from a later process that got the same number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Proc {
+    pid: u32,
+    start: u64,
+}
+
+/// The name, state and start time (clock ticks after boot) of a process,
+/// from `/proc/<pid>/stat`. `None` when it is gone.
+fn stat(proc: &Path, pid: u32) -> Option<(String, char, u64)> {
+    let text = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?;
+    // "pid (name) S ppid …": the name may itself hold spaces and brackets.
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    let name = text.get(open + 1..close)?.to_string();
+    let rest: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
+    let state = rest.first()?.chars().next()?;
+    // Field 22 of the line; the first after the name is field 3.
+    let start = rest.get(19)?.parse().ok()?;
+    Some((name, state, start))
+}
+
+/// Still the same process, and not just a finished one waiting to be
+/// collected.
+fn alive(proc: &Path, p: Proc) -> bool {
+    stat(proc, p.pid)
+        .is_some_and(|(_, state, start)| start == p.start && state != 'Z' && state != 'X')
+}
+
+/// The processes of this program that hold a network socket now.
+fn holders(name: &str) -> Vec<u32> {
+    let snap = crate::net::snapshot_from(Path::new("/proc"));
+    let mut pids: Vec<u32> = snap
+        .sockets
+        .iter()
+        .filter(|s| s.process.as_deref() == Some(name))
+        .filter_map(|s| s.pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The user's own processes to stop: `pids` when given, else every one of
+/// `holders`; each still named `name`, still holding a socket (in
+/// `holders`), and not Foil itself. Refuses names Foil cannot or should not
+/// stop.
+fn running(
+    proc: &Path,
+    name: &str,
+    pids: Option<&[u32]>,
+    holders: &[u32],
+) -> Result<Vec<Proc>, String> {
     if name.is_empty() || name == "system" {
         return Err("This belongs to the system, not to you, so Foil cannot stop it.".into());
     }
-    if SESSION.contains(&name) {
+    if session(name) {
         return Err(format!(
             "{name} is part of the desktop itself. Stopping it would end your session."
         ));
     }
     let me = std::fs::metadata(proc.join("self")).map(|m| m.uid()).ok();
     let own = std::process::id();
-    let mut pids = Vec::new();
-    for entry in std::fs::read_dir(proc).into_iter().flatten().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+    let mut out: Vec<Proc> = Vec::new();
+    for &pid in pids.unwrap_or(holders) {
+        if pid <= 1 || pid == own || !holders.contains(&pid) {
             continue;
-        };
-        let mine = entry.metadata().map(|m| m.uid()).ok() == me;
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        if mine && pid != own && pid > 1 && comm.trim_end() == name {
-            pids.push(pid);
+        }
+        let mine = std::fs::metadata(proc.join(pid.to_string()))
+            .map(|m| m.uid())
+            .ok()
+            == me;
+        if let Some((n, state, start)) = stat(proc, pid)
+            && mine
+            && n == name
+            && state != 'Z'
+            && !out.iter().any(|p| p.pid == pid)
+        {
+            out.push(Proc { pid, start });
         }
     }
-    if pids.is_empty() {
+    if out.is_empty() {
         return Err(format!("{name} is not running as you any more."));
     }
-    pids.sort_unstable();
-    Ok(pids)
+    out.sort_unstable_by_key(|p| p.pid);
+    Ok(out)
 }
 
-fn stop(name: &str) -> Result<(), String> {
-    let pids = running(Path::new("/proc"), name)?;
-    let ok = Command::new("/usr/bin/kill")
-        .arg("-TERM")
-        .arg("--")
-        .args(pids.iter().map(u32::to_string))
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("Could not stop {name}."))
+/// What became of each process asked to stop.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Stopped {
+    /// Gone now (also those that were gone before the signal).
+    gone: Vec<u32>,
+    /// Still running after the wait.
+    running: Vec<u32>,
+    /// The signal could not be sent, and they still run.
+    refused: Vec<u32>,
+}
+
+/// Ask each process to stop (SIGTERM), checking right before that it is
+/// still the same one, then wait up to `wait` for them to go.
+fn signal(proc: &Path, procs: &[Proc], wait: std::time::Duration) -> Stopped {
+    let mut out = Stopped::default();
+    let mut sent = Vec::new();
+    for &p in procs {
+        if !alive(proc, p) {
+            // Exited, or the number now belongs to another process.
+            out.gone.push(p.pid);
+            continue;
+        }
+        let ok = Command::new("/usr/bin/kill")
+            .arg("-TERM")
+            .arg("--")
+            .arg(p.pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            sent.push(p);
+        } else if alive(proc, p) {
+            out.refused.push(p.pid);
+        } else {
+            out.gone.push(p.pid);
+        }
     }
+    let until = std::time::Instant::now() + wait;
+    while sent.iter().any(|p| alive(proc, *p)) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for p in sent {
+        if alive(proc, p) {
+            out.running.push(p.pid);
+        } else {
+            out.gone.push(p.pid);
+        }
+    }
+    out.gone.sort_unstable();
+    out
+}
+
+/// The outcome in plain words: `Ok` only when every process is gone.
+fn report(name: &str, s: &Stopped) -> Result<(), String> {
+    let list = |pids: &[u32]| {
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut said = Vec::new();
+    if !s.refused.is_empty() {
+        said.push(format!(
+            "Could not stop {name} (process {}).",
+            list(&s.refused)
+        ));
+    }
+    if !s.running.is_empty() {
+        said.push(format!(
+            "{name} (process {}) was asked to stop but is still running; it may need a moment to close, or close it in its own window.",
+            list(&s.running)
+        ));
+    }
+    if said.is_empty() {
+        return Ok(());
+    }
+    if !s.gone.is_empty() {
+        said.insert(0, format!("Stopped process {}.", list(&s.gone)));
+    }
+    Err(said.join(" "))
+}
+
+fn stop(name: &str, pids: Option<&[u32]>) -> Result<(), String> {
+    let proc = Path::new("/proc");
+    let procs = running(proc, name, pids, &holders(name))?;
+    report(
+        name,
+        &signal(proc, &procs, std::time::Duration::from_secs(3)),
+    )
 }
 
 #[cfg(test)]
@@ -384,6 +624,7 @@ mod tests {
         let p = Preview {
             commands: vec!["ufw prepend deny out to 203.0.113.7 comment foil:boot:x".into()],
             cut: vec!["203.0.113.7".into()],
+            flows: vec!["203.0.113.7".into()],
             notes: vec![],
             set_up: false,
         };
@@ -481,34 +722,224 @@ mod tests {
     }
 
     #[test]
-    fn only_the_users_own_ordinary_programs_can_be_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let put = |pid: &str, comm: &str| {
-            std::fs::create_dir_all(dir.path().join(pid)).unwrap();
-            std::fs::write(dir.path().join(pid).join("comm"), format!("{comm}\n")).unwrap();
+    fn without_conntrack_a_block_does_not_promise_every_connection_closes() {
+        let act = Act::Block {
+            targets: vec![ip("203.0.113.7")],
+            keep: true,
         };
-        put("self", "foil");
-        put("1", "lerd");
-        put("4242", "lerd");
-        put("4243", "lerd");
-        put("5000", "steam");
-        std::fs::create_dir_all(dir.path().join("not-a-pid")).unwrap();
-        assert_eq!(running(dir.path(), "lerd"), Ok(vec![4242, 4243]));
+        let tcp_only = Preview {
+            commands: vec!["a".into()],
+            cut: vec!["203.0.113.7".into()],
+            ..Preview::default()
+        };
+        let c = words(&act, &tcp_only);
         assert!(
-            running(dir.path(), "postgres")
+            !c.consequences
+                .iter()
+                .any(|s| s.starts_with("Connections that are open now are closed"))
+        );
+        assert!(c.consequences[1].contains("call or a stream"));
+        let all = Preview {
+            flows: vec!["203.0.113.7".into()],
+            ..tcp_only
+        };
+        assert_eq!(
+            words(&act, &all).consequences[1],
+            "Connections that are open now are closed."
+        );
+    }
+
+    #[test]
+    fn closing_a_container_port_promises_nothing_it_cannot_keep() {
+        let p = Preview {
+            commands: vec!["a".into()],
+            ..Preview::default()
+        };
+        let mut c = words(
+            &Act::Block {
+                targets: vec![Target::Port(8080, Proto::Tcp)],
+                keep: false,
+            },
+            &p,
+        );
+        container_caveat(&mut c);
+        assert_eq!(c.question, "Close port 8080? It may belong to a container.");
+        assert!(
+            !c.consequences
+                .iter()
+                .any(|s| s.contains("can no longer connect"))
+        );
+        assert!(c.consequences[0].contains("Docker"));
+    }
+
+    /// A fake /proc: `self`, and processes with a name and start time.
+    fn fake_proc(procs: &[(&str, &str, u64)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("self")).unwrap();
+        for (pid, name, start) in procs {
+            let d = dir.path().join(pid);
+            std::fs::create_dir_all(&d).unwrap();
+            // Fields 3 to 22, the name holding a space and a bracket.
+            let mut fields = vec!["S".to_string()];
+            fields.extend((4..22).map(|i| i.to_string()));
+            fields.push(start.to_string());
+            std::fs::write(
+                d.join("stat"),
+                format!("{pid} ({name}) {} 0 0\n", fields.join(" ")),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_stat_line_is_read_whatever_the_name_holds() {
+        let dir = fake_proc(&[("4242", "Web Content)", 987_654)]);
+        assert_eq!(
+            stat(dir.path(), 4242),
+            Some(("Web Content)".into(), 'S', 987_654))
+        );
+        assert_eq!(stat(dir.path(), 4243), None);
+    }
+
+    #[test]
+    fn only_the_processes_behind_the_socket_are_stopped() {
+        let dir = fake_proc(&[
+            ("1", "node", 1),
+            ("4242", "node", 100),
+            ("4243", "node", 200),
+            ("4244", "node", 300),
+            ("5000", "steam", 400),
+        ]);
+        let pids =
+            |r: Result<Vec<Proc>, String>| r.map(|v| v.iter().map(|p| p.pid).collect::<Vec<_>>());
+        // 4244 is a node process with no socket: never touched.
+        let holders = [1, 4242, 4243, 5000];
+        assert_eq!(
+            pids(running(dir.path(), "node", None, &holders)),
+            Ok(vec![4242, 4243])
+        );
+        // Named exactly: only that one, and only if it still holds a socket
+        // and is still that program.
+        assert_eq!(
+            running(dir.path(), "node", Some(&[4243]), &holders),
+            Ok(vec![Proc {
+                pid: 4243,
+                start: 200
+            }])
+        );
+        assert!(running(dir.path(), "node", Some(&[4244]), &holders).is_err());
+        assert!(running(dir.path(), "node", Some(&[5000]), &holders).is_err());
+        assert!(running(dir.path(), "node", Some(&[1]), &holders).is_err());
+        assert!(
+            running(dir.path(), "postgres", None, &holders)
                 .unwrap_err()
                 .contains("not running")
         );
         assert!(
-            running(dir.path(), "system")
+            running(dir.path(), "system", None, &holders)
                 .unwrap_err()
                 .contains("belongs to the system")
         );
-        assert!(
-            running(dir.path(), "Hyprland")
-                .unwrap_err()
-                .contains("end your session")
+    }
+
+    #[test]
+    fn the_desktops_own_programs_are_never_stopped() {
+        for name in [
+            "Hyprland",
+            "Xwayland",
+            "foil",
+            "systemd",
+            "xdg-desktop-por",
+            "gnome-keyring-d",
+            "hypridle",
+            "hyprlock",
+            "waybar",
+            "mako",
+            "walker",
+            "hyprpolkitagent",
+            "polkit-gnome-au",
+            "gpg-agent",
+            "ssh-agent",
+            "dbus-broker-lau",
+        ] {
+            assert!(session(name), "{name}");
+            assert!(
+                running(Path::new("/nonexistent"), name, None, &[2])
+                    .unwrap_err()
+                    .contains("end your session"),
+                "{name}"
+            );
+        }
+        for name in ["node", "python3", "lerd", "steam", "xdg-open", "makoctl"] {
+            assert!(!session(name), "{name}");
+        }
+        assert_eq!(comm("gnome-keyring-daemon"), "gnome-keyring-d");
+    }
+
+    fn sleeper() -> (std::process::Child, Proc) {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let (_, _, start) = stat(Path::new("/proc"), pid).unwrap();
+        (child, Proc { pid, start })
+    }
+
+    #[test]
+    fn stopping_a_process_that_already_went_is_not_a_failure() {
+        let proc = Path::new("/proc");
+        let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let (mut child, alive_one) = sleeper();
+        let s = signal(
+            proc,
+            &[Proc { pid, start: 1 }, alive_one],
+            std::time::Duration::from_secs(5),
         );
-        assert!(running(dir.path(), "foil").is_err());
+        child.wait().unwrap();
+        let mut both = vec![pid, alive_one.pid];
+        both.sort_unstable();
+        assert_eq!(
+            s,
+            Stopped {
+                gone: both,
+                ..Stopped::default()
+            }
+        );
+        assert_eq!(report("sleep", &s), Ok(()));
+    }
+
+    #[test]
+    fn a_number_now_used_by_another_process_is_not_signalled() {
+        let (mut child, p) = sleeper();
+        // Same number, another start: not the process Foil picked.
+        let s = signal(
+            Path::new("/proc"),
+            &[Proc {
+                start: p.start + 1,
+                ..p
+            }],
+            std::time::Duration::from_millis(10),
+        );
+        assert_eq!(s.gone, [p.pid]);
+        assert!(
+            alive(Path::new("/proc"), p),
+            "the other process was left alone"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn what_did_not_stop_is_said_per_process() {
+        let s = Stopped {
+            gone: vec![10],
+            running: vec![11],
+            refused: vec![12],
+        };
+        let said = report("node", &s).unwrap_err();
+        assert!(said.contains("Stopped process 10."));
+        assert!(said.contains("node (process 11) was asked to stop but is still running"));
+        assert!(said.contains("Could not stop node (process 12)."));
     }
 }

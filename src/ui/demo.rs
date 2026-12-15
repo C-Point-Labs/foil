@@ -292,7 +292,9 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 Act::Unblock(targets) => changes.retain(|c| !targets.contains(&c.target)),
                 Act::UnblockAll => changes.clear(),
                 Act::FirewallOn => m.protection.firewall = crate::firewall::Status::On,
-                Act::StopProgram { name } => m.open_ports.retain(|o| o.program != *name),
+                Act::StopProgram { name } | Act::Stop { name, .. } => {
+                    m.open_ports.retain(|o| o.program != *name)
+                }
             }
         }
     }
