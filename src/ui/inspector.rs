@@ -620,7 +620,14 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
             button: Some(("Flag again".into(), Cmd::Expect(g.keys.clone(), false))),
         })
         .collect();
+    // Old or missing signatures have a row of their own: not "checks out".
+    let signatures_row = m
+        .verdict
+        .checks
+        .iter()
+        .any(|c| matches!(c.kind, Kind::OldSignatures | Kind::NoSignatures));
     let scanner = match (&m.scanner, m.signature_age_secs) {
+        (Some(_), Some(_)) if signatures_row => "The scanner is running.".into(),
         (Some(_), Some(age)) => format!(
             "The scanner is running and its signatures are {} old.",
             long(age)
@@ -922,7 +929,7 @@ fn check_why(c: &Check) -> String {
             .unwrap_or("new viruses come out every day")
             .into(),
         Kind::SlowScanner => "scans work, but slowly".into(),
-        Kind::NoScan => "your files are not checked yet".into(),
+        Kind::NoScan => "files not checked yet".into(),
         Kind::ScanFailed => c
             .about
             .first()
@@ -934,7 +941,7 @@ fn check_why(c: &Check) -> String {
         Kind::FirewallMissing => "ufw, Omarchy's firewall · under 1 MB".into(),
         Kind::FirewallUnreadable => "Foil looks again by itself".into(),
         Kind::MapMissing | Kind::MapUnreadable => {
-            format!("city database: DB-IP, free · {} MB", crate::setup::MAP_MB)
+            format!("free city database · {} MB", crate::setup::MAP_MB)
         }
         Kind::MapOld => format!("a new one each month: DB-IP · {} MB", crate::setup::MAP_MB),
         Kind::Scanner | Kind::Signatures | Kind::Scan | Kind::Ports | Kind::Firewall => {
@@ -4321,7 +4328,7 @@ mod asker_tests {
         );
         let r = &o.setup[0];
         assert_eq!(r.target, Target::Check(Kind::MapMissing));
-        assert_eq!(r.sub, "city database: DB-IP, free · 125 MB");
+        assert_eq!(r.sub, "free city database · 125 MB");
         assert!(matches!(
             r.button,
             Some((_, Cmd::Do(Action::SetUp(SetupJob::Map))))

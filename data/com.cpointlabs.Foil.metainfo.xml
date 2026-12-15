@@ -15,6 +15,7 @@
       <li>Scans with ClamAV and moves threats to a quarantine you can undo</li>
       <li>Shows where connections go, looked up offline</li>
       <li>Blocks an address or closes a port with one click</li>
+      <li>Sets up the virus scanner, its signatures and the firewall from its window</li>
       <li>Asks an AI agent of your choice for a second opinion, sending only metadata</li>
     </ul>
   </description>
