@@ -7,7 +7,8 @@ use super::disc::has_threat;
 use super::text::{ago, clock, long, plural, short, thousands, took, total_files};
 use super::{App, Target};
 use crate::model::{Action, Folder, Model, ScanState, Subject};
-use gtk::prelude::*;
+use adw::prelude::*;
+use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -754,14 +755,6 @@ pub enum Page {
 /// What the inspector last drew: page, answer and notice, and focus.
 type Shown = (Page, Extra, Option<Target>);
 
-pub struct Inspector {
-    pub root: gtk::Box,
-    stack: gtk::Stack,
-    page: Cell<u32>,
-    shown: RefCell<Option<Shown>>,
-}
-
-/// A row button: a label that fills, and something quiet on the right.
 fn row_button(tall: bool) -> gtk::Button {
     let b = gtk::Button::new();
     b.add_css_class("foil-row");
@@ -774,26 +767,251 @@ fn row_button(tall: bool) -> gtk::Button {
     b
 }
 
+/// Streaming text is laid out at most this often.
+const RELAYOUT_US: i64 = 100_000;
+
+/// An answer update waiting for the next relayout slot.
+type Pending = Rc<RefCell<Option<(Rc<View>, Claude)>>>;
+
+/// The inspector: a fixed-width column (or slide-over panel). Its header and
+/// its actions are pinned; only the middle scrolls. Content never changes
+/// its width, and a growing answer updates in place instead of rebuilding.
+pub struct Inspector {
+    pub root: gtk::ScrolledWindow,
+    stack: gtk::Stack,
+    page: Cell<u32>,
+    view: RefCell<Option<Rc<View>>>,
+    shown: RefCell<Option<Shown>>,
+    /// The answer text waiting for its relayout slot.
+    pending: Pending,
+    last_text: Rc<Cell<i64>>,
+}
+
+/// One page as shown: header, scrolling middle (content, then Claude), footer.
+struct View {
+    id: String,
+    page: RefCell<Page>,
+    root: gtk::Box,
+    header: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    body: gtk::Box,
+    claude_slot: gtk::Box,
+    footer: gtk::Box,
+    footer_key: RefCell<Option<(Vec<Act>, Option<Notice>)>>,
+    claude: RefCell<Option<Claude>>,
+    answer: RefCell<Option<AnswerView>>,
+    rows: RefCell<Vec<(Target, gtk::Widget)>>,
+    /// Keep the end of the answer in view while the reader is at the end.
+    follow: Rc<Cell<bool>>,
+}
+
+/// Identity of a page: the same thing with new numbers updates in place.
+fn page_id(p: &Page) -> String {
+    match p {
+        Page::Overview(_) => "overview".into(),
+        Page::Detail(d) => format!("{}\u{1}{}\u{1}{}", d.kind, d.title, d.step.is_some()),
+    }
+}
+
+/// Fade a new widget in (one shared duration, see theme), unless motion is off.
+pub fn fade_in(w: &impl IsA<gtk::Widget>) {
+    w.add_css_class("foil-fade");
+    if !super::animations() {
+        return;
+    }
+    w.add_css_class("foil-enter");
+    let frames = Cell::new(0);
+    w.add_tick_callback(move |w, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        w.remove_css_class("foil-enter");
+        glib::ControlFlow::Break
+    });
+}
+
+fn clear(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+/// Claude's answer as blocks, updated in place as it grows: blocks that did
+/// not change stay, the last one grows, new ones fade in.
+struct AnswerView {
+    root: gtk::Box,
+    items: RefCell<Vec<(answer::Block, gtk::Widget, gtk::Label)>>,
+    /// "Claude is thinking…", until the first words.
+    thinking: RefCell<Option<gtk::Widget>>,
+}
+
+fn same_kind(a: &answer::Block, b: &answer::Block) -> bool {
+    use answer::Block::*;
+    match (a, b) {
+        (Verdict(x, _), Verdict(y, _)) => x == y,
+        (Text(_), Text(_)) | (Bullet(_), Bullet(_)) | (Code(_), Code(_)) => true,
+        _ => false,
+    }
+}
+
+fn verdict_markup(level: answer::Level, rest: &str) -> String {
+    if rest.is_empty() {
+        format!("<b>{}.</b>", level.label())
+    } else {
+        format!("<b>{}.</b> {rest}", level.label())
+    }
+}
+
+fn set_block(l: &gtk::Label, b: &answer::Block) {
+    match b {
+        answer::Block::Verdict(level, rest) => l.set_markup(&verdict_markup(*level, rest)),
+        answer::Block::Text(m) | answer::Block::Bullet(m) => l.set_markup(m),
+        answer::Block::Code(c) => l.set_text(c),
+    }
+}
+
+/// One command: a hairline row, monospace, wrapping, Copy at its end.
+fn code_row(code: &str) -> (gtk::Widget, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.add_css_class("foil-code");
+    let l = para(code, &["foil-mono", "foil-small"]);
+    l.set_selectable(true);
+    l.set_can_focus(false);
+    l.set_valign(gtk::Align::Center);
+    row.append(&l);
+    let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
+    copy.add_css_class("flat");
+    copy.add_css_class("foil-icon");
+    copy.set_valign(gtk::Align::Start);
+    copy.set_focus_on_click(false);
+    copy.set_can_focus(false);
+    copy.set_tooltip_text(Some("Copy"));
+    copy.set_cursor_from_name(Some("pointer"));
+    let src = l.clone();
+    copy.connect_clicked(move |b| {
+        b.clipboard().set_text(&src.text());
+        b.set_icon_name("object-select-symbolic");
+        b.set_tooltip_text(Some("Copied"));
+        let b = b.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+            b.set_icon_name("edit-copy-symbolic");
+            b.set_tooltip_text(Some("Copy"));
+        });
+    });
+    row.append(&copy);
+    (row.upcast(), l)
+}
+
+fn block_widget(b: &answer::Block) -> (gtk::Widget, gtk::Label) {
+    match b {
+        answer::Block::Verdict(level, _) => {
+            let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let (glyph, class) = level.glyph();
+            let g = label(glyph, &["foil-mark", class]);
+            g.set_valign(gtk::Align::Start);
+            h.append(&g);
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            h.append(&l);
+            (h.upcast(), l)
+        }
+        answer::Block::Text(_) => {
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            (l.clone().upcast(), l)
+        }
+        answer::Block::Bullet(_) => {
+            let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let dot = label("•", &["foil-muted"]);
+            dot.set_valign(gtk::Align::Start);
+            h.append(&dot);
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            h.append(&l);
+            (h.upcast(), l)
+        }
+        answer::Block::Code(c) => code_row(c),
+    }
+}
+
+impl AnswerView {
+    fn new() -> AnswerView {
+        AnswerView {
+            root: gtk::Box::new(gtk::Orientation::Vertical, 8),
+            items: RefCell::new(Vec::new()),
+            thinking: RefCell::new(None),
+        }
+    }
+
+    fn set(&self, blocks: Vec<answer::Block>) {
+        if !blocks.is_empty()
+            && let Some(t) = self.thinking.take()
+        {
+            self.root.remove(&t);
+        }
+        let mut items = self.items.borrow_mut();
+        let mut i = 0;
+        while i < items.len() && i < blocks.len() && items[i].0 == blocks[i] {
+            i += 1;
+        }
+        if i + 1 == items.len() && i < blocks.len() && same_kind(&items[i].0, &blocks[i]) {
+            set_block(&items[i].2, &blocks[i]);
+            items[i].0 = blocks[i].clone();
+            i += 1;
+        }
+        let cut = i.min(items.len());
+        for (_, w, _) in items.drain(cut..) {
+            self.root.remove(&w);
+        }
+        for b in &blocks[i.min(blocks.len())..] {
+            let (w, l) = block_widget(b);
+            fade_in(&w);
+            self.root.append(&w);
+            items.push((b.clone(), w, l));
+        }
+    }
+}
+
 impl Inspector {
     pub fn new(_app: &Rc<App>) -> Inspector {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        root.add_css_class("foil-inspector");
         let stack = gtk::Stack::new();
         stack.set_transition_type(if super::animations() {
             gtk::StackTransitionType::Crossfade
         } else {
             gtk::StackTransitionType::None
         });
-        stack.set_transition_duration(150);
-        stack.set_vhomogeneous(false);
+        stack.set_transition_duration(super::MOTION_MS);
+        stack.set_vexpand(true);
         stack.set_interpolate_size(false);
-        root.append(&stack);
+        // The content never sets the width: a long command wraps, it does
+        // not widen the column.
+        let root = gtk::ScrolledWindow::new();
+        root.add_css_class("foil-inspector");
+        root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        root.set_propagate_natural_width(false);
+        root.set_child(Some(&stack));
+        root.set_vexpand(true);
         Inspector {
             root,
             stack,
             page: Cell::new(0),
+            view: RefCell::new(None),
             shown: RefCell::new(None),
+            pending: Rc::new(RefCell::new(None)),
+            last_text: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// Fix the width: the app picks one per size class.
+    pub fn set_width(&self, w: i32) {
+        self.root.set_size_request(w, -1);
     }
 
     pub fn show(&self, app: &App, page: Page, focus: Option<&Target>, extra: Extra) {
@@ -801,47 +1019,147 @@ impl Inspector {
         if self.shown.borrow().as_ref() == Some(&key) {
             return;
         }
-        // Focus moves and answers update in place; content changes crossfade.
-        let same_content = self.shown.borrow().as_ref().is_some_and(|s| s.0 == page);
         self.shown.replace(Some(key));
-        let widget = match &page {
-            Page::Detail(d) => self.detail_page(app, d, &extra),
-            Page::Overview(o) => self.overview_page(app, o, focus, &extra),
-        };
-        if let Some(n) = &extra.notice {
-            widget.prepend(&self.notice(app, n));
-        }
-        let n = if same_content {
-            self.page.get()
-        } else {
-            self.page.get() + 1
-        };
-        self.page.set(n);
-        let name = format!("p{}", n % 2);
-        if let Some(old) = self.stack.child_by_name(&name) {
-            if same_content {
-                self.stack.remove(&old);
-                self.stack.add_named(&widget, Some(&name));
-                self.stack
-                    .set_visible_child_full(&name, gtk::StackTransitionType::None);
-                return;
+        let id = page_id(&page);
+        let current = self.view.borrow().clone().filter(|v| v.id == id);
+        let view = match current {
+            Some(v) => {
+                if *v.page.borrow() != page {
+                    // The same thing with new facts: refresh in place, keep
+                    // where the reader is.
+                    let adj = v.scroll.vadjustment();
+                    let at = adj.value();
+                    v.page.replace(page.clone());
+                    self.fill(app, &v, focus);
+                    adj.set_value(at);
+                }
+                v
             }
-            self.stack.remove(&old);
+            None => {
+                let v = self.build(app, page, focus);
+                let n = self.page.get() + 1;
+                self.page.set(n);
+                let name = format!("p{}", n % 2);
+                if let Some(old) = self.stack.child_by_name(&name) {
+                    self.stack.remove(&old);
+                }
+                self.stack.add_named(&v.root, Some(&name));
+                self.stack.set_visible_child_name(&name);
+                self.view.replace(Some(v.clone()));
+                v
+            }
+        };
+        for (t, w) in view.rows.borrow().iter() {
+            if focus == Some(t) {
+                w.add_css_class("focused");
+            } else {
+                w.remove_css_class("focused");
+            }
         }
-        self.stack.add_named(&widget, Some(&name));
-        self.stack.set_visible_child_name(&name);
+        self.claude(app, &view, extra.claude.clone());
+        self.footer(app, &view, extra.notice.clone());
     }
 
-    /// "Stopped scanning ~/Music · Undo": what just happened, where the
-    /// eye is.
-    fn notice(&self, app: &App, n: &Notice) -> gtk::Box {
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        b.add_css_class("foil-rows");
-        let t = para(&n.text, &["foil-notice", n.tone.class()]);
-        t.set_margin_bottom(6);
-        b.append(&t);
-        if let Some(cmd) = &n.undo {
-            b.append(&self.act_row(
+    fn build(&self, app: &App, page: Page, focus: Option<&Target>) -> Rc<View> {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        header.add_css_class("foil-insp-head");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let claude_slot = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        col.add_css_class("foil-insp-body");
+        col.append(&body);
+        col.append(&claude_slot);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_vexpand(true);
+        scroll.set_child(Some(&col));
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.add_css_class("foil-insp-foot");
+        root.append(&header);
+        root.append(&scroll);
+        root.append(&footer);
+        let view = Rc::new(View {
+            id: page_id(&page),
+            page: RefCell::new(page),
+            root,
+            header,
+            scroll,
+            body,
+            claude_slot,
+            footer,
+            footer_key: RefCell::new(None),
+            claude: RefCell::new(None),
+            answer: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
+            follow: Rc::new(Cell::new(false)),
+        });
+        // Follow the end only while the reader is at the end; never jump.
+        let adj = view.scroll.vadjustment();
+        let f = view.follow.clone();
+        adj.connect_value_changed(move |a| {
+            // Against the current end: a resize can move value and end at once.
+            f.set(a.value() + a.page_size() >= a.upper() - 24.0);
+        });
+        let f = view.follow.clone();
+        adj.connect_upper_notify(move |a| {
+            if f.get() {
+                to_end(a);
+            }
+        });
+        // The footer growing (Stop becomes the next steps) shortens the view.
+        let f = view.follow.clone();
+        adj.connect_page_size_notify(move |a| {
+            if f.get() {
+                to_end(a);
+            }
+        });
+        self.fill(app, &view, focus);
+        view
+    }
+
+    /// Header and the middle's own content, from the page.
+    fn fill(&self, app: &App, v: &View, focus: Option<&Target>) {
+        clear(&v.header);
+        clear(&v.body);
+        let before: Vec<Target> = v.rows.borrow_mut().drain(..).map(|r| r.0).collect();
+        let page = v.page.borrow().clone();
+        match &page {
+            Page::Detail(d) => self.detail_page(app, v, d),
+            Page::Overview(o) => self.overview_page(app, v, o, focus),
+        }
+        // Rows that just arrived (a list opened, a folder added back) fade in.
+        if !before.is_empty() {
+            for (t, w) in v.rows.borrow().iter() {
+                if !before.contains(t) {
+                    fade_in(w);
+                }
+            }
+        }
+    }
+
+    /// The pinned footer: what just happened (with Undo), then the actions.
+    fn footer(&self, app: &App, v: &View, notice: Option<Notice>) {
+        let acts = self.actions(v);
+        let key = (acts, notice);
+        if v.footer_key.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        clear(&v.footer);
+        let (acts, notice) = &key;
+        if let Some(n) = notice {
+            let t = para(&n.text, &["foil-notice", n.tone.class()]);
+            t.set_margin_bottom(6);
+            fade_in(&t);
+            v.footer.append(&t);
+        }
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.add_css_class("foil-rows");
+        if let Some(Notice {
+            undo: Some(cmd), ..
+        }) = notice
+        {
+            list.append(&self.act_row(
                 app,
                 &Act {
                     label: "Undo".into(),
@@ -851,113 +1169,48 @@ impl Inspector {
                 },
             ));
         }
-        b
-    }
-
-    /// Claude's answer, readable: verdict with the app's marker, bullets
-    /// with a hanging indent, commands in a box with Copy.
-    fn answer_view(&self, text: &str) -> gtk::Box {
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        for block in answer::parse(text) {
-            match block {
-                answer::Block::Verdict(level, rest) => {
-                    let (glyph, class) = level.glyph();
-                    let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-                    let g = label(glyph, &["foil-mark", class]);
-                    g.set_valign(gtk::Align::Start);
-                    h.append(&g);
-                    let l = para("", &[]);
-                    let rest = if rest.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {rest}")
-                    };
-                    l.set_markup(&format!("<b>{}.</b>{rest}", level.label()));
-                    l.set_selectable(true);
-                    l.set_can_focus(false);
-                    h.append(&l);
-                    b.append(&h);
-                }
-                answer::Block::Text(m) => {
-                    let l = para("", &[]);
-                    l.set_markup(&m);
-                    l.set_selectable(true);
-                    l.set_can_focus(false);
-                    b.append(&l);
-                }
-                answer::Block::Bullet(m) => {
-                    let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-                    let dot = label("•", &["foil-muted"]);
-                    dot.set_valign(gtk::Align::Start);
-                    h.append(&dot);
-                    let l = para("", &[]);
-                    l.set_markup(&m);
-                    l.set_selectable(true);
-                    l.set_can_focus(false);
-                    h.append(&l);
-                    b.append(&h);
-                }
-                answer::Block::Code(code) => {
-                    let boxed = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                    boxed.add_css_class("foil-code");
-                    let l = para(&code, &["foil-small"]);
-                    l.set_selectable(true);
-                    l.set_can_focus(false);
-                    l.set_margin_top(6);
-                    l.set_margin_bottom(6);
-                    l.set_margin_start(8);
-                    l.set_margin_end(8);
-                    boxed.append(&l);
-                    // Copy, and say so right where the click was.
-                    let copy = row_button(false);
-                    let cl = label("Copy", &["foil-muted"]);
-                    copy.set_child(Some(&cl));
-                    copy.set_tooltip_text(Some("Copy this command"));
-                    copy.connect_clicked(move |b| {
-                        b.clipboard().set_text(&code);
-                        cl.set_label("Copied");
-                    });
-                    boxed.append(&copy);
-                    b.append(&boxed);
-                }
-            }
+        for a in acts {
+            list.append(&self.act_row(app, a));
         }
-        b
+        v.footer
+            .set_visible(list.first_child().is_some() || notice.is_some());
+        v.footer.append(&list);
+        v.footer_key.replace(Some(key));
     }
 
-    /// The answer section: Claude's words (or that it is thinking, or why
-    /// it could not answer), then what to do next.
-    fn claude_section(&self, app: &App, c: &Claude, subject: &Subject, next: &[Act]) -> gtk::Box {
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        b.add_css_class("foil-answer");
-        b.append(&label("Claude", &["foil-muted", "foil-small"]));
+    /// The actions the page offers now, Claude's state included.
+    fn actions(&self, v: &View) -> Vec<Act> {
+        let page = v.page.borrow();
+        let claude = v.claude.borrow();
+        let (subject, own): (Option<Subject>, Vec<Act>) = match &*page {
+            Page::Detail(d) => (subject_of(d), d.actions.clone()),
+            Page::Overview(o) => {
+                let mut own = Vec::new();
+                if o.rows.len() > 1 {
+                    own.push(Act {
+                        label: format!("Review them one by one ({})", o.rows.len()),
+                        key: "r",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Review,
+                    });
+                }
+                (Some(Subject::Overview), own)
+            }
+        };
+        let (Some(c), Some(subject)) = (claude.as_ref(), subject) else {
+            return own;
+        };
+        let next: Vec<Act> = own
+            .into_iter()
+            .filter(|a| !matches!(a.cmd, Cmd::Do(Action::Explain(_))))
+            .collect();
         let ask = |label: &str| Act {
             label: label.into(),
             key: "a",
             tone: Tone::Plain,
             cmd: Cmd::Do(Action::Explain(subject.clone())),
         };
-        let mut rows: Vec<Act> = Vec::new();
-        match c {
-            Claude::Writing(t) if t.trim().is_empty() => {
-                b.append(&para("Claude is thinking…", &["foil-muted"]));
-            }
-            Claude::Writing(t) | Claude::Answered(t) => b.append(&self.answer_view(t)),
-            Claude::Failed { message, fix } => {
-                b.append(&para(message, &["foil-strong"]));
-                if let Some(fix) = fix {
-                    let f = self.answer_view(fix);
-                    f.add_css_class("foil-muted");
-                    b.append(&f);
-                }
-            }
-            Claude::Handed => {
-                b.append(&para(
-                    "Handed to Claude in a terminal: Foil has no Claude of its own on this machine.",
-                    &["foil-muted"],
-                ));
-            }
-        }
+        let mut rows = Vec::new();
         match c {
             Claude::Writing(_) => rows.push(Act {
                 label: "Stop".into(),
@@ -965,31 +1218,139 @@ impl Inspector {
                 tone: Tone::Plain,
                 cmd: Cmd::Do(Action::CancelExplain),
             }),
-            Claude::Failed { .. } => rows.push(ask("Try again")),
-            _ => {}
-        }
-        if !matches!(c, Claude::Writing(_)) {
-            rows.extend(next.iter().cloned());
-            if !matches!(c, Claude::Failed { .. }) {
+            Claude::Failed { .. } => {
+                rows.push(ask("Try again"));
+                rows.extend(next);
+            }
+            _ => {
+                rows.extend(next);
                 rows.push(ask("Ask again"));
             }
         }
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        list.add_css_class("foil-rows");
-        for a in &rows {
-            list.append(&self.act_row(app, a));
-        }
-        b.append(&list);
-        if !matches!(c, Claude::Failed { .. } | Claude::Handed) {
-            b.append(&para(
-                "Only the facts above were sent, never file contents.",
-                &["foil-muted", "foil-small"],
-            ));
-        }
-        b
+        rows
     }
 
-    /// A collapsed list in the overview: "Expected (3)", "Folders (6)".
+    /// Claude's part of the middle: reserved as soon as the question is
+    /// asked, filled in place as the answer grows.
+    fn claude(&self, _app: &App, v: &Rc<View>, c: Option<Claude>) {
+        fn kind(c: &Option<Claude>) -> u8 {
+            match c {
+                None => 0,
+                Some(Claude::Writing(t)) if t.trim().is_empty() => 1,
+                Some(Claude::Writing(_)) | Some(Claude::Answered(_)) => 2,
+                Some(Claude::Failed { .. }) => 3,
+                Some(Claude::Handed) => 4,
+            }
+        }
+        let old = v.claude.replace(c.clone());
+        if old == c {
+            return;
+        }
+        let (ko, kn) = (kind(&old), kind(&c));
+        let asking = matches!(c, Some(Claude::Writing(_)));
+        let was_asking = matches!(old, Some(Claude::Writing(_)));
+        if kn == 2 && ko == 2 || kn == 2 && ko == 1 && v.answer.borrow().is_some() {
+            self.answer_text(v, c.unwrap_or(Claude::Handed));
+            return;
+        }
+        clear(&v.claude_slot);
+        v.answer.replace(None);
+        v.claude_slot.set_size_request(-1, -1);
+        let Some(c) = c else { return };
+        let head = label(
+            if matches!(c, Claude::Failed { .. } | Claude::Handed) {
+                "Claude"
+            } else {
+                "Claude · only the facts above were sent, never file contents"
+            },
+            &["foil-muted", "foil-small"],
+        );
+        head.set_wrap(true);
+        head.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        head.set_max_width_chars(1);
+        head.set_hexpand(true);
+        v.claude_slot.append(&head);
+        match &c {
+            Claude::Writing(_) | Claude::Answered(_) => {
+                // Room for the answer from the start, so it fills a space
+                // instead of pushing one open.
+                v.claude_slot.set_size_request(-1, 160);
+                let a = AnswerView::new();
+                let thinking = para("Claude is thinking…", &["foil-muted"]);
+                a.root.append(&thinking);
+                a.thinking.replace(Some(thinking.upcast()));
+                v.claude_slot.append(&a.root);
+                v.answer.replace(Some(a));
+                if kn == 2 {
+                    self.answer_text(v, c.clone());
+                }
+            }
+            Claude::Failed { message, fix } => {
+                v.claude_slot.append(&para(message, &["foil-strong"]));
+                if let Some(fix) = fix {
+                    let a = AnswerView::new();
+                    a.root.add_css_class("foil-muted");
+                    a.set(answer::parse(fix));
+                    v.claude_slot.append(&a.root);
+                }
+            }
+            Claude::Handed => {
+                v.claude_slot.append(&para(
+                    "Handed to Claude in a terminal: Foil has no Claude of its own on this machine.",
+                    &["foil-muted"],
+                ));
+            }
+        }
+        fade_in(&v.claude_slot);
+        // A new question: bring its space into view, gently, and keep up.
+        if asking && !was_asking {
+            v.follow.set(true);
+            let adj = v.scroll.vadjustment();
+            let scroll = v.scroll.clone();
+            glib::idle_add_local_once(move || {
+                let to = adj.upper() - adj.page_size();
+                if to <= adj.value() {
+                    return;
+                }
+                if super::animations() {
+                    let a2 = adj.clone();
+                    let target = adw::CallbackAnimationTarget::new(move |x| a2.set_value(x));
+                    let anim = adw::TimedAnimation::new(&scroll, adj.value(), to, 250, target);
+                    anim.set_easing(adw::Easing::EaseOutCubic);
+                    anim.play();
+                } else {
+                    adj.set_value(to);
+                }
+            });
+        }
+    }
+
+    /// New answer text: whole words, at most ten relayouts a second.
+    fn answer_text(&self, v: &Rc<View>, c: Claude) {
+        let now = super::now_us();
+        let wait = self.last_text.get() + RELAYOUT_US - now;
+        let first = self.pending.replace(Some((v.clone(), c))).is_none();
+        if wait > 0 && super::animations() {
+            if first {
+                let (pending, last) = (self.pending.clone(), self.last_text.clone());
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_micros(wait as u64),
+                    move || {
+                        if let Some((v, c)) = pending.take() {
+                            last.set(super::now_us());
+                            apply_answer(&v, &c);
+                        }
+                    },
+                );
+            }
+            return;
+        }
+        if let Some((v, c)) = self.pending.take() {
+            self.last_text.set(now);
+            apply_answer(&v, &c);
+        }
+    }
+
     fn fold(&self, app: &App, title: &str, open: bool, tip: &str, toggle: Cmd) -> gtk::Button {
         let head = row_button(false);
         let h = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1067,38 +1428,20 @@ impl Inspector {
         pair.upcast()
     }
 
-    fn overview_page(
-        &self,
-        app: &App,
-        o: &Overview,
-        focus: Option<&Target>,
-        extra: &Extra,
-    ) -> gtk::Box {
-        let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    fn overview_page(&self, app: &App, v: &View, o: &Overview, focus: Option<&Target>) {
         let title = para(&o.title, &["foil-h2"]);
         title.set_accessible_role(gtk::AccessibleRole::Heading);
-        page.append(&title);
+        v.header.append(&title);
+        let page = &v.body;
         page.append(&para(&o.text, &["foil-muted"]));
-        // Asked about everything: the answer right under the summary.
-        if let Some(c) = &extra.claude {
-            page.append(&self.claude_section(app, c, &Subject::Overview, &[]));
-        }
+        let mut rows_out = Vec::new();
         if !o.rows.is_empty() {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
             rows.add_css_class("foil-rows");
-            if o.rows.len() > 1 {
-                rows.append(&self.act_row(
-                    app,
-                    &Act {
-                        label: format!("Review them one by one ({})", o.rows.len()),
-                        key: "r",
-                        tone: Tone::Plain,
-                        cmd: Cmd::Review,
-                    },
-                ));
-            }
             for r in &o.rows {
-                rows.append(&self.item_row(app, r, focus));
+                let w = self.item_row(app, r, focus);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
             }
             page.append(&rows);
         }
@@ -1114,7 +1457,9 @@ impl Inspector {
             ));
             if o.expanded {
                 for r in &o.expected {
-                    rows.append(&self.item_row(app, r, focus));
+                    let w = self.item_row(app, r, focus);
+                    rows_out.push((r.target.clone(), w.clone()));
+                    rows.append(&w);
                 }
             }
             page.append(&rows);
@@ -1130,7 +1475,9 @@ impl Inspector {
         ));
         if o.folders_open {
             for r in &o.folders {
-                rows.append(&self.item_row(app, r, focus));
+                let w = self.item_row(app, r, focus);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
             }
             rows.append(&self.act_row(
                 app,
@@ -1158,7 +1505,7 @@ impl Inspector {
             "Click a place on the globe, a slice of the disc or a moment on the timeline. Press ? for keys.",
             &["foil-muted", "foil-small"],
         ));
-        page
+        v.rows.replace(rows_out);
     }
 
     fn act_row(&self, app: &App, a: &Act) -> gtk::Button {
@@ -1190,8 +1537,7 @@ impl Inspector {
         b
     }
 
-    fn detail_page(&self, app: &App, d: &Detail, extra: &Extra) -> gtk::Box {
-        let page = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    fn detail_page(&self, app: &App, v: &View, d: &Detail) {
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let back = button(
             if d.step.is_some() {
@@ -1217,7 +1563,7 @@ impl Inspector {
             l.set_xalign(1.0);
             top.append(&l);
         }
-        page.append(&top);
+        v.header.append(&top);
 
         let head = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let kind = label(&d.kind, &["foil-small"]);
@@ -1230,46 +1576,50 @@ impl Inspector {
         let title = para(&d.title, &["foil-title"]);
         title.set_accessible_role(gtk::AccessibleRole::Heading);
         head.append(&title);
-        page.append(&head);
+        v.header.append(&head);
+
+        let page = &v.body;
         page.append(&para(&d.text, &["foil-strong"]));
         if let Some(n) = &d.note {
             page.append(&para(n, &["foil-muted"]));
         }
-
         if !d.facts.is_empty() {
             let facts = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            for (k, v) in &d.facts {
+            for (k, val) in &d.facts {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
                 row.set_homogeneous(true);
                 row.append(&para(k, &["foil-muted", "foil-small"]));
-                let v = para(v, &["foil-small", "foil-tnum"]);
-                v.set_xalign(1.0);
-                v.set_justify(gtk::Justification::Right);
-                row.append(&v);
+                let val = para(val, &["foil-small", "foil-tnum"]);
+                val.set_xalign(1.0);
+                val.set_justify(gtk::Justification::Right);
+                row.append(&val);
                 facts.append(&row);
             }
             page.append(&facts);
         }
+    }
+}
 
-        // With an answer, the answer comes first and the choices follow it.
-        let subject = subject_of(d);
-        if let (Some(c), Some(subject)) = (&extra.claude, &subject) {
-            let next: Vec<Act> = d
-                .actions
-                .iter()
-                .filter(|a| !matches!(a.cmd, Cmd::Do(Action::Explain(_))))
-                .cloned()
-                .collect();
-            page.append(&self.claude_section(app, c, subject, &next));
-            return page;
+/// Scroll to the end, right after the layout pass that moved it (a value
+/// set during the viewport's own allocation is not drawn).
+fn to_end(a: &gtk::Adjustment) {
+    let a = a.clone();
+    glib::idle_add_local_once(move || a.set_value(a.upper() - a.page_size()));
+}
+
+/// Show the answer as far as it is settled.
+fn apply_answer(v: &View, c: &Claude) {
+    let (text, done) = match c {
+        Claude::Writing(t) => (t.as_str(), false),
+        Claude::Answered(t) => (t.as_str(), true),
+        _ => return,
+    };
+    if let Some(a) = v.answer.borrow().as_ref() {
+        let shown = answer::settled(text, done);
+        if shown.trim().is_empty() && !done {
+            return;
         }
-        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        rows.add_css_class("foil-rows");
-        for a in &d.actions {
-            rows.append(&self.act_row(app, a));
-        }
-        page.append(&rows);
-        page
+        a.set(answer::parse(shown));
     }
 }
 

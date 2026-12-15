@@ -49,18 +49,40 @@ fn bare(line: &str) -> &str {
         .trim()
 }
 
-fn verdict(line: &str) -> Option<(Level, String)> {
-    let b = bare(line);
+/// "Verdict: Safe." and "**Verdict:** Safe" both start with the verdict.
+fn unlabel(b: &str) -> &str {
     let lower = b.to_lowercase();
-    for (word, level) in [
-        ("worth a look", Level::Look),
-        ("act now", Level::Act),
-        ("safe", Level::Safe),
-    ] {
+    if lower.starts_with("verdict") {
+        b["verdict".len()..]
+            .trim_start_matches(|c: char| {
+                c == ':' || c == '*' || c == '_' || c == ' ' || c == '—' || c == '-'
+            })
+            .trim_start()
+    } else {
+        b
+    }
+}
+
+const WORDS: [(&str, Level); 3] = [
+    ("worth a look", Level::Look),
+    ("act now", Level::Act),
+    ("safe", Level::Safe),
+];
+
+fn verdict(line: &str) -> Option<(Level, String)> {
+    let b = unlabel(bare(line));
+    let lower = b.to_lowercase();
+    for (word, level) in WORDS {
         if lower.starts_with(word) {
             let rest = b[word.len()..]
                 .trim_start_matches(|c: char| {
-                    c == '.' || c == ':' || c == '*' || c == '!' || c == '—' || c == '-'
+                    c == '.'
+                        || c == ':'
+                        || c == '*'
+                        || c == '!'
+                        || c == '—'
+                        || c == '-'
+                        || c.is_whitespace()
                 })
                 .trim();
             return Some((level, inline(rest)));
@@ -134,8 +156,36 @@ fn bullet(line: &str) -> Option<&str> {
     None
 }
 
+/// What of a still-growing answer to show: whole words only, and nothing
+/// of the first line until it is clear whether it holds the verdict (so
+/// the marker never appears late or flips).
+pub fn settled(text: &str, done: bool) -> &str {
+    if done {
+        return text;
+    }
+    let text = match text.rfind(char::is_whitespace) {
+        Some(i) => &text[..i],
+        None => "",
+    };
+    let start = text.len() - text.trim_start().len();
+    let first_end = text[start..].find('\n').map(|i| start + i);
+    if first_end.is_none() {
+        let b = unlabel(bare(&text[start..])).to_lowercase();
+        let open = b.is_empty()
+            || "verdict".starts_with(b.trim_end_matches(':'))
+            || WORDS
+                .iter()
+                .any(|(w, _)| w.starts_with(&b) || b.len() <= w.len() + 1 && b.starts_with(w));
+        if open {
+            return "";
+        }
+    }
+    text
+}
+
 pub fn parse(text: &str) -> Vec<Block> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut fence: Option<Vec<&str>> = None;
     let mut first = true;
     for line in text.lines() {
@@ -184,6 +234,11 @@ pub fn parse(text: &str) -> Vec<Block> {
     {
         out.push(Block::Code(lines.join("\n")));
     }
+    // A command shows once, however often the answer mentions it.
+    out.retain(|b| match b {
+        Block::Code(c) => seen.insert(c.trim().to_string()),
+        _ => true,
+    });
     out
 }
 
@@ -226,6 +281,37 @@ mod tests {
             parse(full)[0],
             Block::Verdict(Level::Safe, "A test file.".into())
         );
+    }
+
+    #[test]
+    fn verdict_label_and_holding_back() {
+        assert_eq!(
+            parse("Verdict: Safe. Nothing odd.")[0],
+            Block::Verdict(Level::Safe, "Nothing odd.".into())
+        );
+        assert_eq!(
+            parse("**Verdict:** Worth a look — sshd")[0],
+            Block::Verdict(Level::Look, "sshd".into())
+        );
+        // Growing: nothing until the verdict word is whole, then it stays.
+        let full = "Verdict: Worth a look. sshd is open to the network.";
+        let mut seen = None;
+        for end in (0..=full.len()).filter(|i| full.is_char_boundary(*i)) {
+            let shown = parse(settled(&full[..end], false));
+            if let Some(b) = shown.first() {
+                assert!(matches!(b, Block::Verdict(Level::Look, _)), "{end}: {b:?}");
+                seen = Some(end);
+            }
+        }
+        assert!(seen.is_some());
+        // Words only, never half of one.
+        assert_eq!(settled("Safe. A test fi", false), "Safe. A test");
+    }
+
+    #[test]
+    fn commands_show_once() {
+        let b = parse("Run `sudo systemctl stop sshd` now.\n```\nsudo systemctl stop sshd\n```");
+        assert_eq!(b.iter().filter(|b| matches!(b, Block::Code(_))).count(), 1);
     }
 
     #[test]

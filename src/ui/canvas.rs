@@ -60,6 +60,11 @@ impl Out {
 /// What a drawn view must provide.
 pub trait Painter {
     fn height_for(&self, width: i32) -> i32;
+    /// When the drawings fill the window: a fixed height for this view, or
+    /// None to take whatever room there is.
+    fn fit_height(&self) -> Option<i32> {
+        None
+    }
     /// Draw, and return the hit regions in priority order.
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out);
     /// Drag on empty space (globe rotation). Returns true when handled.
@@ -93,6 +98,9 @@ mod imp {
         pub hits: RefCell<Vec<(Target, Shape)>>,
         /// The height last asked for, to notice when the content needs another.
         pub asked: std::cell::Cell<(i32, i32)>,
+        /// Fill the room the window gives, instead of asking for a height
+        /// from the content (so content never moves the layout).
+        pub fit: std::cell::Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -117,6 +125,10 @@ mod imp {
             let Some(p) = painter.as_ref() else {
                 return (200, 200, -1, -1);
             };
+            if self.fit.get() {
+                let h = p.fit_height().unwrap_or(FIT_MIN);
+                return (h, h, -1, -1);
+            }
             if for_size < 0 {
                 // Without a width the minimum is the height at the minimum
                 // width, so it never exceeds any height-for-width answer.
@@ -159,7 +171,7 @@ mod imp {
             *self.hits.borrow_mut() = out.hits;
             // Label sizes or counts changed what this view needs: measure again.
             let (fw, fh) = self.asked.get();
-            if fw > 0 && painter.height_for(fw) != fh {
+            if !self.fit.get() && fw > 0 && painter.height_for(fw) != fh {
                 obj.queue_resize();
             }
         }
@@ -172,7 +184,25 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
+/// The least a drawing that fills the window gets.
+const FIT_MIN: i32 = 160;
+
 impl Canvas {
+    /// Fill the window's room (side by side) or keep the content's height
+    /// (stacked, in a scrolling area).
+    pub fn set_fit(&self, fit: bool) {
+        let fixed = self
+            .imp()
+            .painter
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.fit_height())
+            .is_some();
+        self.imp().fit.set(fit);
+        self.set_vexpand(fit && !fixed);
+        self.queue_resize();
+    }
+
     pub fn new(app: &Rc<App>, painter: Rc<dyn Painter>, label: &str) -> Canvas {
         let c: Canvas = glib::Object::new();
         c.imp().painter.replace(Some(painter.clone()));

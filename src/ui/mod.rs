@@ -9,6 +9,7 @@ mod attention;
 mod canvas;
 mod demo;
 mod disc;
+mod fit;
 mod globe;
 mod inspector;
 mod labels;
@@ -30,7 +31,9 @@ use std::time::Duration;
 
 const APP_ID: &str = "com.cpointlabs.Foil";
 /// Selection crossfade, and how long a new arc takes to draw in.
-const FADE_US: i64 = 150_000;
+const FADE_US: i64 = MOTION_MS as i64 * 1000;
+/// The one duration every transition in the window uses.
+pub const MOTION_MS: u32 = 120;
 const ARC_US: i64 = 700_000;
 
 /// Something drawn that can be selected. Keys are stable across refreshes.
@@ -51,6 +54,8 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// The inspector is a wider column on the right.
+    Huge,
     /// The inspector is a column on the right.
     Wide,
     /// Globe and disc side by side; the inspector slides in over them.
@@ -122,9 +127,9 @@ struct Widgets {
     scan_btn: gtk::Button,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
-    net_summary: gtk::Label,
-    files_summary: gtk::Label,
-    time_summary: gtk::Label,
+    net_summary: fit::Facts,
+    files_summary: fit::Facts,
+    time_summary: fit::Facts,
     unplaced: gtk::FlowBox,
     canvases: Vec<Canvas>,
     inspector: inspector::Inspector,
@@ -140,7 +145,18 @@ struct Widgets {
 }
 
 pub fn run() -> glib::ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    // A test window (offscreen, or the smoke run) must not hand itself to a
+    // Foil the owner has open.
+    let standalone = std::env::var_os("FOIL_SMOKE_MS").is_some()
+        || std::env::var_os("FOIL_STANDALONE").is_some();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(if standalone {
+            gio::ApplicationFlags::NON_UNIQUE
+        } else {
+            gio::ApplicationFlags::empty()
+        })
+        .build();
     app.connect_activate(|gapp| {
         if let Some(w) = gapp.active_window() {
             w.present();
@@ -687,6 +703,15 @@ impl App {
         }
     }
 
+    /// `u` during a review: take back the last decision, as `?` promises,
+    /// not only once the review has ended.
+    fn undo_review(&self) {
+        let can = self.triage.borrow().as_ref().is_some_and(|t| t.can_undo());
+        if can {
+            self.run(Cmd::Undo);
+        }
+    }
+
     /// Mark every key of one program as expected, or flag it again.
     fn set_expected(&self, keys: &[String], on: bool) {
         for k in keys {
@@ -866,10 +891,11 @@ impl App {
     }
 
     fn sliding(&self) -> bool {
-        self.w
-            .borrow()
-            .as_ref()
-            .is_some_and(|w| w.mode.get().is_some_and(|m| m != Mode::Wide))
+        self.w.borrow().as_ref().is_some_and(|w| {
+            w.mode
+                .get()
+                .is_some_and(|m| !matches!(m, Mode::Wide | Mode::Huge))
+        })
     }
 
     fn toggle_expected_list(&self) {
@@ -911,7 +937,11 @@ impl App {
         w.mark.set_label(glyph);
         w.mark.set_css_classes(&["foil-mark", class]);
         let pieces = attention::verdict(&m);
-        w.verdict.set_markup(&verdict_markup(&pieces));
+        let markup = verdict_markup(&pieces);
+        if w.verdict.label() != markup {
+            w.verdict.set_markup(&markup);
+            inspector::fade_in(&w.verdict);
+        }
         w.verdict.set_tooltip_text(Some(&format!(
             "{}. Click to see what needs attention; click a name to see that one.",
             attention::plain(&pieces)
@@ -975,7 +1005,10 @@ impl App {
                 .filter(|_| self.focus_visible.get()),
             extra,
         );
-        let slide = w.mode.get().is_some_and(|m| m != Mode::Wide);
+        let slide = w
+            .mode
+            .get()
+            .is_some_and(|m| !matches!(m, Mode::Wide | Mode::Huge));
         show_drawer(&w.drawer, slide && self.drawer.get());
         for c in &w.canvases {
             c.queue_resize();
@@ -1002,6 +1035,29 @@ impl App {
         self.queue_draw();
     }
 
+    /// Lay out again everything a size class change touches.
+    fn requeue(&self) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        let widgets: [&gtk::Widget; 9] = [
+            w.top_bar.upcast_ref(),
+            w.top.upcast_ref(),
+            w.tools.upcast_ref(),
+            w.row.upcast_ref(),
+            w.scroll.upcast_ref(),
+            w.main.upcast_ref(),
+            w.time_panel.upcast_ref(),
+            w.drawer.upcast_ref(),
+            w.inspector.root.upcast_ref(),
+        ];
+        for x in widgets
+            .into_iter()
+            .chain(w.canvases.iter().map(|c| c.upcast_ref()))
+        {
+            x.queue_resize();
+        }
+    }
+
     fn relayout(&self, mode: Mode) {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
@@ -1016,10 +1072,26 @@ impl App {
         }
         if narrow {
             w.top_bar.append(&w.tools);
-            w.tools.set_margin_start(61);
+            // Under the verdict's words; at the smallest size from the edge,
+            // so the row never needs more than the window has.
+            w.tools
+                .set_margin_start(if mode == Mode::Tiny { 0 } else { 61 });
         } else {
             w.top.append(&w.tools);
             w.tools.set_margin_start(0);
+        }
+        // At the smallest size the top bar's key hints give way (? lists them).
+        for b in [
+            w.review.upcast_ref::<gtk::Widget>(),
+            w.scan_btn.upcast_ref(),
+        ] {
+            let mut c = b.first_child().and_then(|inner| inner.first_child());
+            while let Some(x) = c {
+                if x.has_css_class("foil-key") {
+                    x.set_visible(mode != Mode::Tiny);
+                }
+                c = x.next_sibling();
+            }
         }
         let insp = w.inspector.root.clone();
         if let Some(parent) = insp.parent().and_downcast::<gtk::Box>() {
@@ -1027,27 +1099,44 @@ impl App {
         }
         insp.remove_css_class("rule-left");
         insp.remove_css_class("rule-top");
-        if mode == Mode::Wide {
+        // One width per size class; the content never changes it.
+        if matches!(mode, Mode::Wide | Mode::Huge) {
             w.main.append(&insp);
             insp.add_css_class("rule-left");
-            insp.set_size_request(336, -1);
+            w.inspector
+                .set_width(if mode == Mode::Huge { 440 } else { 400 });
             insp.set_hexpand(false);
             show_drawer(&w.drawer, false);
         } else {
             // Over the drawings, on the right, where the eye already is.
             w.drawer_box.append(&insp);
-            insp.set_size_request(-1, -1);
-            insp.set_hexpand(true);
             let tiny = mode == Mode::Tiny;
+            w.inspector.set_width(match mode {
+                Mode::Tiny => -1,
+                Mode::Narrow => 380,
+                _ => 400,
+            });
+            insp.set_hexpand(tiny);
             w.drawer.set_halign(if tiny {
                 gtk::Align::Fill
             } else {
                 gtk::Align::End
             });
-            w.drawer_box
-                .set_size_request(if tiny { -1 } else { 380 }, -1);
             show_drawer(&w.drawer, self.drawer.get());
         }
+        // Side by side, the drawings fill the window and do not scroll;
+        // stacked, they keep their size and the area scrolls.
+        let stacked = matches!(mode, Mode::Narrow | Mode::Tiny);
+        w.scroll.set_vscrollbar_policy(if stacked {
+            gtk::PolicyType::Automatic
+        } else {
+            gtk::PolicyType::Never
+        });
+        for c in &w.canvases {
+            c.set_fit(!stacked);
+        }
+        w.row.set_vexpand(!stacked);
+        w.time_panel.set_vexpand(stacked);
         let narrow = matches!(mode, Mode::Narrow | Mode::Tiny);
         w.row.set_orientation(if narrow {
             gtk::Orientation::Vertical
@@ -1094,13 +1183,11 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
     l
 }
 
-fn panel_header(title: &str) -> (gtk::Box, gtk::Label) {
+fn panel_header(title: &str) -> (gtk::Box, fit::Facts) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.append(&label(title, &["foil-strong", "foil-bold"]));
-    let summary = label("", &["foil-muted", "foil-tnum"]);
-    summary.set_hexpand(true);
-    summary.set_xalign(1.0);
-    summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    // Facts give way whole, last first, when the panel is narrow.
+    let summary = fit::Facts::new(&["foil-muted", "foil-tnum"]);
     row.append(&summary);
     (row, summary)
 }
@@ -1118,6 +1205,10 @@ fn build(gapp: &adw::Application) -> Rc<App> {
     let variant = std::env::var("FOIL_DEMO")
         .ok()
         .filter(|v| !v.is_empty() && v != "0");
+    build_with(gapp, variant)
+}
+
+fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let demo = variant.is_some();
     let model = match &variant {
         Some(v) => demo::model(v),
@@ -1180,6 +1271,13 @@ fn build(gapp: &adw::Application) -> Rc<App> {
         .and_then(|(a, b)| a.zip(b))
     {
         window.set_default_size(w, h);
+        // Offscreen displays may start smaller than asked: ask again once
+        // the display knows its size.
+        let win = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(800), move || {
+            win.set_default_size(w, h);
+            win.queue_resize();
+        });
     }
 
     // Top bar: icon, verdict, scan.
@@ -1355,30 +1453,29 @@ fn build(gapp: &adw::Application) -> Rc<App> {
     left.append(&time_panel);
 
     let inspector = inspector::Inspector::new(&app);
-    let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    main.append(&left);
-
+    // The window's tracks: drawings (scrolling only when stacked), and the
+    // inspector column beside them in the wide layouts.
     let scroll = gtk::ScrolledWindow::new();
     scroll.add_css_class("foil-page");
     scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
     scroll.set_vexpand(true);
-    scroll.set_child(Some(&main));
+    scroll.set_hexpand(true);
+    scroll.set_child(Some(&left));
+    let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    main.append(&scroll);
 
     // The inspector slides in over the content when it is not a column.
     let drawer_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let drawer_scroll = gtk::ScrolledWindow::new();
-    drawer_scroll.add_css_class("foil-drawer");
-    drawer_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-    drawer_scroll.set_child(Some(&drawer_box));
+    drawer_box.add_css_class("foil-drawer");
     let drawer = gtk::Revealer::new();
     drawer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-    drawer.set_transition_duration(if animations() { 150 } else { 0 });
+    drawer.set_transition_duration(if animations() { MOTION_MS } else { 0 });
     drawer.set_halign(gtk::Align::End);
     drawer.set_valign(gtk::Align::Fill);
-    drawer.set_child(Some(&drawer_scroll));
+    drawer.set_child(Some(&drawer_box));
     drawer.set_can_target(false);
     let content = gtk::Overlay::new();
-    content.set_child(Some(&scroll));
+    content.set_child(Some(&main));
     content.add_overlay(&drawer);
     content.set_vexpand(true);
     // A click outside the sliding inspector closes it.
@@ -1455,16 +1552,18 @@ fn build(gapp: &adw::Application) -> Rc<App> {
         }
     });
 
-    // Each drawing needs about 550 px of panel to keep its minimum size
-    // with a label column on each side (see `labels`). Below 1560 px the
-    // inspector goes under the drawings; below 1100 the globe and the disc
-    // stack, rather than squeeze.
+    // Size classes. The inspector is a column (400 px, 440 from 2000) only
+    // when each drawing beside it still gets about 680 px: its minimum
+    // diameter with label columns wide enough for a place name. Below
+    // 1760 it slides over the drawings; below 1100 the globe and the disc
+    // stack, rather than squeeze; at 520 and below it takes the full width.
     let bp = |cond: &str| {
         let b = adw::Breakpoint::new(adw::BreakpointCondition::parse(cond).expect("condition"));
         window.add_breakpoint(b.clone());
         b
     };
-    let mid = bp("max-width: 1559px and min-width: 1100px");
+    let huge = bp("min-width: 2000px");
+    let mid = bp("max-width: 1759px and min-width: 1100px");
     let narrow = bp("max-width: 1099px and min-width: 521px");
     let tiny = bp("max-width: 520px");
     let weak = Rc::downgrade(&app);
@@ -1474,9 +1573,19 @@ fn build(gapp: &adw::Application) -> Rc<App> {
             Some(b) if b == tiny => Mode::Tiny,
             Some(b) if b == narrow => Mode::Narrow,
             Some(b) if b == mid => Mode::Mid,
+            Some(b) if b == huge => Mode::Huge,
             _ => Mode::Wide,
         };
         app.relayout(mode);
+        // Breakpoints switch during allocation, where the changed widgets'
+        // resize requests are dropped: ask again right after, from each of
+        // them, so no frame keeps the old layout at the new size.
+        let weak = Rc::downgrade(&app);
+        glib::idle_add_local_once(move || {
+            if let Some(app) = weak.upgrade() {
+                app.requeue();
+            }
+        });
     });
     app.relayout(Mode::Wide);
     keyboard(&app, &window);
@@ -1575,7 +1684,9 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 app.key_action("→");
             }
             "u" => {
-                app.key_action("u");
+                if !app.key_action("u") {
+                    app.undo_review();
+                }
             }
             "r" => app.start_review(),
             "esc" => escape(app),
@@ -1686,7 +1797,9 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
                         app.run(cmd);
                     }
                     None => {
-                        app.key_action("u");
+                        if !app.key_action("u") {
+                            app.undo_review();
+                        }
                     }
                 }
             }
@@ -1833,4 +1946,140 @@ fn poll(app: &Rc<App>) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the drawings' area sits in the window, and each drawing within
+    /// it (scrolling it, when stacked, is not moving it), in whole pixels.
+    fn geometry(app: &App) -> Vec<(i32, i32, i32, i32)> {
+        let w = app.w.borrow();
+        let Some(w) = w.as_ref() else { return vec![] };
+        // The content inside the scrolling viewport, not the viewport.
+        let Some(area) = w
+            .scroll
+            .child()
+            .and_then(|v| v.downcast::<gtk::Viewport>().ok())
+            .and_then(|v| v.child())
+        else {
+            return vec![];
+        };
+        std::iter::once(w.scroll.compute_bounds(&w.window))
+            .chain(w.canvases.iter().map(|c| c.compute_bounds(&area)))
+            .flatten()
+            .map(|b| {
+                (
+                    b.x().round() as i32,
+                    b.y().round() as i32,
+                    b.width().round() as i32,
+                    b.height().round() as i32,
+                )
+            })
+            .collect()
+    }
+
+    fn pump(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    /// The drawings never move or change size because of what the inspector
+    /// shows: not while Claude's answer streams, not when the selection
+    /// changes. Needs a display; skipped without one.
+    #[test]
+    fn drawings_hold_still_while_claude_answers_and_selection_changes() {
+        // It opens a real window for half a minute: only on an offscreen or
+        // virtual display, never on someone's desktop by surprise.
+        let offscreen = matches!(
+            std::env::var("GDK_BACKEND").as_deref(),
+            Ok("broadway") | Ok("x11")
+        );
+        if !offscreen && std::env::var_os("FOIL_GEOMETRY_TEST").is_none() {
+            eprintln!("geometry check skipped: set GDK_BACKEND=broadway (or x11 under Xvfb)");
+            return;
+        }
+        if gtk::init().is_err() {
+            eprintln!("no display: geometry check skipped");
+            return;
+        }
+        let gapp = adw::Application::builder()
+            .application_id("com.cpointlabs.Foil.GeometryTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let failures = Rc::new(RefCell::new(Vec::<String>::new()));
+        let checked = Rc::new(Cell::new(0));
+        let (f, n) = (failures.clone(), checked.clone());
+        gapp.connect_activate(move |gapp| {
+            let app = build_with(gapp, Some("1".into()));
+            let window = app.w.borrow().as_ref().map(|w| w.window.clone());
+            let Some(window) = window else { return };
+            window.present();
+            pump(800);
+            for (ww, hh) in [(1800, 950), (1250, 800), (800, 900)] {
+                // A minimum size, so a small offscreen display cannot clamp it.
+                window.set_size_request(ww, hh);
+                window.set_default_size(ww, hh);
+                // Let the resize land and the layout settle.
+                let mut base = geometry(&app);
+                for _ in 0..40 {
+                    pump(250);
+                    let g = geometry(&app);
+                    if g == base && window.width() == ww {
+                        break;
+                    }
+                    base = g;
+                }
+                let got = window.width();
+                if got != ww {
+                    f.borrow_mut()
+                        .push(format!("asked for {ww} wide, got {got}"));
+                }
+                let check = |when: &str| {
+                    let g = geometry(&app);
+                    n.set(n.get() + 1);
+                    if g != base {
+                        f.borrow_mut()
+                            .push(format!("{ww}x{hh} {when}: {base:?} -> {g:?}"));
+                    }
+                };
+                app.start_review();
+                pump(300);
+                check("review");
+                app.explain();
+                pump(300);
+                check("asking");
+                pump(1500);
+                check("streaming");
+                pump(5000);
+                check("answered");
+                let place = app.model.borrow().places.first().map(|p| p.label.clone());
+                if let Some(p) = place {
+                    app.select(Some(Target::Place(p)));
+                    pump(300);
+                    check("place selected");
+                }
+                let folder = app.model.borrow().folders.first().map(|f| f.path.clone());
+                if let Some(p) = folder {
+                    app.select(Some(Target::Folder(p)));
+                    pump(300);
+                    check("folder selected");
+                }
+                app.triage.replace(None);
+                app.select(None);
+                pump(300);
+                check("nothing selected");
+            }
+            window.close();
+            gapp.quit();
+        });
+        gapp.run_with_args::<&str>(&[]);
+        assert!(failures.borrow().is_empty(), "{:#?}", failures.borrow());
+        assert!(checked.get() >= 21, "only {} checks ran", checked.get());
+    }
 }

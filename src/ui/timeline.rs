@@ -38,9 +38,31 @@ thread_local! {
     static LINE: Cell<f64> = const { Cell::new(15.0) };
 }
 
+/// Lanes the fixed timeline track has room for at full spacing.
+const FIT_LANES: usize = 5;
+
+thread_local! {
+    /// The height the timeline was last drawn at (rows squeeze to fit it).
+    static DRAWN_H: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+}
+
 fn rows(n_lanes: usize) -> (f64, f64, f64, f64, f64) {
+    rows_in(n_lanes, DRAWN_H.with(|h| h.get()))
+}
+
+/// Where everything goes for `n_lanes` port lanes, squeezing the lanes
+/// when the track is not tall enough (it has a fixed height when the
+/// drawings fill the window).
+fn rows_in(n_lanes: usize, h: f64) -> (f64, f64, f64, f64, f64) {
     let lh = LINE.with(|l| l.get());
-    let row = lh.max(15.0);
+    let full = lh.max(15.0);
+    // base + 22 + (n-1)*row + 20 + 20 + 18 + lh + 4 <= h
+    let fixed = lh + 4.0 + BARS + 22.0 + 40.0 + 18.0 + lh + 4.0;
+    let row = if n_lanes > 1 {
+        ((h - fixed) / (n_lanes - 1) as f64).clamp(8.0, full)
+    } else {
+        full
+    };
     let base = lh + 4.0 + BARS;
     let lanes = base + 22.0;
     let scans = if n_lanes == 0 {
@@ -67,12 +89,19 @@ impl Painter for Timeline {
         let n = super::SELF
             .with(|s| s.borrow().upgrade())
             .map_or(0, |a| port_groups(&a.model.borrow()).len());
-        let (_, _, _, sigs, _) = rows(n);
+        let (_, _, _, sigs, _) = rows_in(n, f64::INFINITY);
         let lh = LINE.with(|l| l.get());
         (sigs + 18.0 + lh + 4.0).ceil() as i32
     }
 
-    fn draw(&self, app: &App, cr: &cairo::Context, w: f64, _h: f64, out: &mut Out) {
+    fn fit_height(&self) -> Option<i32> {
+        let (_, _, _, sigs, _) = rows_in(FIT_LANES, f64::INFINITY);
+        let lh = LINE.with(|l| l.get());
+        Some((sigs + 18.0 + lh + 4.0).ceil() as i32)
+    }
+
+    fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out) {
+        DRAWN_H.with(|d| d.set(h));
         let m = app.model.borrow();
         let t = app.tones.get();
         let tl = &m.timeline;
@@ -245,7 +274,11 @@ impl Painter for Timeline {
             } else {
                 t.warn
             };
-            right_at(l, y, out, ink);
+            // Squeezed lanes keep their line; their names would overlap,
+            // so they show only on hover (the tooltip names the lane).
+            if row >= lh - 1.0 || sel || app.is_hover(&tg) {
+                right_at(l, y, out, ink);
+            }
             let xs = at(p.open_for_secs as f64);
             pen::set(cr, tone);
             cr.set_line_width(3.0);
@@ -267,10 +300,28 @@ impl Painter for Timeline {
         cr.move_to(x0, scans_y + 0.5);
         cr.line_to(x1, scans_y + 0.5);
         let _ = cr.stroke();
-        for (k, s) in tl.scans.iter().enumerate() {
+        // Scans close together are one marker with a count, never a smear.
+        let mut order: Vec<usize> = (0..tl.scans.len()).collect();
+        order.sort_by(|a, b| tl.scans[*b].ago_secs.cmp(&tl.scans[*a].ago_secs));
+        let mut groups: Vec<(f64, Vec<usize>)> = Vec::new();
+        for k in order {
+            let x = at(tl.scans[k].ago_secs as f64);
+            match groups.last_mut() {
+                Some((gx, members)) if (x - *gx).abs() < 14.0 => members.push(k),
+                _ => groups.push((x, vec![k])),
+            }
+        }
+        for (x, members) in &groups {
+            let x = *x;
+            // The newest scan in the group stands for it, unless another
+            // member is the one selected.
+            let k = members
+                .iter()
+                .copied()
+                .find(|k| app.is_sel(&Target::Scan(*k)))
+                .unwrap_or(*members.last().unwrap_or(&0));
             let tg = Target::Scan(k);
-            let x = at(s.ago_secs as f64);
-            let bad = s.threats > 0;
+            let bad = members.iter().any(|k| tl.scans[*k].threats > 0);
             let fill = if bad {
                 t.bad
             } else if app.is_sel(&tg) {
@@ -293,6 +344,10 @@ impl Painter for Timeline {
             );
             cr.set_line_width(1.5);
             let _ = cr.stroke();
+            if members.len() > 1 {
+                let n = small(&format!("{}", members.len()));
+                out.text(&n, x + 8.0, scans_y - pen::size(&n).1 - 1.0, t.muted);
+            }
             out.hit(
                 tg.clone(),
                 Shape::Rect(x - 12.0, scans_y - 10.0, 24.0, 20.0),
