@@ -7,9 +7,12 @@ use super::disc::has_threat;
 use super::glyph::{self, Glyph};
 use super::text::{ago, clock, long, plural, short, thousands, took, total_files};
 use super::{App, Target};
+use crate::firewall::software::Job as Software;
 use crate::firewall::{Status as Firewall, Target as Block};
 use crate::model::{Action, AgentChoice, Confirm, Folder, Model, Quarantined, ScanState, Subject};
 use crate::protect::Act as Act_;
+use crate::setup::{Job as SetupJob, Task};
+use crate::status::{Check, Fix, Kind, Level};
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
@@ -94,6 +97,9 @@ pub enum Cmd {
     DeleteForGood(String),
     /// Show what emptying the quarantine does, then ask.
     DeleteAllQuarantined,
+    /// Open a terminal with the agent's sign-in; ask about the subject
+    /// again when the person comes back to the window.
+    SignIn(crate::ai::SignIn, Subject),
 }
 
 /// What the confirmation page asks about.
@@ -260,6 +266,8 @@ pub enum Opinion {
     Failed {
         message: String,
         fix: Option<String>,
+        /// The fix is a sign-in Foil opens in a terminal ("Sign in…").
+        sign_in: Option<crate::ai::SignIn>,
     },
     /// The agent answers in a terminal: the question went there.
     Handed,
@@ -468,6 +476,11 @@ pub struct Overview {
     /// Files in quarantine, under a collapsed "Quarantine (n)".
     pub quarantine: Vec<Row>,
     pub quarantine_open: bool,
+    /// What Foil can set up that the verdict does not depend on (the
+    /// map's city database, the fast scanner), under a quiet "Set up".
+    pub setup: Vec<Row>,
+    /// Rows whose fix runs now, with how far it got when that is known.
+    pub running: Vec<(Target, Option<f32>)>,
 }
 
 /// Check every file again, also those unchanged since they were last found
@@ -576,6 +589,24 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
                 target: g.target(),
                 button: None,
             },
+            Item::Check(c) => check_row(m, c),
+        })
+        .collect();
+    let setup: Vec<Row> = attention::setup_checks(m)
+        .iter()
+        .map(|c| check_row(m, c))
+        .collect();
+    let running = rows
+        .iter()
+        .chain(&setup)
+        .filter_map(|r| match &r.target {
+            Target::Check(k) => match fix_job(m, *k).map(|j| m.setup.task(j)) {
+                Some(crate::setup::Task::Running { fraction, .. }) => {
+                    Some((r.target.clone(), fraction))
+                }
+                _ => None,
+            },
+            _ => None,
         })
         .collect();
     let expected = attention::port_groups(m)
@@ -598,20 +629,12 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
             long(age)
         ),
         (Some(_), None) => "The scanner is running.".into(),
-        (None, _) => "No virus scanner is installed.".into(),
+        // Its own row says so, with the fix.
+        (None, _) => String::new(),
     };
-    let mut fixed = Vec::new();
-    if m.protection.firewall == Firewall::Off {
-        fixed.push(Fixed {
-            glyph: "▲",
-            tone: Tone::Warn,
-            label: "The firewall is off".into(),
-            sub: "other computers on your network can reach what is open here".into(),
-            button: ("Turn on…".into(), Cmd::Ask(Act_::FirewallOn)),
-            tip: "Shows what turning the firewall on does, then asks".into(),
-            copy: None,
-        });
-    }
+    // The firewall being off is a check row now (`check_row`), like every
+    // other check that counts against the verdict.
+    let fixed = Vec::new();
     let changes = m
         .protection
         .changes
@@ -644,7 +667,9 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
     } else {
         (
             "Needs your attention".to_string(),
-            format!("Everything else checks out. {scanner}"),
+            format!("Everything else checks out. {scanner}")
+                .trim_end()
+                .to_string(),
         )
     };
     let folders = m
@@ -714,6 +739,8 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         changes,
         quarantine: m.quarantine.iter().map(|q| quarantine_item(m, q)).collect(),
         quarantine_open: folds.quarantine,
+        setup,
+        running,
     }
 }
 
@@ -828,6 +855,231 @@ fn date(secs: u64) -> String {
         .and_then(|t| t.format("%-d %b %Y, %H:%M"))
         .map(|s| s.to_string())
         .unwrap_or_else(|_| "unknown".into())
+}
+
+/// The background job that fixes a check, when it is one (`setup`).
+fn fix_job(m: &Model, kind: Kind) -> Option<SetupJob> {
+    match kind.fix()? {
+        Fix::Map => Some(SetupJob::Map),
+        Fix::Helper(j) => Some(SetupJob::Helper(j)),
+        // No scan without a scanner: setting it up comes first.
+        Fix::Scan if m.scanner.is_none() => Some(SetupJob::Helper(Software::SetUpScanner)),
+        _ => None,
+    }
+}
+
+/// A check as a row: one plain sentence, and the one thing Foil can do
+/// about it. While that runs, the second line says how far it got.
+pub fn check_row(m: &Model, c: &Check) -> Row {
+    let (glyph, tone) = match c.level {
+        _ if c.kind.setup() => ("·", Tone::Muted),
+        Level::Bad => ("■", Tone::Bad),
+        Level::Warn => ("▲", Tone::Warn),
+        Level::Ok => ("·", Tone::Muted),
+    };
+    let task = fix_job(m, c.kind).map(|j| m.setup.task(j));
+    let (sub, button) = match task {
+        Some(Task::Running { doing, .. }) => (
+            doing,
+            // A download can be stopped; the helper's steps run to the end.
+            (fix_job(m, c.kind) == Some(SetupJob::Map))
+                .then(|| ("Stop".into(), Cmd::Do(Action::StopSetUp(SetupJob::Map)))),
+        ),
+        Some(Task::Failed(why)) => (why, fix_button(m, c.kind)),
+        _ => (check_why(c), fix_button(m, c.kind)),
+    };
+    Row {
+        glyph,
+        icon: None,
+        tone,
+        label: check_title(c),
+        sub,
+        target: Target::Check(c.kind),
+        button,
+    }
+}
+
+/// A check's row, in a few words: the column is narrow, and the button
+/// beside it takes room. Its page says it in full.
+fn check_title(c: &Check) -> String {
+    match c.kind {
+        Kind::ScannerMissing => "No virus scanner".into(),
+        Kind::NoSignatures => "No virus signatures".into(),
+        Kind::OldSignatures => "Old virus signatures".into(),
+        Kind::SlowScanner => "Fast scanner not running".into(),
+        Kind::NoScan => "No scan yet".into(),
+        Kind::FirewallOff => "Firewall off".into(),
+        Kind::FirewallMissing => "No firewall".into(),
+        Kind::FirewallUnreadable => "Firewall unreadable".into(),
+        Kind::MapMissing => "Places not on the map".into(),
+        Kind::MapUnreadable => "City database unreadable".into(),
+        _ => sentence(&c.text),
+    }
+}
+
+/// "the firewall is off" as a sentence's start: "The firewall is off".
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The second line of a check's row: why it matters, or what fixing it
+/// takes.
+fn check_why(c: &Check) -> String {
+    match c.kind {
+        Kind::ScannerMissing => "ClamAV, free · about 30 MB".into(),
+        Kind::NoSignatures => "about 170 MB from ClamAV".into(),
+        Kind::OldSignatures => c
+            .text
+            .strip_prefix("Signatures ")
+            .unwrap_or("new viruses come out every day")
+            .into(),
+        Kind::SlowScanner => "scans work, but slowly".into(),
+        Kind::NoScan => "your files are not checked yet".into(),
+        Kind::ScanFailed => c
+            .about
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "the scanner stopped before it was done".into()),
+        Kind::OldScan => "scan to check your files again".into(),
+        Kind::Threats | Kind::OpenPorts => "go through them one by one".into(),
+        Kind::FirewallOff => "your network can reach what is open here".into(),
+        Kind::FirewallMissing => "ufw, Omarchy's firewall · under 1 MB".into(),
+        Kind::FirewallUnreadable => "Foil looks again by itself".into(),
+        Kind::MapMissing | Kind::MapUnreadable => {
+            format!("city database: DB-IP, free · {} MB", crate::setup::MAP_MB)
+        }
+        Kind::MapOld => format!("a new one each month: DB-IP · {} MB", crate::setup::MAP_MB),
+        Kind::Scanner | Kind::Signatures | Kind::Scan | Kind::Ports | Kind::Firewall => {
+            String::new()
+        }
+    }
+}
+
+/// The one button on a check's row.
+fn fix_button(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
+    let ask = |label: &str, job| Some((label.to_string(), Cmd::Ask(Act_::Software(job))));
+    match kind.fix()? {
+        Fix::Helper(Software::SetUpScanner) => match kind {
+            Kind::ScannerMissing => ask("Install…", Software::SetUpScanner),
+            Kind::NoSignatures => ask("Download…", Software::SetUpScanner),
+            _ => ask("Start…", Software::SetUpScanner),
+        },
+        Fix::Helper(Software::UpdateSignatures) => ask("Update…", Software::UpdateSignatures),
+        Fix::Helper(Software::InstallFirewall) => ask("Install…", Software::InstallFirewall),
+        Fix::FirewallOn => Some(("Turn on…".into(), Cmd::Ask(Act_::FirewallOn))),
+        Fix::Scan if m.scanner.is_none() => ask("Set up scanner…", Software::SetUpScanner),
+        Fix::Scan if matches!(m.scan, ScanState::Running { .. }) => None,
+        Fix::Scan if kind == Kind::NoScan => {
+            Some(("Scan now".into(), Cmd::Do(Action::Scan(Vec::new()))))
+        }
+        Fix::Scan => Some(("Scan again".into(), Cmd::Do(Action::Scan(Vec::new())))),
+        Fix::Map if kind == Kind::MapOld => {
+            Some(("Update".into(), Cmd::Do(Action::SetUp(SetupJob::Map))))
+        }
+        Fix::Map => Some(("Download".into(), Cmd::Do(Action::SetUp(SetupJob::Map)))),
+        Fix::Review => Some(("Review".into(), Cmd::Review)),
+        Fix::LookAgain => Some(("Look again".into(), Cmd::Do(Action::Refresh))),
+    }
+}
+
+/// "Show places on the map", when the city database is missing or cannot
+/// be read and is not being downloaded.
+pub fn map_offer(m: &Model) -> Option<Act> {
+    let missing = m
+        .verdict
+        .checks
+        .iter()
+        .any(|c| matches!(c.kind, Kind::MapMissing | Kind::MapUnreadable));
+    (missing && !m.setup.task(SetupJob::Map).running()).then(|| Act {
+        label: format!(
+            "Show places on the map ({} MB download)",
+            crate::setup::MAP_MB
+        ),
+        key: "",
+        tone: Tone::Plain,
+        cmd: Cmd::Do(Action::SetUp(SetupJob::Map)),
+    })
+}
+
+/// A check's own page: what is wrong, why, and the fix.
+fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
+    let c = m.verdict.checks.iter().find(|c| c.kind == kind)?;
+    let row = check_row(m, c);
+    let mut facts = Vec::new();
+    let text = match kind {
+        Kind::ScannerMissing => {
+            "Without a virus scanner Foil cannot check your files. Foil can install ClamAV, the free scanner Arch Linux provides, download its virus signatures and start it. It asks for your password once."
+        }
+        Kind::NoSignatures => {
+            "ClamAV is installed, but has no virus signatures yet: it cannot recognise anything without them. Foil can download them and start the scanner. It asks for your password once."
+        }
+        Kind::OldSignatures => {
+            "The virus signatures have not been updated for a while, so the newest viruses are not recognised. Foil can update them now; it asks for your password."
+        }
+        Kind::SlowScanner => {
+            "ClamAV works, but its fast scanner (the background service that keeps the signatures loaded) is not running, so every scan starts slowly. Foil can start it; it asks for your password."
+        }
+        Kind::NoScan => {
+            "Foil has not checked your files yet. A scan reads every file in the folders on the list; you can keep working meanwhile."
+        }
+        Kind::ScanFailed => {
+            "The last scan stopped before it was done, so your files were not all checked."
+        }
+        Kind::OldScan => {
+            "The last scan was more than a week ago. A new scan only reads files that changed since."
+        }
+        Kind::Threats | Kind::OpenPorts => "Go through them one by one: each has its own choices.",
+        Kind::FirewallOff => {
+            "The firewall is installed but off, so other computers on your network can connect to whatever is open here."
+        }
+        Kind::FirewallMissing => {
+            "No firewall is installed, so nothing keeps other computers on your network out. Foil can install ufw, the firewall Omarchy uses, and turn it on. It asks for your password once."
+        }
+        Kind::FirewallUnreadable => {
+            "The firewall's settings can only be read by the administrator, so Foil cannot tell what gets in. It looks again by itself."
+        }
+        Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
+            "Foil places connections on the globe with DB-IP's free city database (IP to City Lite). It is downloaded once a month as you, into Foil's own folder; no password is needed. This is optional: the verdict does not depend on it."
+        }
+        _ => "Nothing needs to change.",
+    };
+    if let Some(why) = c.about.first().filter(|_| kind == Kind::ScanFailed) {
+        facts.push(fact("Why", why.clone()));
+    }
+    if matches!(kind, Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld) {
+        facts.push(fact("Size", format!("about {} MB", crate::setup::MAP_MB)));
+        facts.push(fact("From", "db-ip.com"));
+    }
+    if let Some(SetupJob::Helper(_)) | Some(SetupJob::Map) = fix_job(m, kind) {
+        match fix_job(m, kind).map(|j| m.setup.task(j)) {
+            Some(Task::Running { doing, .. }) => facts.push(fact("Now", doing)),
+            Some(Task::Failed(why)) => facts.push(fact("Last try", why)),
+            _ => {}
+        }
+    }
+    let actions = row
+        .button
+        .iter()
+        .map(|(label, cmd)| Act {
+            label: label.clone(),
+            key: "Enter",
+            tone: Tone::Plain,
+            cmd: cmd.clone(),
+        })
+        .collect();
+    Some(Detail {
+        kind: if kind.setup() { "Set up" } else { "Check" }.into(),
+        tone: row.tone,
+        title: sentence(&c.text),
+        text: text.into(),
+        facts,
+        actions,
+        ..Detail::default()
+    })
 }
 
 /// A block as the firewall names it, for the clipboard: "203.0.113.7" or
@@ -1127,6 +1379,18 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
             ],
             ..Default::default()
         },
+        Some(Item::Check(c)) => {
+            let mut d = check_page(m, c.kind).unwrap_or_else(|| Detail {
+                kind: "Check".into(),
+                title: sentence(&c.text),
+                ..Detail::default()
+            });
+            d.step = step;
+            // Its fix (Enter) asks first where it changes the system; Skip
+            // goes on.
+            d.actions.push(skip());
+            d
+        }
         None => {
             let left = attention::items(m).len();
             let mut actions = Vec::new();
@@ -1309,8 +1573,16 @@ fn place_page(m: &Model, label: &str) -> Option<Detail> {
         n => format!("{n} servers"),
     };
     let mut facts = vec![fact("Connections", p.connections.to_string())];
+    let map = map_offer(m);
     if p.at.is_none() {
-        facts.push(fact("On the map", "unknown location"));
+        facts.push(fact(
+            "On the map",
+            match (&map, m.setup.task(SetupJob::Map)) {
+                (_, Task::Running { doing, .. }) => doing,
+                (Some(_), _) => "needs the free city database".into(),
+                (None, _) => "unknown location".into(),
+            },
+        ));
     }
     // Every address, each opening its own page.
     let rows = p
@@ -1348,6 +1620,11 @@ fn place_page(m: &Model, label: &str) -> Option<Detail> {
     actions.push(explain(Subject::Place {
         label: p.label.clone(),
     }));
+    if p.at.is_none()
+        && let Some(a) = map
+    {
+        actions.push(a);
+    }
     Some(Detail {
         kind: "Place".into(),
         tone: Tone::Muted,
@@ -1680,6 +1957,7 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
         Target::Port(key) => port_page(m, key)?,
         Target::Folder(path) => folder_page(m, path, last_scan)?,
         Target::Quarantined(id) => quarantine_page(m, id)?,
+        Target::Check(kind) => check_page(m, *kind)?,
         Target::Scan(at) => {
             let s = &m.timeline.scans[super::timeline::scan_at(m, *at)?];
             let bad = s.threats > 0;
@@ -1790,7 +2068,27 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     ),
                     fact("Updates in 24 hours", n.to_string()),
                 ],
-                actions: vec![explain(Subject::Overview)],
+                actions: {
+                    let (label, job) = if m.scanner.is_some() {
+                        ("Update signatures now…", Software::UpdateSignatures)
+                    } else {
+                        ("Install the virus scanner…", Software::SetUpScanner)
+                    };
+                    let busy = m.setup.task(SetupJob::Helper(job)).running();
+                    let mut a = vec![explain(Subject::Overview)];
+                    if !busy {
+                        a.insert(
+                            0,
+                            Act {
+                                label: label.into(),
+                                key: "",
+                                tone: Tone::Plain,
+                                cmd: Cmd::Ask(Act_::Software(job)),
+                            },
+                        );
+                    }
+                    a
+                },
                 ..Default::default()
             }
         }
@@ -2530,7 +2828,15 @@ impl Inspector {
                 tone: Tone::Plain,
                 cmd: Cmd::Do(Action::CancelExplain),
             }),
-            Opinion::Failed { .. } => {
+            Opinion::Failed { sign_in, .. } => {
+                if let Some(s) = sign_in {
+                    rows.push(Act {
+                        label: "Sign in…".into(),
+                        key: "Enter",
+                        tone: Tone::Plain,
+                        cmd: Cmd::SignIn(*s, subject.clone()),
+                    });
+                }
                 rows.push(ask("Try again"));
                 rows.extend(next);
             }
@@ -2611,7 +2917,7 @@ impl Inspector {
                     self.answer_text(v, c.clone());
                 }
             }
-            Opinion::Failed { message, fix } => {
+            Opinion::Failed { message, fix, .. } => {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                 let m = para(message, &["foil-strong"]);
                 selectable(&m);
@@ -2854,7 +3160,7 @@ impl Inspector {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
             rows.add_css_class("foil-rows");
             for r in &o.rows {
-                let w = self.item_row(app, r, focus);
+                let w = running_row(self.item_row(app, r, focus), o, &r.target);
                 rows_out.push((r.target.clone(), w.clone()));
                 rows.append(&w);
             }
@@ -2895,6 +3201,26 @@ impl Inspector {
                         cmd: Cmd::Ask(Act_::UnblockAll),
                     },
                 ));
+            }
+            page.append(&rows);
+        }
+        // Optional, so quiet: under its own heading, never "Needs your
+        // attention".
+        if !o.setup.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            let head = label("Set up", &["foil-muted", "foil-small"]);
+            head.set_margin_top(6);
+            head.set_margin_bottom(6);
+            head.set_margin_start(12);
+            head.set_tooltip_text(Some(
+                "Optional: Foil works without these. The verdict does not depend on them.",
+            ));
+            rows.append(&head);
+            for r in &o.setup {
+                let w = running_row(self.item_row(app, r, focus), o, &r.target);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
             }
             page.append(&rows);
         }
@@ -3120,10 +3446,7 @@ impl Inspector {
         }
         if !d.code.is_empty() {
             let code = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            code.append(&label(
-                "The exact change to the firewall",
-                &["foil-muted", "foil-small"],
-            ));
+            code.append(&para(code_head(&d.code), &["foil-muted", "foil-small"]));
             code.append(&code_row(&d.code.join("\n")).0);
             page.append(&code);
         }
@@ -3169,6 +3492,57 @@ impl Inspector {
             v.rows.replace(out);
         }
     }
+}
+
+/// What a confirmation's exact commands are: the helper's software steps
+/// (installing, signatures, services), or a change to the firewall.
+fn code_head(code: &[String]) -> &'static str {
+    let software = [
+        "/usr/bin/pacman ",
+        "/usr/bin/freshclam",
+        "/usr/bin/systemctl ",
+    ];
+    if code
+        .iter()
+        .any(|c| software.iter().any(|s| c.starts_with(s)))
+    {
+        "The exact steps, run as administrator"
+    } else {
+        "The exact change to the firewall"
+    }
+}
+
+/// A row of the overview whose fix runs now: a thin bar along its bottom
+/// shows how far it got (moving to and fro when that is not known). Laid
+/// over the row, so starting and finishing never move anything.
+fn running_row(row: gtk::Widget, o: &Overview, target: &Target) -> gtk::Widget {
+    let Some((_, fraction)) = o.running.iter().find(|(t, _)| t == target) else {
+        return row;
+    };
+    let over = gtk::Overlay::new();
+    over.set_child(Some(&row));
+    let bar = gtk::ProgressBar::new();
+    bar.add_css_class("osd");
+    bar.set_valign(gtk::Align::End);
+    bar.set_can_target(false);
+    match fraction {
+        Some(f) => bar.set_fraction(f64::from(*f)),
+        None => {
+            bar.set_pulse_step(0.08);
+            let weak = bar.downgrade();
+            glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+                match weak.upgrade() {
+                    Some(b) => {
+                        b.pulse();
+                        glib::ControlFlow::Continue
+                    }
+                    None => glib::ControlFlow::Break,
+                }
+            });
+        }
+    }
+    over.add_overlay(&bar);
+    over.upcast()
 }
 
 /// Scroll to the end, right after the layout pass that moved it (a value
@@ -3340,8 +3714,18 @@ mod tests {
     fn without_a_firewall_foil_offers_to_turn_it_on_and_nothing_else() {
         let mut m = crate::model::demo();
         m.protection.firewall = Firewall::Off;
+        m.verdict = crate::model::verdict_of(&m);
         let o = overview(&m, Folds::default());
-        assert!(matches!(o.fixed[0].button.1, Cmd::Ask(Act_::FirewallOn)));
+        let row = o
+            .rows
+            .iter()
+            .find(|r| r.target == Target::Check(Kind::FirewallOff))
+            .expect("a row for the firewall");
+        assert_eq!(row.label, "Firewall off");
+        assert!(matches!(
+            row.button,
+            Some((ref l, Cmd::Ask(Act_::FirewallOn))) if l == "Turn on…"
+        ));
         let p = m.open_ports[0].clone();
         let d = detail(&m, &Target::Port(p.key)).unwrap();
         assert!(asks(&d).iter().any(|(_, a)| *a == Act_::FirewallOn));
@@ -3350,8 +3734,20 @@ mod tests {
                 .iter()
                 .any(|(_, a)| matches!(a, Act_::Block { .. }))
         );
+        // Not installed: Foil offers to install it instead.
         m.protection.firewall = Firewall::Missing;
-        assert!(overview(&m, Folds::default()).fixed.is_empty());
+        m.verdict = crate::model::verdict_of(&m);
+        let o = overview(&m, Folds::default());
+        assert!(o.fixed.is_empty());
+        assert!(
+            o.rows
+                .iter()
+                .any(|r| r.target == Target::Check(Kind::FirewallMissing)
+                    && matches!(
+                        r.button,
+                        Some((_, Cmd::Ask(Act_::Software(Software::InstallFirewall))))
+                    ))
+        );
     }
 
     #[test]
@@ -3750,6 +4146,285 @@ mod asker_tests {
         );
         let words = format!("{o:?}");
         assert!(!words.contains("Claude"), "{words}");
+    }
+
+    /// A model with the given troubles, its verdict built the live way.
+    fn troubled(
+        scanner: Option<&str>,
+        signatures: Option<u64>,
+        firewall: Firewall,
+        scanned: bool,
+        ports: bool,
+        threat: bool,
+    ) -> Model {
+        let mut m = super::super::demo::model(if threat { "threat" } else { "1" });
+        m.scanner = scanner.map(String::from);
+        m.signature_age_secs = signatures;
+        m.protection.firewall = firewall;
+        if !scanned {
+            m.scan = ScanState::Never;
+        }
+        if !ports {
+            for p in &mut m.open_ports {
+                p.expected = true;
+            }
+        }
+        m.verdict = crate::model::verdict_of(&m);
+        m
+    }
+
+    #[test]
+    fn nothing_needs_you_is_never_said_while_the_verdict_is_not_green() {
+        let mut red = 0;
+        for scanner in [None, Some("clamd"), Some("clamscan")] {
+            for signatures in [None, Some(60), Some(9 * 86_400)] {
+                for firewall in [
+                    Firewall::On,
+                    Firewall::Off,
+                    Firewall::Missing,
+                    Firewall::Unreadable,
+                ] {
+                    for (scanned, ports, threat) in [
+                        (false, false, false),
+                        (true, false, false),
+                        (true, true, false),
+                        (true, false, true),
+                        (false, true, true),
+                    ] {
+                        let m = troubled(scanner, signatures, firewall, scanned, ports, threat);
+                        let o = overview(&m, Folds::default());
+                        let items = attention::items(&m);
+                        let words = &m.verdict.text;
+                        if m.verdict.level == Level::Ok {
+                            assert!(items.is_empty(), "{words}");
+                            assert_eq!(o.title, "Nothing needs you");
+                            continue;
+                        }
+                        red += 1;
+                        assert_ne!(o.title, "Nothing needs you", "{words}");
+                        assert!(!items.is_empty(), "{words}");
+                        // Every check that turns the verdict has a row.
+                        for c in m.verdict.checks.iter().filter(|c| c.needs_attention()) {
+                            let shown = o.rows.iter().any(|r| match &r.target {
+                                Target::Check(k) => *k == c.kind,
+                                Target::Port(_) => c.kind == Kind::OpenPorts,
+                                Target::Folder(_) => c.kind == Kind::Threats,
+                                _ => false,
+                            });
+                            assert!(shown, "{c:?} in {words}");
+                        }
+                        // And each such row its one fix.
+                        for r in &o.rows {
+                            if let Target::Check(_) = r.target {
+                                assert!(r.button.is_some(), "{r:?}");
+                            }
+                        }
+                        // The sentence's pieces say what the sentence says.
+                        assert_eq!(
+                            attention::plain(&attention::verdict(&m)).split(": ").next(),
+                            words.split(": ").next()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(red > 100, "{red}");
+    }
+
+    #[test]
+    fn each_check_row_says_one_sentence_and_offers_one_fix() {
+        let row = |m: &Model, k: Kind| {
+            let o = overview(m, Folds::default());
+            o.rows
+                .into_iter()
+                .chain(o.setup)
+                .find(|r| r.target == Target::Check(k))
+                .unwrap_or_else(|| panic!("{k:?}: {}", m.verdict.text))
+        };
+        let m = troubled(None, None, Firewall::On, true, false, false);
+        let r = row(&m, Kind::ScannerMissing);
+        assert_eq!(r.label, "No virus scanner");
+        assert!(matches!(
+            r.button,
+            Some((ref l, Cmd::Ask(Act_::Software(Software::SetUpScanner)))) if l == "Install…"
+        ));
+        let m = troubled(Some("clamd"), None, Firewall::On, true, false, false);
+        assert!(matches!(
+            row(&m, Kind::NoSignatures).button,
+            Some((ref l, Cmd::Ask(Act_::Software(Software::SetUpScanner)))) if l == "Download…"
+        ));
+        let m = troubled(
+            Some("clamd"),
+            Some(9 * 86_400),
+            Firewall::On,
+            true,
+            false,
+            false,
+        );
+        assert!(matches!(
+            row(&m, Kind::OldSignatures).button,
+            Some((_, Cmd::Ask(Act_::Software(Software::UpdateSignatures))))
+        ));
+        let m = troubled(Some("clamd"), Some(60), Firewall::On, false, false, false);
+        assert!(matches!(
+            row(&m, Kind::NoScan).button,
+            Some((ref l, Cmd::Do(Action::Scan(_)))) if l == "Scan now"
+        ));
+        // No scan is possible without a scanner: setting it up comes first.
+        let m = troubled(None, None, Firewall::On, false, false, false);
+        assert!(matches!(
+            row(&m, Kind::NoScan).button,
+            Some((_, Cmd::Ask(Act_::Software(Software::SetUpScanner))))
+        ));
+        // The fast scanner is offered quietly, under "Set up".
+        let m = troubled(Some("clamscan"), Some(60), Firewall::On, true, false, false);
+        assert_eq!(m.verdict.level, Level::Ok);
+        let o = overview(&m, Folds::default());
+        assert!(o.rows.is_empty());
+        assert_eq!(o.setup.len(), 1);
+        assert_eq!(o.setup[0].tone, Tone::Muted);
+        assert_eq!(o.title, "Nothing needs you");
+        // No row tells the person to type a command.
+        for m in [
+            troubled(None, None, Firewall::Missing, false, true, true),
+            troubled(
+                Some("clamd"),
+                Some(9 * 86_400),
+                Firewall::Unreadable,
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let o = overview(&m, Folds::default());
+            for r in o.rows.iter().chain(&o.setup) {
+                for t in [&r.label, &r.sub] {
+                    assert!(
+                        !t.contains("sudo") && !t.contains("run ") && !t.contains('`'),
+                        "{t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_scan_says_why_and_offers_to_scan_again() {
+        let mut m = troubled(Some("clamd"), Some(60), Firewall::On, true, false, false);
+        let failed = Check {
+            kind: Kind::ScanFailed,
+            level: Level::Warn,
+            text: "Last scan failed".into(),
+            about: vec!["The disk ran out of space.".into()],
+        };
+        m.verdict.checks.retain(|c| c.kind != Kind::Scan);
+        m.verdict.checks.push(failed.clone());
+        m.verdict.level = Level::Warn;
+        let r = check_row(&m, &failed);
+        assert_eq!(r.sub, "The disk ran out of space.");
+        assert!(matches!(
+            r.button,
+            Some((ref l, Cmd::Do(Action::Scan(_)))) if l == "Scan again"
+        ));
+        let d = detail(&m, &Target::Check(Kind::ScanFailed)).unwrap();
+        assert!(
+            d.facts
+                .iter()
+                .any(|f| f.value == "The disk ran out of space.")
+        );
+    }
+
+    #[test]
+    fn the_map_is_offered_as_one_click_and_shows_its_download_in_place() {
+        let mut m = super::super::demo::model("no-map");
+        let o = overview(&m, Folds::default());
+        assert!(
+            o.rows
+                .iter()
+                .all(|r| r.target != Target::Check(Kind::MapMissing)),
+            "never under \"Needs your attention\""
+        );
+        let r = &o.setup[0];
+        assert_eq!(r.target, Target::Check(Kind::MapMissing));
+        assert_eq!(r.sub, "city database: DB-IP, free · 125 MB");
+        assert!(matches!(
+            r.button,
+            Some((_, Cmd::Do(Action::SetUp(SetupJob::Map))))
+        ));
+        // On a place that is not on the map too.
+        let label = m.places[0].label.clone();
+        let d = detail(&m, &Target::Place(label.clone())).unwrap();
+        assert!(d.actions.iter().any(|a| {
+            a.label.starts_with("Show places on the map")
+                && a.cmd == Cmd::Do(Action::SetUp(SetupJob::Map))
+        }));
+        // While it downloads: how far, and Stop; no second download offered.
+        m.setup.set(
+            SetupJob::Map,
+            Task::map_progress(crate::geo::DownloadProgress {
+                received: 62_500_000,
+                total: Some(125_000_000),
+            }),
+        );
+        let o = overview(&m, Folds::default());
+        assert_eq!(o.setup[0].sub, "Downloading… 63 of 125 MB");
+        assert!(matches!(
+            o.setup[0].button,
+            Some((ref l, Cmd::Do(Action::StopSetUp(SetupJob::Map)))) if l == "Stop"
+        ));
+        assert_eq!(o.running, [(Target::Check(Kind::MapMissing), Some(0.5))]);
+        assert!(map_offer(&m).is_none());
+        let d = detail(&m, &Target::Place(label)).unwrap();
+        assert!(d.facts.iter().any(|f| f.value.starts_with("Downloading")));
+        // It failed: the reason, and the button again.
+        m.setup.set(
+            SetupJob::Map,
+            Task::Failed("No connection to db-ip.com.".into()),
+        );
+        let o = overview(&m, Folds::default());
+        assert_eq!(o.setup[0].sub, "No connection to db-ip.com.");
+        assert!(o.setup[0].button.is_some());
+        assert!(o.running.is_empty());
+    }
+
+    #[test]
+    fn a_helper_step_shows_on_its_row_without_a_second_button() {
+        let m = super::super::demo::model("helper-step");
+        let o = overview(&m, Folds::default());
+        let r = o
+            .rows
+            .iter()
+            .find(|r| r.target == Target::Check(Kind::ScannerMissing))
+            .unwrap();
+        assert_eq!(r.sub, "Downloading virus signatures…");
+        assert!(r.button.is_none(), "the helper's steps run to the end");
+        assert!(
+            o.running
+                .contains(&(Target::Check(Kind::ScannerMissing), None))
+        );
+    }
+
+    #[test]
+    fn the_review_walks_through_checks_too() {
+        let m = troubled(None, None, Firewall::Off, true, true, false);
+        let items = attention::items(&m);
+        let d = triage(&m, &Triage::new(items.clone()));
+        assert_eq!(d.step, Some(format!("1 of {}", items.len())));
+        assert_eq!(d.title, "No virus scanner is installed");
+        assert_eq!(d.actions[0].key, "Enter");
+        assert!(matches!(d.actions.last().unwrap().cmd, Cmd::Skip));
+    }
+
+    #[test]
+    fn a_confirmation_names_software_steps_as_steps() {
+        assert_eq!(
+            code_head(&["/usr/bin/freshclam".into()]),
+            "The exact steps, run as administrator"
+        );
+        assert_eq!(
+            code_head(&["ufw prepend deny out to 203.0.113.7".into()]),
+            "The exact change to the firewall"
+        );
     }
 }
 

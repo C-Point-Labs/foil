@@ -1012,6 +1012,103 @@ fn neutral_dir() -> std::io::Result<PathBuf> {
 pub struct Failure {
     pub message: String,
     pub fix: Option<String>,
+    /// The fix is signing in: the window offers "Sign in…", which opens a
+    /// terminal with exactly that program's sign-in.
+    pub sign_in: Option<SignIn>,
+}
+
+/// A sign-in that only works in a terminal, which Foil opens for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// Claude Code: `claude` asks to sign in when it starts.
+    Claude,
+    /// Anthropic's `ant`: `ant auth login`.
+    Ant,
+}
+
+impl SignIn {
+    /// The program, looked up on PATH when the terminal is opened.
+    pub fn program(self) -> &'static str {
+        match self {
+            SignIn::Claude => "claude",
+            SignIn::Ant => "ant",
+        }
+    }
+
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            SignIn::Claude => &[],
+            SignIn::Ant => &["auth", "login"],
+        }
+    }
+}
+
+/// Arguments for `xdg-terminal-exec`: a titled window that stays open, in
+/// `dir`, running exactly the sign-in through `env -i` with `env`.
+pub fn sign_in_args(
+    s: SignIn,
+    program: &Path,
+    dir: &Path,
+    env: &[(String, String)],
+) -> Vec<String> {
+    let d = dir.display().to_string();
+    let mut a = vec![
+        "--title=Foil: sign in".to_string(),
+        "--hold".into(),
+        format!("--dir={d}"),
+        "--".into(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+        "-C".into(),
+        d,
+    ];
+    a.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    a.push(program.display().to_string());
+    a.extend(s.args().iter().map(|w| w.to_string()));
+    a
+}
+
+/// Open the user's terminal with the sign-in, in Foil's own empty folder
+/// and with no keys or tokens from Foil's environment. Returns once the
+/// terminal is open (or failed to open).
+pub fn open_sign_in(s: SignIn) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let program = crate::scan::which(s.program()).ok_or_else(|| {
+        format!(
+            "{} is not installed, so there is nothing to sign in to.",
+            s.program()
+        )
+    })?;
+    let terminal = found().terminal.ok_or(
+        "No terminal could be found to sign in. Set a default terminal in Omarchy's menu.",
+    )?;
+    let dir = neutral_dir().map_err(|_| "Foil could not prepare the sign-in.".to_string())?;
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let mut env = scrubbed_env(vars.clone());
+    env.push(("TERM".into(), "xterm-256color".into()));
+    let could_not = || "Foil could not open a terminal to sign in.".to_string();
+    let mut child = spawn_retrying(
+        Command::new(terminal)
+            .args(sign_in_args(s, &program, &dir, &env))
+            .env_clear()
+            .envs(scrubbed_env(vars))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|_| could_not())?;
+    // A terminal that fails, fails at once; one that opened is reaped later.
+    std::thread::sleep(Duration::from_millis(300));
+    match child.try_wait() {
+        Ok(Some(status)) if !status.success() => Err(could_not()),
+        _ => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
 }
 
 impl Failure {
@@ -1019,6 +1116,7 @@ impl Failure {
         Failure {
             message: message.into(),
             fix: None,
+            sign_in: None,
         }
     }
 
@@ -1026,7 +1124,13 @@ impl Failure {
         Failure {
             message: message.into(),
             fix: Some(fix.into()),
+            sign_in: None,
         }
+    }
+
+    fn signing_in(mut self, s: SignIn) -> Failure {
+        self.sign_in = Some(s);
+        self
     }
 
     pub fn switched_off() -> Failure {
@@ -1036,8 +1140,9 @@ impl Failure {
     pub fn not_signed_in() -> Failure {
         Failure::with_fix(
             "Claude is not signed in.",
-            "Run `claude` in a terminal and sign in, then try again.",
+            "Sign in to Claude Code; Foil asks again when you come back.",
         )
+        .signing_in(SignIn::Claude)
     }
 
     pub fn not_installed() -> Failure {
@@ -1052,17 +1157,17 @@ impl Failure {
     }
 
     pub fn offline(name: &str) -> Failure {
-        Failure {
-            message: format!("{name} could not be reached."),
-            fix: Some("Check your internet connection, then try again.".into()),
-        }
+        Failure::with_fix(
+            &format!("{name} could not be reached."),
+            "Check your internet connection, then try again.",
+        )
     }
 
     pub fn busy(name: &str) -> Failure {
-        Failure {
-            message: format!("{name} is busy or your usage limit is reached."),
-            fix: Some("Try again later.".into()),
-        }
+        Failure::with_fix(
+            &format!("{name} is busy or your usage limit is reached."),
+            "Try again later.",
+        )
     }
 
     pub fn no_answer(name: &str) -> Failure {
@@ -1575,8 +1680,9 @@ pub fn api_failure(status: u16, source: &CredentialSource) -> Failure {
     match (status, source) {
         (401 | 403, CredentialSource::AntCli) => Failure::with_fix(
             "Your Claude sign-in through Anthropic's ant program has expired or was refused.",
-            &format!("Sign in with ant again. {other}"),
-        ),
+            &format!("Sign in again; Foil asks again when you come back. {other}"),
+        )
+        .signing_in(SignIn::Ant),
         (401 | 403, CredentialSource::Env) => Failure::with_fix(
             "The Anthropic API refused the key in ANTHROPIC_API_KEY.",
             &format!("Set a working key there. {other}"),
@@ -1803,10 +1909,7 @@ impl Agent for Endpoint {
 
 /// An endpoint error in plain words.
 pub fn endpoint_failure(name: &str, status: Option<u16>) -> Failure {
-    let f = |m: String, fix: &str| Failure {
-        message: m,
-        fix: Some(fix.into()),
-    };
+    let f = |m: String, fix: &str| Failure::with_fix(&m, fix);
     match status {
         Some(401 | 403) => f(
             format!("{name} refused the key."),
@@ -3561,5 +3664,53 @@ exit 1"#;
             ask(AgentChoice::Use("claude")),
             Err(Failure::not_signed_in())
         );
+    }
+
+    #[test]
+    fn a_sign_in_is_offered_as_a_button_never_as_a_command_to_type() {
+        let f = Failure::not_signed_in();
+        assert_eq!(f.sign_in, Some(SignIn::Claude));
+        let fix = f.fix.unwrap();
+        assert!(!fix.contains('`') && !fix.contains("terminal"), "{fix}");
+        let expired = api_failure(401, &CredentialSource::AntCli);
+        assert_eq!(expired.sign_in, Some(SignIn::Ant));
+        assert!(!expired.fix.unwrap().contains("ant auth"));
+        // Other failures have no sign-in.
+        assert_eq!(Failure::offline("Claude").sign_in, None);
+    }
+
+    #[test]
+    fn the_sign_in_terminal_runs_exactly_that_program_with_a_clean_environment() {
+        let env = vec![("HOME".to_string(), "/home/u".to_string())];
+        let a = sign_in_args(
+            SignIn::Ant,
+            Path::new("/usr/bin/ant"),
+            Path::new("/state/claude-cwd"),
+            &env,
+        );
+        assert_eq!(
+            a,
+            [
+                "--title=Foil: sign in",
+                "--hold",
+                "--dir=/state/claude-cwd",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "-C",
+                "/state/claude-cwd",
+                "HOME=/home/u",
+                "/usr/bin/ant",
+                "auth",
+                "login",
+            ]
+        );
+        let c = sign_in_args(
+            SignIn::Claude,
+            Path::new("/usr/bin/claude"),
+            Path::new("/d"),
+            &[],
+        );
+        assert_eq!(c.last().map(String::as_str), Some("/usr/bin/claude"));
     }
 }

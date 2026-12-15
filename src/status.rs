@@ -1,6 +1,9 @@
-//! The one-glance verdict shown at the top of the window.
+//! The one-glance verdict shown at the top of the window, as a list of
+//! structured checks. The verdict sentence, its links, the attention count,
+//! the review and the inspector's rows are all built from this one list.
 
 use crate::firewall::Status as Firewall;
+use crate::firewall::software::Job;
 use crate::net::Snapshot;
 use crate::scan::{Engine, Outcome, ScanReport};
 use std::collections::BTreeSet;
@@ -24,10 +27,160 @@ impl Level {
     }
 }
 
+/// What one check is about, and in which state. Stable across refreshes,
+/// so the window can select a check and keep it selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The fast scanner (the ClamAV daemon) is ready.
+    Scanner,
+    ScannerMissing,
+    /// ClamAV works, but scans use the slow scanner: its daemon is not
+    /// running.
+    SlowScanner,
+    Signatures,
+    NoSignatures,
+    OldSignatures,
+    /// The last scan was clean (or its threats are in quarantine).
+    Scan,
+    NoScan,
+    ScanFailed,
+    OldScan,
+    Threats,
+    /// No unexpected port is open to the network.
+    Ports,
+    OpenPorts,
+    Firewall,
+    FirewallOff,
+    FirewallMissing,
+    FirewallUnreadable,
+    /// The city database for the map is not there.
+    MapMissing,
+    MapUnreadable,
+    MapOld,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 20] = [
+        Kind::Scanner,
+        Kind::ScannerMissing,
+        Kind::SlowScanner,
+        Kind::Signatures,
+        Kind::NoSignatures,
+        Kind::OldSignatures,
+        Kind::Scan,
+        Kind::NoScan,
+        Kind::ScanFailed,
+        Kind::OldScan,
+        Kind::Threats,
+        Kind::Ports,
+        Kind::OpenPorts,
+        Kind::Firewall,
+        Kind::FirewallOff,
+        Kind::FirewallMissing,
+        Kind::FirewallUnreadable,
+        Kind::MapMissing,
+        Kind::MapUnreadable,
+        Kind::MapOld,
+    ];
+
+    /// Its name in a link: "FirewallOff".
+    pub fn name(self) -> String {
+        format!("{self:?}")
+    }
+
+    pub fn from_name(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == s)
+    }
+
+    /// Optional: offered quietly under "Set up", never part of the verdict.
+    pub fn setup(self) -> bool {
+        matches!(
+            self,
+            Kind::SlowScanner | Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld
+        )
+    }
+
+    /// What Foil offers to do about it; `None` when all is well.
+    pub fn fix(self) -> Option<Fix> {
+        Some(match self {
+            Kind::ScannerMissing | Kind::NoSignatures | Kind::SlowScanner => {
+                Fix::Helper(Job::SetUpScanner)
+            }
+            Kind::OldSignatures => Fix::Helper(Job::UpdateSignatures),
+            Kind::NoScan | Kind::ScanFailed | Kind::OldScan => Fix::Scan,
+            Kind::Threats | Kind::OpenPorts => Fix::Review,
+            Kind::FirewallOff => Fix::FirewallOn,
+            Kind::FirewallMissing => Fix::Helper(Job::InstallFirewall),
+            Kind::FirewallUnreadable => Fix::LookAgain,
+            Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => Fix::Map,
+            Kind::Scanner | Kind::Signatures | Kind::Scan | Kind::Ports | Kind::Firewall => {
+                return None;
+            }
+        })
+    }
+}
+
+/// What Foil does about a check, from its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fix {
+    /// One of the helper's software requests (asks for the password).
+    Helper(Job),
+    FirewallOn,
+    Scan,
+    /// Download the city database (no password).
+    Map,
+    /// Threats and open ports: one by one, each with its own choices.
+    Review,
+    /// Nothing Foil may change: it reads again.
+    LookAgain,
+}
+
+impl Fix {
+    /// What `foil --self-check` says Foil offers, instead of a command.
+    pub fn offer(self) -> &'static str {
+        match self {
+            Fix::Helper(Job::UpdateSignatures) => "Foil can update them: open Foil",
+            Fix::Helper(_) => "Foil can set this up: open Foil",
+            Fix::FirewallOn => "Foil can turn it on: open Foil",
+            Fix::Scan => "Foil can scan now: open Foil",
+            Fix::Map => "Foil can download it: open Foil",
+            Fix::Review => "Foil shows what to do about each: open Foil",
+            Fix::LookAgain => "Foil looks again by itself; there is nothing to set up",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
+    pub kind: Kind,
     pub level: Level,
+    /// The verdict's words for it: "postgres on port 5432 is open to your
+    /// network".
     pub text: String,
+    /// What it concerns: the paths of open threats, the keys of open
+    /// ports, or why the last scan failed.
+    pub about: Vec<String>,
+}
+
+impl Check {
+    fn new(kind: Kind, level: Level, text: impl Into<String>) -> Check {
+        Check {
+            kind,
+            level,
+            text: text.into(),
+            about: Vec::new(),
+        }
+    }
+
+    fn about(mut self, about: Vec<String>) -> Check {
+        self.about = about;
+        self
+    }
+
+    /// It counts against the verdict.
+    pub fn needs_attention(&self) -> bool {
+        self.level != Level::Ok
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +191,28 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    /// The verdict over `checks`: the worst level among them.
+    pub fn of(checks: Vec<Check>) -> Verdict {
+        let level = checks.iter().map(|c| c.level).max().unwrap_or(Level::Ok);
+        let headline = match level {
+            Level::Ok => "Protected",
+            Level::Warn => "Worth a look",
+            Level::Bad => "Action needed",
+        };
+        Verdict {
+            level,
+            headline,
+            checks,
+        }
+    }
+
+    /// The checks the sentence names: those at the verdict's level.
+    pub fn named(&self) -> impl Iterator<Item = &Check> {
+        self.checks
+            .iter()
+            .filter(move |c| c.level == self.level && self.level != Level::Ok)
+    }
+
     /// One sentence naming what needs attention: "Worth a look: postgres on
     /// port 5432 is open to your network".
     pub fn sentence(&self) -> String {
@@ -52,26 +227,23 @@ impl Verdict {
     }
 
     pub fn subline(&self) -> String {
-        let worst: Vec<&str> = self
-            .checks
-            .iter()
-            .filter(|c| c.level == self.level)
-            .map(|c| c.text.as_str())
-            .collect();
-        if self.level == Level::Ok {
+        let texts: Vec<&str> = if self.level == Level::Ok {
             self.checks
                 .iter()
+                .filter(|c| !c.kind.setup() || c.kind == Kind::SlowScanner)
                 .map(|c| c.text.as_str())
-                .collect::<Vec<_>>()
-                .join("  ·  ")
+                .collect()
         } else {
-            worst.join("  ·  ")
-        }
+            self.named().map(|c| c.text.as_str()).collect()
+        };
+        texts.join("  ·  ")
     }
 }
 
 pub const STALE_SIGNATURES: Duration = Duration::from_secs(3 * 24 * 3600);
 pub const STALE_SCAN_SECS: u64 = 7 * 24 * 3600;
+/// DB-IP publishes a new city database every month.
+pub const MAP_OLD_DAYS: u64 = 45;
 
 pub fn human_age(d: Duration) -> String {
     let s = d.as_secs();
@@ -107,22 +279,218 @@ pub fn evaluate(
 /// the computer is protected, whatever else is fine.
 pub fn firewall_check(fw: Firewall) -> Check {
     match fw {
-        Firewall::On => Check {
-            level: Level::Ok,
-            text: "Firewall on".into(),
-        },
-        Firewall::Off => Check {
-            level: Level::Warn,
-            text: "The firewall is off".into(),
-        },
-        Firewall::Missing => Check {
-            level: Level::Warn,
-            text: "No firewall is installed, so nothing keeps other computers out".into(),
-        },
-        Firewall::Unreadable => Check {
-            level: Level::Warn,
-            text: "Foil cannot read the firewall's settings, so it cannot tell what gets in".into(),
-        },
+        Firewall::On => Check::new(Kind::Firewall, Level::Ok, "Firewall on"),
+        Firewall::Off => Check::new(Kind::FirewallOff, Level::Warn, "The firewall is off"),
+        Firewall::Missing => Check::new(
+            Kind::FirewallMissing,
+            Level::Warn,
+            "No firewall is installed, so nothing keeps other computers out",
+        ),
+        Firewall::Unreadable => Check::new(
+            Kind::FirewallUnreadable,
+            Level::Warn,
+            "Foil cannot read the firewall's settings, so it cannot tell what gets in",
+        ),
+    }
+}
+
+/// The virus scanner: missing, the slow one, or the fast one.
+pub fn scanner_check(engine: Option<Engine>) -> Check {
+    match engine {
+        None => Check::new(
+            Kind::ScannerMissing,
+            Level::Bad,
+            "No virus scanner is installed",
+        ),
+        Some(Engine::Daemon) => Check::new(Kind::Scanner, Level::Ok, "ClamAV daemon running"),
+        Some(Engine::Standalone) => Check::new(
+            Kind::SlowScanner,
+            Level::Ok,
+            "ClamAV ready, without its fast scanner",
+        ),
+    }
+}
+
+/// The virus signatures, when there is a scanner to use them.
+pub fn signatures_check(age: Option<Duration>) -> Check {
+    match age {
+        None => Check::new(Kind::NoSignatures, Level::Bad, "No virus signatures"),
+        Some(a) if a > STALE_SIGNATURES => Check::new(
+            Kind::OldSignatures,
+            Level::Warn,
+            format!("Signatures updated {}", human_age(a)),
+        ),
+        Some(a) => Check::new(
+            Kind::Signatures,
+            Level::Ok,
+            format!("Signatures {}", human_age(a)),
+        ),
+    }
+}
+
+/// Open threats, named by file: "eicar was flagged as a threat".
+pub fn threats_check(paths: Vec<String>) -> Check {
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .map_or(p.clone(), |n| n.to_string_lossy().into_owned())
+        })
+        .collect();
+    let text = match names.as_slice() {
+        [one] => format!("{one} was flagged as a threat"),
+        many => format!("{} threats found: {}", many.len(), name_list(many)),
+    };
+    Check::new(Kind::Threats, Level::Bad, text).about(paths)
+}
+
+/// The city database the map needs. Optional, so never part of the
+/// verdict: `None` when it is there and recent.
+pub fn map_check(state: &crate::geo::DbState) -> Option<Check> {
+    use crate::geo::DbState;
+    Some(match state {
+        DbState::Missing => Check::new(
+            Kind::MapMissing,
+            Level::Ok,
+            "Places are not on the map: the free city database is not installed",
+        ),
+        DbState::Unreadable => Check::new(
+            Kind::MapUnreadable,
+            Level::Ok,
+            "Places are not on the map: the city database cannot be read",
+        ),
+        DbState::Installed { age_days } if *age_days > MAP_OLD_DAYS => Check::new(
+            Kind::MapOld,
+            Level::Ok,
+            format!("The city database is {age_days} days old"),
+        ),
+        DbState::Installed { .. } => return None,
+    })
+}
+
+/// Why a scan failed, in plain words, from what the scan report says.
+pub fn scan_failure(errors: &[String]) -> String {
+    const PLAIN: &str = "The scanner stopped with an error.";
+    let Some(first) = errors.first() else {
+        return PLAIN.into();
+    };
+    let lower = first.to_ascii_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| lower.contains(w));
+    if has(&["no supported database", "database initiali", "cl_load"]) {
+        return "The scanner has no virus signatures to check against.".into();
+    }
+    if has(&["clamd", "connect", "socket"]) {
+        return "The fast scanner could not be reached.".into();
+    }
+    if has(&[
+        "exited with",
+        "stopped unexpectedly",
+        "could not read which file",
+    ]) {
+        return PLAIN.into();
+    }
+    let clean: String = first
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    // A sentence Foil wrote ("There are no folders to scan: …"); anything
+    // else is the scanner's own output, which is not shown as it is.
+    if clean.starts_with(|c: char| c.is_uppercase())
+        && clean.ends_with('.')
+        && !clean.starts_with("ERROR")
+        && !clean.starts_with("WARNING")
+        && !clean.starts_with("LibClamAV")
+    {
+        clean
+    } else {
+        PLAIN.into()
+    }
+}
+
+/// The last scan: none, failed, threats, too long ago, or fine.
+pub fn scan_check(scan: Option<&ScanReport>, now: u64) -> Check {
+    let Some(r) = scan else {
+        return Check::new(Kind::NoScan, Level::Warn, "No scan yet");
+    };
+    let open: Vec<String> = r
+        .findings
+        .iter()
+        .filter(|f| !f.quarantined)
+        .map(|f| f.path.clone())
+        .collect();
+    let age = Duration::from_secs(now.saturating_sub(r.time));
+    match r.outcome {
+        Outcome::Infected if !open.is_empty() => threats_check(open),
+        Outcome::Failed => Check::new(Kind::ScanFailed, Level::Warn, "Last scan failed")
+            .about(vec![scan_failure(&r.errors)]),
+        _ if age.as_secs() > STALE_SCAN_SECS => Check::new(
+            Kind::OldScan,
+            Level::Warn,
+            format!("Last scan {}", human_age(age)),
+        ),
+        Outcome::Infected => Check::new(Kind::Scan, Level::Ok, "Threats quarantined"),
+        Outcome::Clean => Check::new(
+            Kind::Scan,
+            Level::Ok,
+            format!("Scan clean, {}", human_age(age)),
+        ),
+    }
+}
+
+/// One port open to the network, as the verdict names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenPort {
+    pub key: String,
+    pub port: u16,
+    /// `None` when Foil cannot see the program (another user's).
+    pub program: Option<String>,
+}
+
+/// Ports open to the network that are not marked expected, in port order.
+pub fn ports_check(open: &[OpenPort]) -> Check {
+    let keys = open.iter().map(|p| p.key.clone()).collect();
+    match open {
+        [] => Check::new(
+            Kind::Ports,
+            Level::Ok,
+            "No unexpected ports open to the network",
+        ),
+        [p] => Check::new(
+            Kind::OpenPorts,
+            Level::Warn,
+            format!(
+                "{} is open to your network",
+                match &p.program {
+                    Some(name) => format!("{name} on port {}", p.port),
+                    None => format!("Port {}", p.port),
+                }
+            ),
+        )
+        .about(keys),
+        many => {
+            let mut names: Vec<String> = Vec::new();
+            for p in many {
+                let name = p
+                    .program
+                    .clone()
+                    .unwrap_or_else(|| format!("port {}", p.port));
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Check::new(
+                Kind::OpenPorts,
+                Level::Warn,
+                format!(
+                    "{} ports are open to your network: {}",
+                    many.len(),
+                    name_list(&names)
+                ),
+            )
+            .about(keys)
+        }
     }
 }
 
@@ -153,20 +521,6 @@ pub fn unexpected_ports<'a>(
     v
 }
 
-/// "postgres on port 5432", or "port 5353" for a service Foil cannot see.
-fn port_name(s: &crate::net::Socket) -> String {
-    match &s.process {
-        Some(p) => format!("{p} on port {}", s.local_port),
-        None => format!("Port {}", s.local_port),
-    }
-}
-
-fn short_name(s: &crate::net::Socket) -> String {
-    s.process
-        .clone()
-        .unwrap_or_else(|| format!("port {}", s.local_port))
-}
-
 pub fn evaluate_with(
     engine: Option<Engine>,
     signature_age: Option<Duration>,
@@ -176,130 +530,47 @@ pub fn evaluate_with(
     now: u64,
     expected: &BTreeSet<String>,
 ) -> Verdict {
-    let mut checks = Vec::new();
-
-    checks.push(match engine {
-        None => Check {
-            level: Level::Bad,
-            text: "ClamAV is not installed".into(),
-        },
-        Some(Engine::Daemon) => Check {
-            level: Level::Ok,
-            text: "ClamAV daemon running".into(),
-        },
-        Some(Engine::Standalone) => Check {
-            level: Level::Ok,
-            text: "ClamAV ready".into(),
-        },
-    });
-
+    let mut checks = vec![scanner_check(engine)];
     if engine.is_some() {
-        checks.push(match signature_age {
-            None => Check {
-                level: Level::Bad,
-                text: "No virus signatures (run freshclam)".into(),
-            },
-            Some(a) if a > STALE_SIGNATURES => Check {
-                level: Level::Warn,
-                text: format!("Signatures updated {}", human_age(a)),
-            },
-            Some(a) => Check {
-                level: Level::Ok,
-                text: format!("Signatures {}", human_age(a)),
-            },
-        });
+        checks.push(signatures_check(signature_age));
     }
-
-    checks.push(match scan {
-        None => Check {
-            level: Level::Warn,
-            text: "No scan yet".into(),
-        },
-        Some(r) => {
-            let open = r.findings.iter().filter(|f| !f.quarantined).count();
-            let age = Duration::from_secs(now.saturating_sub(r.time));
-            match r.outcome {
-                Outcome::Infected if open > 0 => {
-                    let names: Vec<String> = r
-                        .findings
-                        .iter()
-                        .filter(|f| !f.quarantined)
-                        .map(|f| {
-                            Path::new(&f.path)
-                                .file_name()
-                                .map_or(f.path.clone(), |n| n.to_string_lossy().into_owned())
-                        })
-                        .collect();
-                    Check {
-                        level: Level::Bad,
-                        text: if open == 1 {
-                            format!("{} was flagged as a threat", names[0])
-                        } else {
-                            format!("{open} threats found: {}", name_list(&names))
-                        },
-                    }
-                }
-                Outcome::Failed => Check {
-                    level: Level::Warn,
-                    text: "Last scan failed".into(),
-                },
-                _ if age.as_secs() > STALE_SCAN_SECS => Check {
-                    level: Level::Warn,
-                    text: format!("Last scan {}", human_age(age)),
-                },
-                Outcome::Infected => Check {
-                    level: Level::Ok,
-                    text: "Threats quarantined".into(),
-                },
-                Outcome::Clean => Check {
-                    level: Level::Ok,
-                    text: format!("Scan clean, {}", human_age(age)),
-                },
-            }
-        }
-    });
-
-    let open = unexpected_ports(net, expected);
-    checks.push(match open.as_slice() {
-        [] => Check {
-            level: Level::Ok,
-            text: "No unexpected ports open to the network".into(),
-        },
-        [s] => Check {
-            level: Level::Warn,
-            text: format!("{} is open to your network", port_name(s)),
-        },
-        many => {
-            let mut names: Vec<String> = Vec::new();
-            for name in many.iter().map(|s| short_name(s)) {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            Check {
-                level: Level::Warn,
-                text: format!(
-                    "{} ports are open to your network: {}",
-                    many.len(),
-                    name_list(&names)
-                ),
-            }
-        }
-    });
-
+    checks.push(scan_check(scan, now));
+    let open: Vec<OpenPort> = unexpected_ports(net, expected)
+        .into_iter()
+        .map(|s| OpenPort {
+            key: crate::expected::key(s),
+            port: s.local_port,
+            program: s.process.clone(),
+        })
+        .collect();
+    checks.push(ports_check(&open));
     checks.push(firewall_check(firewall));
+    Verdict::of(checks)
+}
 
-    let level = checks.iter().map(|c| c.level).max().unwrap_or(Level::Ok);
-    let headline = match level {
-        Level::Ok => "Protected",
-        Level::Warn => "Worth a look",
-        Level::Bad => "Action needed",
-    };
-    Verdict {
-        level,
-        headline,
-        checks,
+/// The checks as lines for `foil --self-check`: each with what Foil offers
+/// to do about it in its window, never a command to type.
+pub fn report(v: &Verdict) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in &v.checks {
+        let tag = if c.kind.setup() {
+            "set up"
+        } else {
+            c.level.css()
+        };
+        out.push(format!("  [{tag:<6}] {}", c.text));
+        if c.kind == Kind::ScanFailed
+            && let Some(why) = c.about.first()
+        {
+            out.push(format!("           {why}"));
+        }
+        if let Some(fix) = c.kind.fix()
+            && (c.needs_attention() || c.kind.setup())
+        {
+            out.push(format!("           {}", fix.offer()));
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -349,6 +620,7 @@ mod tests {
         assert_eq!(v.level, Level::Ok);
         assert_eq!(v.headline, "Protected");
         assert!(v.subline().contains("Scan clean, 10 min ago"));
+        assert!(v.checks.iter().all(|c| c.kind.fix().is_none()));
     }
 
     #[test]
@@ -365,6 +637,9 @@ mod tests {
         assert_eq!(v.level, Level::Bad);
         assert_eq!(v.subline(), "eicar was flagged as a threat");
         assert_eq!(v.sentence(), "Action needed: eicar was flagged as a threat");
+        let threats = v.named().next().unwrap();
+        assert_eq!(threats.kind, Kind::Threats);
+        assert_eq!(threats.about, ["/x/eicar"]);
     }
 
     #[test]
@@ -397,6 +672,161 @@ mod tests {
         assert_eq!(v.level, Level::Warn);
         assert!(v.subline().contains("Signatures updated 4 days ago"));
         assert!(v.subline().contains("Last scan 10 days ago"));
+    }
+
+    fn kinds(v: &Verdict) -> Vec<Kind> {
+        v.checks.iter().map(|c| c.kind).collect()
+    }
+
+    #[test]
+    fn every_failing_check_has_a_kind_a_level_and_a_fix_and_no_command() {
+        let failed = ScanReport {
+            errors: vec!["clamdscan exited with code 2".into()],
+            ..scan(Outcome::Failed, vec![], NOW)
+        };
+        let v = evaluate_with(
+            Some(Engine::Standalone),
+            None,
+            Some(&failed),
+            &Snapshot::default(),
+            Firewall::Missing,
+            NOW,
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            kinds(&v),
+            [
+                Kind::SlowScanner,
+                Kind::NoSignatures,
+                Kind::ScanFailed,
+                Kind::Ports,
+                Kind::FirewallMissing
+            ]
+        );
+        assert_eq!(v.level, Level::Bad);
+        assert_eq!(v.sentence(), "Action needed: No virus signatures");
+        for c in &v.checks {
+            assert!(
+                !c.text.contains("run ") && !c.text.contains("freshclam"),
+                "{c:?}"
+            );
+            if c.needs_attention() || c.kind.setup() {
+                assert!(c.kind.fix().is_some(), "{c:?}");
+            }
+        }
+        assert_eq!(
+            v.checks[2].about,
+            ["The fast scanner could not be reached."],
+            "the reason, in plain words"
+        );
+        // The slow scanner is offered, never counted.
+        assert_eq!(v.checks[0].level, Level::Ok);
+        assert!(v.checks[0].kind.setup());
+    }
+
+    #[test]
+    fn the_scanner_the_signatures_and_the_scan_each_say_what_is_wrong() {
+        assert_eq!(scanner_check(None).kind, Kind::ScannerMissing);
+        assert_eq!(scanner_check(Some(Engine::Daemon)).kind, Kind::Scanner);
+        assert_eq!(signatures_check(None).level, Level::Bad);
+        assert_eq!(signatures_check(Some(HOUR * 100)).kind, Kind::OldSignatures);
+        assert_eq!(signatures_check(Some(HOUR)).kind, Kind::Signatures);
+        assert_eq!(scan_check(None, NOW).kind, Kind::NoScan);
+        assert_eq!(
+            Kind::OldSignatures.fix(),
+            Some(Fix::Helper(Job::UpdateSignatures))
+        );
+        for k in [Kind::ScannerMissing, Kind::NoSignatures, Kind::SlowScanner] {
+            assert_eq!(k.fix(), Some(Fix::Helper(Job::SetUpScanner)), "{k:?}");
+        }
+        assert_eq!(
+            Kind::FirewallMissing.fix(),
+            Some(Fix::Helper(Job::InstallFirewall))
+        );
+        assert_eq!(Kind::ScanFailed.fix(), Some(Fix::Scan));
+    }
+
+    #[test]
+    fn the_map_is_offered_quietly_and_never_turns_the_verdict() {
+        use crate::geo::DbState;
+        for (state, kind) in [
+            (DbState::Missing, Some(Kind::MapMissing)),
+            (DbState::Unreadable, Some(Kind::MapUnreadable)),
+            (DbState::Installed { age_days: 60 }, Some(Kind::MapOld)),
+            (DbState::Installed { age_days: 20 }, None),
+        ] {
+            let c = map_check(&state);
+            assert_eq!(c.as_ref().map(|c| c.kind), kind, "{state:?}");
+            if let Some(c) = c {
+                assert_eq!(c.level, Level::Ok);
+                assert!(c.kind.setup());
+                assert_eq!(c.kind.fix(), Some(Fix::Map));
+                let r = scan(Outcome::Clean, vec![], NOW - 600);
+                let mut checks = evaluate_with(
+                    Some(Engine::Daemon),
+                    Some(HOUR),
+                    Some(&r),
+                    &Snapshot::default(),
+                    Firewall::On,
+                    NOW,
+                    &BTreeSet::new(),
+                )
+                .checks;
+                checks.push(c);
+                let v = Verdict::of(checks);
+                assert_eq!(v.sentence(), "Protected: nothing needs your attention");
+            }
+        }
+    }
+
+    #[test]
+    fn why_a_scan_failed_is_said_in_plain_words() {
+        let s = |e: &str| scan_failure(&[e.to_string()]);
+        assert_eq!(
+            s("There are no folders to scan: ~/Music no longer exists."),
+            "There are no folders to scan: ~/Music no longer exists."
+        );
+        assert_eq!(
+            s("ERROR: Could not connect to clamd on LocalSocket /run/clamav/clamd.ctl"),
+            "The fast scanner could not be reached."
+        );
+        assert_eq!(
+            s("LibClamAV Error: cli_loaddbdir(): No supported database files found"),
+            "The scanner has no virus signatures to check against."
+        );
+        assert_eq!(
+            s("clamscan stopped unexpectedly"),
+            "The scanner stopped with an error."
+        );
+        assert_eq!(
+            s("lstat() failed: weird"),
+            "The scanner stopped with an error."
+        );
+        assert_eq!(scan_failure(&[]), "The scanner stopped with an error.");
+    }
+
+    #[test]
+    fn the_self_check_offers_what_the_window_does_never_a_command() {
+        let v = evaluate_with(
+            None,
+            None,
+            None,
+            &Snapshot::default(),
+            Firewall::Off,
+            NOW,
+            &BTreeSet::new(),
+        );
+        let lines = report(&v).join("\n");
+        assert!(
+            lines.contains("[bad   ] No virus scanner is installed"),
+            "{lines}"
+        );
+        assert!(lines.contains("Foil can set this up: open Foil"), "{lines}");
+        assert!(lines.contains("Foil can scan now: open Foil"), "{lines}");
+        assert!(lines.contains("Foil can turn it on: open Foil"), "{lines}");
+        for word in ["sudo", "systemctl", "freshclam", "pacman", "run "] {
+            assert!(!lines.contains(word), "{word} in {lines}");
+        }
     }
 
     fn listener(port: u16, process: &str) -> crate::net::Socket {
@@ -443,6 +873,10 @@ mod tests {
         assert_eq!(
             v.sentence(),
             "Worth a look: 3 ports are open to your network: sshd, node and postgres"
+        );
+        assert_eq!(
+            v.named().next().unwrap().about,
+            ["tcp/22/sshd", "tcp/3000/node", "tcp/5432/postgres"]
         );
         let v = eval(&["tcp/22/sshd", "tcp/3000/node"]);
         assert_eq!(

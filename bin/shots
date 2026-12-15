@@ -9,7 +9,13 @@
 # in; "claude" is the old name), scan (scan-folder: one folder picked during it), threat, settings (the settings sheet
 # open), protect / confirm / changes (a port's protective rows, the page
 # that asks before a block, the overview listing what Foil changed; not
-# in the default set), agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
+# in the default set), what Foil sets up from its window (not in the
+# default set either): scanner-missing, signatures-old, firewall-missing,
+# no-map (no city database), map (its download a third through),
+# helper-step (the scanner being set up, a step under way), setup-confirm
+# (the page that asks before setting up the scanner) and sign-in (a second
+# opinion that failed because the agent is not signed in),
+# agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
 # backdrop), translucent (the window at 80 % over that backdrop),
 # quarantine (the overview's Quarantine list open), quarantined (one file in
 # quarantine), restore (the page that asks before putting one back), first
@@ -107,6 +113,10 @@ steps_for() {
   local state=$1 png=$2 settle="wait:2500"
   case $state in
     overview|overview@*|threat) echo "$settle;window:$png;quit" ;;
+    scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step)
+      echo "$settle;window:$png;quit" ;;
+    setup-confirm) echo "$settle;check:ScannerMissing;wait:600;enter;wait:900;window:$png;quit" ;;
+    sign-in) echo "$settle;r;wait:600;a;wait:2500;window:$png;quit" ;;
     selected) echo "$settle;tab;enter;wait:900;window:$png;quit" ;;
     review) echo "$settle;r;wait:900;window:$png;quit" ;;
     opinion|claude) echo "$settle;r;wait:600;a;wait:4000;window:$png;quit" ;;
@@ -196,8 +206,11 @@ for w in $widths; do
       [[ $state == threat || $state == scan || $state == first || $state == warnings ]] && demo=$state
       [[ $state == unreadable ]] && demo=warnings
       [[ $state == scan-folder ]] && demo=scan
+      [[ $state =~ ^(scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step)$ ]] && demo=$state
+      [[ $state == setup-confirm ]] && demo=scanner-missing
       (
         [[ $live == 1 ]] && unset FOIL_DEMO || export FOIL_DEMO=$demo
+        [[ $state == sign-in ]] && export FOIL_DEMO_AGENT=fail
         [[ -n $cell_theme ]] && export FOIL_THEME_DIR=$cell_theme
         [[ $state == opacity || $state == translucent ]] && export FOIL_SHOT_BACKDROP=1
         exec env FOIL_STANDALONE=1 GDK_DEBUG=no-portals GDK_BACKEND=broadway \

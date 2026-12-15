@@ -2,7 +2,8 @@
 <!DOCTYPE policyconfig PUBLIC
   "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
   "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
-<!-- One action per request of foil-helper, so the password prompt names what
+<!-- One action per request of foil-helper (firewall changes and setting up
+     the virus scanner and the firewall), so the password prompt names what
      is about to change. The password is asked every time (auth_admin, never
      kept), only at this computer's own screen. -->
 <policyconfig>
@@ -41,5 +42,26 @@
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">firewall-on</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.set-up-scanner">
+    <description>Set up the virus scanner</description>
+    <message>Foil wants to install the ClamAV virus scanner, download its virus signatures and start it</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">set-up-scanner</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.update-signatures">
+    <description>Update the virus signatures</description>
+    <message>Foil wants to download the newest virus signatures for ClamAV</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">update-signatures</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.install-firewall">
+    <description>Install the firewall and turn it on</description>
+    <message>Foil wants to install the ufw firewall and turn it on</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install-firewall</annotate>
   </action>
 </policyconfig>

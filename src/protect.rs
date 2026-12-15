@@ -1,12 +1,14 @@
 //! What the user can do about what Foil shows: block an address, close a
 //! port, turn the firewall on, stop a program, and take each block out
-//! again. This is the layer between the window and `firewall`.
+//! again; and set up what Foil stands on (the virus scanner, the firewall).
+//! This is the layer between the window and `firewall`.
 //!
 //! Every action has a `confirm` text that says in plain words what will
-//! happen, with the exact firewall rule, before anything is done. Firewall
-//! changes ask for the password (through Foil's helper); stopping one of the
-//! user's own programs does not.
+//! happen, with the exact firewall rule or program steps, before anything is
+//! done. Firewall changes and setting up software ask for the password
+//! (through Foil's helper); stopping one of the user's own programs does not.
 
+use crate::firewall::software::Step;
 use crate::firewall::{self, Life, Request, Status, Target};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -24,6 +26,10 @@ pub enum Act {
     Unblock(Vec<Target>),
     UnblockAll,
     FirewallOn,
+    /// Set up software through the helper: the virus scanner, its
+    /// signatures, the firewall. Runs in the background; the window shows
+    /// each step (`setup`).
+    Software(crate::firewall::software::Job),
     /// Stop one of the user's own programs: its processes that hold a
     /// network connection or an open port right now.
     StopProgram {
@@ -130,6 +136,7 @@ fn request(act: &Act) -> Option<Request> {
         Act::Unblock(targets) => Request::Remove(targets.clone()),
         Act::UnblockAll => Request::RemoveAll,
         Act::FirewallOn => Request::FirewallOn,
+        Act::Software(job) => Request::Software(*job),
         Act::StopProgram { .. } | Act::Stop { .. } => return None,
     })
 }
@@ -203,6 +210,10 @@ fn container_caveat(c: &mut Confirm) {
 /// Carry out `act`, blocking: for a firewall change the password prompt
 /// appears first. `Ok(Some(note))` when something was left as it is.
 pub fn perform(act: &Act) -> Result<Option<String>, String> {
+    if let Act::Software(job) = act {
+        // With its steps shown as they come.
+        return crate::setup::run(crate::setup::Job::Helper(*job));
+    }
     match request(act) {
         Some(r) => {
             let notes = firewall::apply(&r)?;
@@ -225,6 +236,7 @@ pub fn done(act: &Act) -> String {
         Act::Unblock(targets) => format!("Removed the block on {}.", list(targets)),
         Act::UnblockAll => "Removed every block Foil added.".into(),
         Act::FirewallOn => "The firewall is on.".into(),
+        Act::Software(job) => crate::setup::Job::Helper(*job).done().into(),
         Act::StopProgram { name } | Act::Stop { name, .. } => format!("Stopped {name}."),
     }
 }
@@ -336,18 +348,65 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
                 "Programs on this computer keep working. Foil never turns the firewall off.".into(),
             ];
         }
+        Act::Software(job) => {
+            software_words(*job, &preview.steps, &mut c);
+            // Waiting for the scanner runs nothing, but is a step.
+            c.password = !preview.steps.is_empty();
+        }
         Act::StopProgram { .. } | Act::Stop { .. } => {}
     }
     c.consequences.extend(preview.notes.iter().cloned());
     if preview.set_up && c.password {
-        c.consequences.push(
-            "First use: Foil sets up its firewall helper, so your password is asked twice this once.".into(),
-        );
+        c.consequences.push(if matches!(act, Act::Software(_)) {
+            "First use: Foil sets up its helper, the small program that does this for it, so your password is asked twice this once.".into()
+        } else {
+            "First use: Foil sets up its firewall helper, so your password is asked twice this once.".into()
+        });
     }
     if !c.password {
         c.consequences.push("Nothing needs to change.".into());
     }
     c
+}
+
+/// What setting up software does, step by step, in plain words.
+fn software_words(job: crate::firewall::software::Job, steps: &[Step], c: &mut Confirm) {
+    use crate::firewall::software::Job;
+    let has = |s: Step| steps.contains(&s);
+    let (question, confirm) = match job {
+        Job::SetUpScanner if has(Step::InstallClamav) => ("Install the virus scanner?", "Install"),
+        Job::SetUpScanner if has(Step::Signatures) => {
+            ("Download the virus signatures?", "Download")
+        }
+        Job::SetUpScanner => ("Start the fast scanner?", "Start"),
+        Job::UpdateSignatures => ("Update the virus signatures?", "Update"),
+        Job::InstallFirewall if has(Step::InstallUfw) => {
+            ("Install the firewall and turn it on?", "Install")
+        }
+        Job::InstallFirewall => ("Turn the firewall on?", "Turn on"),
+    };
+    c.question = question.into();
+    c.confirm = confirm.into();
+    for s in steps {
+        c.consequences.push(
+            match (s, job) {
+                (Step::InstallClamav, _) => "Foil installs ClamAV, the free virus scanner, from Arch Linux's own software servers (about 30 MB to download).",
+                (Step::Signatures, Job::UpdateSignatures) => "It downloads the newest virus signatures from ClamAV's servers: usually a few MB.",
+                (Step::Signatures, _) => "It downloads the virus signatures, what the scanner recognises viruses by, from ClamAV's servers: about 170 MB, which can take several minutes.",
+                (Step::Services, _) => "It starts ClamAV's two background services: one keeps the signatures up to date by itself, the other makes scans much faster. Both start with the computer from now on.",
+                (Step::WaitScanner, _) => "The fast scanner then takes a minute or so to load the signatures.",
+                (Step::InstallUfw, _) => "Foil installs ufw, the firewall Omarchy uses, from Arch Linux's own software servers (well under 1 MB).",
+                (Step::FirewallOn, _) => "It turns the firewall on: other computers can then only connect to what a firewall rule allows. Programs on this computer keep working.",
+                (Step::FirewallService, _) => "The firewall starts with the computer from now on. Foil never turns it off.",
+            }
+            .into(),
+        );
+    }
+    if !steps.is_empty() {
+        c.consequences.push(
+            "You can keep using Foil meanwhile; the list shows how far it got, and the verdict updates by itself when it is done.".into(),
+        );
+    }
 }
 
 fn stop_words(name: &str, copies: usize) -> Confirm {
@@ -627,6 +686,7 @@ mod tests {
             flows: vec!["203.0.113.7".into()],
             notes: vec![],
             set_up: false,
+            steps: vec![],
         };
         let c = words(
             &Act::Block {
@@ -941,5 +1001,77 @@ mod tests {
         assert!(said.contains("Stopped process 10."));
         assert!(said.contains("node (process 11) was asked to stop but is still running"));
         assert!(said.contains("Could not stop node (process 12)."));
+    }
+
+    #[test]
+    fn setting_up_software_says_each_step_its_size_and_the_password() {
+        use crate::firewall::software::Job;
+        let ask = |job: Job, steps: Vec<Step>| {
+            let p = Preview {
+                commands: steps.iter().filter_map(|s| s.command_line()).collect(),
+                steps,
+                ..Preview::default()
+            };
+            words(&Act::Software(job), &p)
+        };
+        let all = ask(
+            Job::SetUpScanner,
+            vec![
+                Step::InstallClamav,
+                Step::Signatures,
+                Step::Services,
+                Step::WaitScanner,
+            ],
+        );
+        assert_eq!(all.question, "Install the virus scanner?");
+        assert_eq!(all.confirm, "Install");
+        assert!(all.password);
+        assert_eq!(
+            all.commands,
+            [
+                "/usr/bin/pacman -S --needed --noconfirm clamav",
+                "/usr/bin/freshclam",
+                "/usr/bin/systemctl enable --now clamav-freshclam.service clamav-daemon.service",
+            ]
+        );
+        let said = all.consequences.join(" ");
+        for words in [
+            "about 30 MB",
+            "about 170 MB",
+            "start with the computer",
+            "keep using Foil",
+        ] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        let sigs = ask(
+            Job::SetUpScanner,
+            vec![Step::Signatures, Step::Services, Step::WaitScanner],
+        );
+        assert_eq!(sigs.question, "Download the virus signatures?");
+        let start = ask(Job::SetUpScanner, vec![Step::Services, Step::WaitScanner]);
+        assert_eq!(start.question, "Start the fast scanner?");
+        assert!(start.password);
+        let update = ask(Job::UpdateSignatures, vec![Step::Signatures]);
+        assert_eq!(update.question, "Update the virus signatures?");
+        assert!(update.consequences[0].contains("a few MB"));
+        let fw = ask(
+            Job::InstallFirewall,
+            vec![Step::InstallUfw, Step::FirewallOn, Step::FirewallService],
+        );
+        assert_eq!(fw.question, "Install the firewall and turn it on?");
+        assert!(fw.consequences.join(" ").contains("never turns it off"));
+        // Nothing left to do: nothing to confirm, no password.
+        let none = ask(Job::SetUpScanner, vec![]);
+        assert!(!none.password);
+        assert!(
+            none.consequences
+                .contains(&"Nothing needs to change.".to_string())
+        );
+        // No consequence tells the person to type a command.
+        for c in [all, sigs, start, update, fw] {
+            for line in c.consequences {
+                assert!(!line.contains("sudo") && !line.contains("run "), "{line}");
+            }
+        }
     }
 }

@@ -2,12 +2,16 @@
 //!
 //! Foil itself runs as the normal user and starts this through `pkexec`,
 //! which asks for the password and names the request. The helper does six
-//! fixed things to the ufw firewall (see `plan::Op`) and nothing else (apart
-//! from putting itself in place, `setup`): each
+//! fixed things to the ufw firewall (see `plan::Op`), three fixed things to
+//! set up the software Foil stands on (see `software::Job`: the virus
+//! scanner, its signatures, the firewall itself), and nothing else (apart
+//! from putting itself in place, `setup`). Each firewall
 //! argument is parsed into a typed value, checked against what would cut
 //! the user off (`guard`), and turned into a fixed list of words for
 //! `/usr/bin/ufw`. No shell, no rule text from outside, and it only ever
-//! removes rules that carry Foil's label in ufw's own files.
+//! removes rules that carry Foil's label in ufw's own files. The software
+//! requests take no arguments at all: what they run is decided from what
+//! the helper reads itself.
 //!
 //! `foil-helper --dry-run <request>` runs as anyone, changes nothing and
 //! prints the exact steps; that is what Foil shows before asking.
@@ -16,6 +20,8 @@ mod guard;
 mod plan;
 mod rules;
 mod setup;
+mod software;
+mod steps;
 
 use plan::{Op, State, Step};
 use std::fs;
@@ -56,7 +62,7 @@ fn root() -> Result<(), String> {
     if fs::metadata("/proc/self").map(|m| m.uid()).ok() == Some(0) {
         Ok(())
     } else {
-        Err("Changing the firewall needs the administrator password.".into())
+        Err("This needs the administrator password.".into())
     }
 }
 
@@ -84,6 +90,21 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
             return setup::uninstall();
         }
         _ => {}
+    }
+    // Setting up software: no arguments, a plan from what is there now.
+    if let Some(job) = software::Job::parse(args) {
+        let steps = software::plan(job?, &steps::facts())?;
+        if dry {
+            for step in &steps {
+                println!("step {}", step.name());
+                if let Some(line) = step.command_line() {
+                    println!("run {line}");
+                }
+            }
+            return Ok(());
+        }
+        root()?;
+        return steps::run(&steps);
     }
     let op = Op::parse(args)?;
     let state = state()?;

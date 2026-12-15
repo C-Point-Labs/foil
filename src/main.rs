@@ -16,6 +16,7 @@ mod quarantine;
 mod scan;
 mod scan_cache;
 mod settings;
+mod setup;
 mod status;
 mod theme;
 mod ui;
@@ -77,7 +78,7 @@ fn self_check() -> std::process::ExitCode {
     let snap = net::snapshot();
     let report = scan::load_report();
     // The same verdict as the window's, the firewall included.
-    let verdict = status::evaluate(
+    let mut verdict = status::evaluate(
         engine,
         scan::signature_age(),
         report.as_ref(),
@@ -85,9 +86,11 @@ fn self_check() -> std::process::ExitCode {
         firewall::read().status,
         scan::now(),
     );
+    // The map is optional: offered, never counted.
+    verdict.checks.extend(status::map_check(&geo::db_state()));
     println!("verdict:  {} ({:?})", verdict.headline, verdict.level);
-    for c in &verdict.checks {
-        println!("  [{:<4}] {}", c.level.css(), c.text);
+    for line in status::report(&verdict) {
+        println!("{line}");
     }
     println!(
         "theme:    {} (accent {}, {})",

@@ -195,6 +195,11 @@ impl Live {
         m.quarantine = quarantined(&crate::quarantine::Quarantine::default());
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_loaded();
+        // The map is optional: offered quietly, never part of the verdict.
+        m.verdict
+            .checks
+            .extend(status::map_check(&self.geo.state()));
+        m.setup = crate::setup::current();
         enrich(&mut m, now, &mut lock(&self.seen));
         m
     }
@@ -338,6 +343,16 @@ impl Live {
                 s.agent = AgentState::Idle;
                 Ok(None)
             }
+            Action::SetUp(job) => {
+                let done = crate::setup::run(job);
+                if job == crate::setup::Job::Map {
+                    // Places go on the map at once, not at the next look.
+                    self.geo.reload();
+                }
+                *lock(&self.net) = None;
+                done
+            }
+            Action::StopSetUp(job) => crate::setup::stop(job),
         };
         self.changed();
         result
@@ -472,6 +487,7 @@ impl Live {
                     subject,
                     message: f.message,
                     fix: f.fix,
+                    sign_in: f.sign_in,
                 };
                 Err(sentence)
             }
@@ -824,6 +840,7 @@ pub fn assemble(i: Inputs) -> Model {
         verdict: Verdict {
             level: v.level,
             text: v.sentence(),
+            checks: v.checks,
         },
         home: i.home,
         programs: crate::model::program_totals(&i.places, &i.timeline.programs),
@@ -854,6 +871,8 @@ pub fn assemble(i: Inputs) -> Model {
         protection: crate::model::Protection::sample(),
         // And this from the quarantine folder.
         quarantine: Vec::new(),
+        // `Live::model` fills this in from the background jobs.
+        setup: Default::default(),
     }
 }
 
@@ -978,7 +997,7 @@ pub fn facts() -> Vec<String> {
             geo::db_path().display()
         ),
         None => format!(
-            "geoip:    {} ({}; foil --geoip downloads it)",
+            "geoip:    {} ({}; Foil can download it: open Foil)",
             match geo::db_state() {
                 geo::DbState::Unreadable => "cannot be read",
                 _ => "not installed",

@@ -88,16 +88,18 @@ pub fn state_at(path: &Path) -> DbState {
     }
     match open_reader(path) {
         None => DbState::Unreadable,
-        Some(r) => {
-            let built = std::time::UNIX_EPOCH + Duration::from_secs(r.metadata().build_epoch);
-            let age = std::time::SystemTime::now()
-                .duration_since(built)
-                .unwrap_or_default();
-            DbState::Installed {
-                age_days: age.as_secs() / 86_400,
-            }
-        }
+        Some(r) => DbState::Installed {
+            age_days: age_of(r.metadata().build_epoch).as_secs() / 86_400,
+        },
     }
+}
+
+/// How long ago a database was built.
+fn age_of(build_epoch: u64) -> Duration {
+    let built = std::time::UNIX_EPOCH + Duration::from_secs(build_epoch);
+    std::time::SystemTime::now()
+        .duration_since(built)
+        .unwrap_or_default()
 }
 
 /// `$XDG_DATA_HOME/foil/dbip-city-lite.mmdb`, or `FOIL_GEOIP`.
@@ -129,7 +131,6 @@ impl GeoDb {
 
     /// Open the file again now (after a download, say). True when a
     /// database is loaded afterwards.
-    #[allow(dead_code)] // for the window's download button
     pub fn reload(&self) -> bool {
         let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         l.stamp = stamp(&self.path);
@@ -155,6 +156,18 @@ impl GeoDb {
 
     pub fn is_loaded(&self) -> bool {
         self.reader().is_some()
+    }
+
+    /// Whether the database is there and how old, from the one this
+    /// follows (no second opening of the file).
+    pub fn state(&self) -> DbState {
+        match self.reader() {
+            Some(r) => DbState::Installed {
+                age_days: age_of(r.metadata().build_epoch).as_secs() / 86_400,
+            },
+            None if std::fs::symlink_metadata(&self.path).is_ok() => DbState::Unreadable,
+            None => DbState::Missing,
+        }
     }
 
     /// "DBIP-City-Lite 2026-12" style description, for `--self-check`.
@@ -869,10 +882,12 @@ mod tests {
         assert_eq!(state_at(&p), DbState::Missing);
         let db = GeoDb::at(p.clone());
         assert!(!db.is_loaded());
+        assert_eq!(db.state(), DbState::Missing);
         assert_eq!(db.locate("8.8.8.8".parse().unwrap()), None);
         std::fs::write(&p, "not a database").unwrap();
         assert_eq!(state_at(&p), DbState::Unreadable);
         assert!(!db.reload());
+        assert_eq!(db.state(), DbState::Unreadable);
         // With a real database installed, following it picks it up.
         if let DbState::Installed { .. } = db_state() {
             std::fs::remove_file(&p).unwrap();
