@@ -7,10 +7,11 @@
 use super::Target;
 use super::attention::file_name;
 use super::glyph::Glyph;
-use super::inspector::{Row, Tone};
+use super::inspector::{Row, Tone, check_row};
 use super::text::{home_short, plural, thousands};
 use crate::firewall::Target as Block;
 use crate::model::{Folder, Model};
+use crate::status::Kind;
 
 /// At most this many rows: a search narrows, it does not list everything.
 pub const MAX: usize = 40;
@@ -48,8 +49,28 @@ fn all_folders(m: &Model) -> impl Iterator<Item = &Folder> {
         .flat_map(|f| std::iter::once(f).chain(f.children.iter()))
 }
 
+/// Words a check is also found by, besides what its row says: "scanner"
+/// finds the scanner's check whatever its state.
+fn check_words(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Scanner | Kind::ScannerMissing | Kind::SlowScanner => {
+            &["virus scanner", "scanner", "clamav", "antivirus"]
+        }
+        Kind::Signatures | Kind::NoSignatures | Kind::OldSignatures => {
+            &["virus signatures", "signatures", "update"]
+        }
+        Kind::Scan | Kind::NoScan | Kind::ScanFailed | Kind::OldScan => &["scan", "last scan"],
+        Kind::Firewall | Kind::FirewallOff | Kind::FirewallMissing | Kind::FirewallUnreadable => {
+            &["firewall", "ufw"]
+        }
+        Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => &["map", "city database", "globe"],
+        Kind::Ports | Kind::OpenPorts | Kind::Threats => &[],
+    }
+}
+
 /// What matches `query`, best first; within the same match, threats, then
-/// quarantine, ports, places, addresses, folders and changes Foil made.
+/// checks (the scanner, the signatures, the firewall, the map), quarantine,
+/// ports, places, addresses, folders and changes Foil made.
 /// Case does not matter; an empty query finds nothing.
 pub fn find(m: &Model, query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
@@ -77,6 +98,34 @@ pub fn find(m: &Model, query: &str) -> Vec<Row> {
                 },
             );
         }
+    }
+    // Threats and open ports are found by themselves, above and below.
+    for c in m
+        .verdict
+        .checks
+        .iter()
+        .filter(|c| !matches!(c.kind, Kind::Threats | Kind::OpenPorts | Kind::Ports))
+    {
+        let row = check_row(m, c);
+        let what = if c.kind.setup() { "set up" } else { "check" };
+        add(
+            best(
+                [row.label.as_str(), &c.text]
+                    .into_iter()
+                    .chain(check_words(c.kind).iter().copied()),
+                &q,
+            ),
+            Row {
+                sub: if row.sub.is_empty() {
+                    what.to_string()
+                } else {
+                    format!("{what} · {}", row.sub)
+                },
+                // Its page has the fix.
+                button: None,
+                ..row
+            },
+        );
     }
     for e in &m.quarantine {
         let mut texts = vec![e.name(), e.original.as_str(), &e.signature];
@@ -361,6 +410,39 @@ mod tests {
         // The place where the program "ssh" connects, then the port of sshd.
         let rows = find(&demo(), "ssh");
         assert_eq!(labels(&rows), ["Helsinki, FI", "22 · sshd"]);
+    }
+
+    #[test]
+    fn the_checks_and_what_can_be_set_up_are_found_and_open_their_page() {
+        let m = super::super::demo::model("signatures-old");
+        for (q, kind) in [
+            ("signatures", Kind::OldSignatures),
+            ("firewall", Kind::Firewall),
+            ("scanner", Kind::Scanner),
+            ("clamav", Kind::Scanner),
+        ] {
+            let rows = find(&m, q);
+            assert_eq!(
+                rows[0].target,
+                Target::Check(kind),
+                "{q}: {:?}",
+                labels(&rows)
+            );
+            assert!(super::super::inspector::detail(&m, &rows[0].target).is_some());
+        }
+        let m = super::super::demo::model("no-map");
+        let rows = find(&m, "map");
+        assert_eq!(rows[0].target, Target::Check(Kind::MapMissing));
+        assert!(rows[0].sub.starts_with("set up · "), "{}", rows[0].sub);
+        let m = super::super::demo::model("scanner-missing");
+        let rows = find(&m, "scanner");
+        assert_eq!(rows[0].target, Target::Check(Kind::ScannerMissing));
+        assert_eq!(rows[0].tone, Tone::Bad);
+        let m = super::super::demo::model("firewall-off");
+        assert_eq!(
+            find(&m, "firewall")[0].target,
+            Target::Check(Kind::FirewallOff)
+        );
     }
 
     #[test]
