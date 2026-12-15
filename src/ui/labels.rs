@@ -89,6 +89,30 @@ impl Sides {
     }
 }
 
+/// A drawing whose labels must not move it (the globe turns under them):
+/// radius, centre x and the width of each label column depend only on the
+/// pane, never on the labels.
+pub struct Fixed {
+    pub r: f64,
+    pub cx: f64,
+    pub col: f64,
+}
+
+impl Fixed {
+    pub fn new(w: f64, r_fit: f64) -> Fixed {
+        let col = (w * 0.2).clamp(MIN_COL, 220.0);
+        let r = r_fit
+            .min((w - 2.0 * PAD - 2.0 * GAP - 2.0 * col) / 2.0)
+            .max((MIN_D / 2.0).min(r_fit));
+        let col = ((w - 2.0 * PAD - 2.0 * GAP - 2.0 * r) / 2.0).clamp(0.0, 260.0);
+        Fixed {
+            r,
+            cx: w / 2.0,
+            col,
+        }
+    }
+}
+
 /// Labels under the drawing, in a grid of one or two columns.
 pub struct Below {
     pub r: f64,
@@ -136,6 +160,28 @@ pub fn busiest(weights: &[u64]) -> (Vec<usize>, usize) {
     let hidden = order.len().saturating_sub(MAX_BELOW);
     order.truncate(MAX_BELOW);
     (order, hidden)
+}
+
+/// Labels under the drawing in a steady order. Places already in `prev`
+/// keep their order; new ones follow, busiest first. When there are more than
+/// `MAX_BELOW`, the lightest are left out (the order is kept). Returns
+/// indices into `now` in screen order, how many are left out, and the full
+/// order to remember for next time.
+pub fn steady(prev: &[String], now: &[(&str, u64)]) -> (Vec<usize>, usize, Vec<String>) {
+    let at = |l: &str| now.iter().position(|n| n.0 == l);
+    let mut order: Vec<usize> = prev.iter().filter_map(|l| at(l)).collect();
+    let mut fresh: Vec<usize> = (0..now.len()).filter(|i| !order.contains(i)).collect();
+    fresh.sort_by_key(|i| Reverse(now[*i].1));
+    order.extend(fresh);
+    let remember = order.iter().map(|i| now[*i].0.to_string()).collect();
+    let hidden = order.len().saturating_sub(MAX_BELOW);
+    if hidden > 0 {
+        let mut by_weight: Vec<(usize, usize)> = order.iter().copied().enumerate().collect();
+        by_weight.sort_by_key(|(k, i)| (Reverse(now[*i].1), *k));
+        let keep: Vec<usize> = by_weight[..MAX_BELOW].iter().map(|p| p.1).collect();
+        order.retain(|i| keep.contains(i));
+    }
+    (order, hidden, remember)
 }
 
 /// Stack label blocks `bh` high between `top` and `bottom`, each as near its
@@ -191,6 +237,35 @@ mod tests {
         let s = Sides::new(1400.0, 200.0, [150.0, 150.0]);
         assert_eq!((s.r, s.col), (200.0, [150.0, 150.0]));
         assert!(below(400.0) && !below(640.0));
+    }
+
+    #[test]
+    fn steady_order_survives_changes() {
+        let (o, h, mem) = steady(&[], &[("a", 1), ("b", 9), ("c", 5)]);
+        assert_eq!((o, h), (vec![1, 2, 0], 0));
+        // b goes away, d arrives busier than anyone: a and c keep their order.
+        let (o, _, mem) = steady(&mem, &[("a", 7), ("c", 5), ("d", 50)]);
+        assert_eq!(o, vec![1, 0, 2]);
+        assert_eq!(mem, ["c", "a", "d"]);
+        // Too many: the lightest go, the rest keep their places.
+        let mut many: Vec<(&str, u64)> = vec![("c", 5), ("a", 7), ("d", 50)];
+        let names = ["e", "f", "g", "h", "i", "j", "k"];
+        many.extend(names.iter().map(|n| (*n, 3)));
+        many.push(("z", 1));
+        let (o, h, _) = steady(&mem, &many);
+        assert_eq!(h, MAX_BELOW.min(many.len()).abs_diff(many.len()));
+        assert_eq!(&o[..3], &[0, 1, 2]);
+        assert!(!o.contains(&(many.len() - 1)));
+    }
+
+    #[test]
+    fn fixed_layout_is_centred_and_fits() {
+        for w in [500.0, 640.0, 900.0, 1400.0] {
+            let f = Fixed::new(w, 200.0);
+            assert_eq!(f.cx, w / 2.0);
+            assert!(f.r >= MIN_D / 2.0);
+            assert!(2.0 * (f.r + GAP + f.col) + 2.0 * PAD <= w + 0.5, "w {w}");
+        }
     }
 
     #[test]

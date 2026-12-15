@@ -224,6 +224,13 @@ impl Painter for Disc {
                 sector(cr, cx, cy, r(155.0), r(206.0), *a0, *a1);
                 pen::set(cr, fill);
                 let _ = cr.fill();
+                // Selected: an outline too, so even a red slice shows it.
+                if own && app.is_sel(&ct) {
+                    sector(cr, cx, cy, r(155.0) - 1.5, r(206.0) + 1.5, *a0, *a1);
+                    pen::set(cr, t.strong);
+                    cr.set_line_width(1.5);
+                    let _ = cr.stroke();
+                }
                 hit_sector(out, ct.clone(), 153.0, 208.0, *a0, *a1);
                 if own && app.is_focus(&ct) {
                     sector(cr, cx, cy, r(155.0) - 2.0, r(206.0) + 2.0, *a0, *a1);

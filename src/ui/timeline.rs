@@ -1,6 +1,7 @@
 //! The last 24 hours: connection bars per bucket (gaps where Foil was not
 //! running), one lane per open port, scans, signature updates and "now".
 
+use super::attention::port_groups;
 use super::canvas::{Out, Painter, Shape, pen};
 use super::text::clock;
 use super::{App, Target};
@@ -51,11 +52,21 @@ fn rows(n_lanes: usize) -> (f64, f64, f64, f64, f64) {
     (base, lanes, scans, sigs, row)
 }
 
+/// Where a port's lane is, top and bottom, in the timeline's own pixels.
+pub fn lane_span(app: &App, t: &Target) -> Option<(f64, f64)> {
+    let m = app.model.borrow();
+    let groups = port_groups(&m);
+    let k = groups.iter().position(|g| g.target() == *t)?;
+    let (_, lanes_y, _, _, row) = rows(groups.len());
+    let y = lanes_y + k as f64 * row;
+    Some((y - row, y + row))
+}
+
 impl Painter for Timeline {
     fn height_for(&self, _width: i32) -> i32 {
         let n = super::SELF
             .with(|s| s.borrow().upgrade())
-            .map_or(0, |a| a.model.borrow().open_ports.len());
+            .map_or(0, |a| port_groups(&a.model.borrow()).len());
         let (_, _, _, sigs, _) = rows(n);
         let lh = LINE.with(|l| l.get());
         (sigs + 18.0 + lh + 4.0).ceil() as i32
@@ -69,12 +80,12 @@ impl Painter for Timeline {
         let small = |s: &str| pen::text(&pc, s, 0.68, false);
         let lh = pen::size(&small("0")).1;
         LINE.with(|l| l.set(lh));
-        let (base, lanes_y, scans_y, sigs_y, row) = rows(m.open_ports.len());
+        let groups = port_groups(&m);
+        let (base, lanes_y, scans_y, sigs_y, row) = rows(groups.len());
 
-        let lane_labels: Vec<_> = m
-            .open_ports
+        let lane_labels: Vec<_> = groups
             .iter()
-            .map(|p| small(&format!("{} {}", super::text::port_name(&m, p), p.program)))
+            .map(|g| small(&format!("{} {}", g.port, g.program)))
             .collect();
         let fixed = [small("connections"), small("scans"), small("signatures")];
         let widest = lane_labels
@@ -209,10 +220,11 @@ impl Painter for Timeline {
             );
         }
 
-        // One lane per open port, from when it opened.
-        for (k, (p, l)) in m.open_ports.iter().zip(&lane_labels).enumerate() {
+        // One lane per program open to the network (tcp and udp together),
+        // from when it opened.
+        for (k, (p, l)) in groups.iter().zip(&lane_labels).enumerate() {
             let y = lanes_y + k as f64 * row;
-            let tg = Target::Port(p.key.clone());
+            let tg = p.target();
             let sel = app.is_sel(&tg);
             let bg = app.blend(|s| if s == Some(&tg) { t.sub } else { t.bg });
             let bg = if app.is_hover(&tg) && !sel {

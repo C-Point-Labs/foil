@@ -6,16 +6,17 @@
 //! blocks (the interface calls it from a worker thread); whenever the model
 //! changes, `revision()` goes up.
 
-use crate::folders::{FolderCount, LOOSE};
+use crate::folders::{FolderCount, LOOSE, Saved, Target};
 use crate::geo::{self, GeoDb, Locate};
 use crate::history::History;
 use crate::model::{
-    Action, Folder, GeoPoint, Model, OpenPort, Place, ScanState, Subject, Threat, Timeline, Verdict,
+    Action, ClaudeState, Folder, GeoPoint, Model, OpenPort, Place, ScanState, Subject, Threat,
+    Timeline, Verdict,
 };
 use crate::net::Snapshot;
 use crate::scan::{self, Engine, Finding, Progress, ScanReport};
 use crate::{ai, expected, status};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,16 +26,21 @@ use std::time::{Duration, Instant};
 struct Shared {
     scan: Option<Progress>,
     stop: Arc<AtomicBool>,
-    /// Report time whose missing folder counts are being taken in the background.
-    counting: Option<u64>,
-    /// Counts taken for a report saved without them: (report time, counts).
-    counts: Option<(u64, Vec<FolderCount>)>,
+    claude: ClaudeState,
+    answers: Vec<(Subject, String)>,
+    /// Cancels the question being answered; replaced for every question.
+    asking: Arc<AtomicBool>,
+    /// Folders whose counts are being taken in the background.
+    counting: HashSet<String>,
+    /// Counts taken outside a scan (new folders, old reports), by path.
+    counts: HashMap<String, FolderCount>,
 }
 
 pub struct Live {
     shared: Mutex<Shared>,
     history: Mutex<History>,
     expected: Mutex<BTreeSet<String>>,
+    folders: Mutex<Option<(Saved, Option<String>)>>,
     geo: Option<GeoDb>,
     home: Option<GeoPoint>,
     revision: AtomicU64,
@@ -46,6 +52,7 @@ pub fn get() -> &'static Live {
         shared: Mutex::default(),
         history: Mutex::new(History::open_default()),
         expected: Mutex::new(expected::load()),
+        folders: Mutex::default(),
         geo: GeoDb::open(&geo::db_path()),
         home: geo::home(),
         revision: AtomicU64::new(0),
@@ -96,27 +103,25 @@ impl Live {
             let open_for: Vec<u64> = port_keys.iter().map(|k| h.open_for(k, now)).collect();
             (h.timeline(now), open_for)
         };
+        let home = home_dir();
+        let targets = self.targets(&home);
         let mut shared = lock(&self.shared);
-        let backfilled = match &report {
-            Some(r) if r.folders.is_empty() && shared.scan.is_none() => match &shared.counts {
-                Some((t, c)) if *t == r.time => Some(c.clone()),
-                _ => {
-                    if shared.counting != Some(r.time) {
-                        shared.counting = Some(r.time);
-                        let time = r.time;
-                        std::thread::spawn(move || get().backfill(time));
-                    }
-                    None
-                }
-            },
-            _ => None,
-        };
-        let report = report.map(|mut r| {
-            if let Some(c) = backfilled {
-                r.folders = c;
+        let mut counts = shared.counts.clone();
+        if let Some(r) = &report {
+            for f in &r.folders {
+                counts.insert(f.path.clone(), f.clone());
             }
-            r
-        });
+        }
+        let missing: Vec<String> = targets
+            .iter()
+            .map(|t| t.path.display().to_string())
+            .filter(|p| !counts.contains_key(p) && !shared.counting.contains(p))
+            .collect();
+        if !missing.is_empty() && shared.scan.is_none() {
+            shared.counting.extend(missing.iter().cloned());
+            std::thread::spawn(move || get().count(missing));
+        }
+        let customised = self.with_saved(|s| s.0.is_customised());
         assemble(Inputs {
             now,
             snap: &snap,
@@ -129,23 +134,57 @@ impl Live {
             open_for: &open_for,
             timeline,
             running: shared.scan.clone(),
-            claude_inline: matches!(ai::backend(), Ok(ai::Backend::Api(_))),
-            home_dir: &home_dir(),
+            claude_inline: matches!(
+                ai::backend(),
+                Ok(ai::Backend::Api(_) | ai::Backend::ClaudeCode(_))
+            ),
+            claude: shared.claude.clone(),
+            answers: shared.answers.clone(),
+            targets: &targets,
+            counts: &counts,
+            folders_customised: customised,
+            home_dir: &home,
         })
     }
 
-    /// Count the folders of a report saved without counts, then tell the
-    /// interface. Runs once per report.
-    fn backfill(&self, time: u64) {
-        let counts = scan::backfill_folders(&scan::report_path(), time);
-        {
+    /// The saved folder list (loaded on first use) and, when its file was
+    /// unreadable, why.
+    fn with_saved<R>(&self, f: impl FnOnce(&mut (Saved, Option<String>)) -> R) -> R {
+        let mut g = lock(&self.folders);
+        f(g.get_or_insert_with(|| Saved::load(&crate::folders::list_path())))
+    }
+
+    fn targets(&self, home: &Path) -> Vec<Target> {
+        self.with_saved(|s| s.0.targets(home))
+    }
+
+    /// Count folders outside a scan (newly added, or a report without
+    /// counts), then tell the interface.
+    fn count(&self, paths: Vec<String>) {
+        let mut budget = crate::folders::MAX_FILES;
+        for p in paths {
+            let c = crate::folders::count(Path::new(&p), &mut budget, None);
             let mut s = lock(&self.shared);
-            s.counting = None;
-            if let Some(c) = counts {
-                s.counts = Some((time, c));
-            }
+            s.counting.remove(&p);
+            s.counts.insert(p, c);
         }
         self.changed();
+    }
+
+    /// Change the folder list and save it.
+    fn edit_folders(
+        &self,
+        f: impl FnOnce(&mut Saved, &Path) -> Result<Option<String>, String>,
+    ) -> Result<Option<String>, String> {
+        let home = home_dir();
+        self.with_saved(|saved| {
+            let mut next = saved.0.clone();
+            let note = f(&mut next, &home)?;
+            next.save(&crate::folders::list_path())
+                .map_err(|e| format!("Could not save the folder list: {e}"))?;
+            *saved = (next, None);
+            Ok(note)
+        })
     }
 
     /// Carry out an action, blocking. See `model::perform`.
@@ -167,9 +206,20 @@ impl Live {
             Action::Quarantine { path } => scan::quarantine_finding(&path)
                 .map(|_| None)
                 .map_err(|e| format!("Could not quarantine {path}: {e}")),
-            Action::Explain(subject) => {
-                let inline = matches!(ai::backend(), Ok(ai::Backend::Api(_)));
-                self.ask(&subject).map(|a| inline.then_some(a))
+            Action::Explain(subject) => self.explain(subject),
+            Action::AddFolder { path } => self.edit_folders(|s, home| s.add(home, &path)),
+            Action::RemoveFolder { path } => {
+                self.edit_folders(|s, home| s.remove(home, &path).map(|()| None))
+            }
+            Action::ResetFolders => self.edit_folders(|s, _| {
+                *s = Saved::default();
+                Ok(None)
+            }),
+            Action::CancelExplain => {
+                let mut s = lock(&self.shared);
+                s.asking.store(true, Ordering::Relaxed);
+                s.claude = ClaudeState::Idle;
+                Ok(None)
             }
         };
         self.changed();
@@ -191,7 +241,10 @@ impl Live {
         };
         self.changed();
         let targets: Vec<PathBuf> = if paths.is_empty() {
-            scan::default_targets(&home_dir())
+            self.targets(&home_dir())
+                .into_iter()
+                .map(|t| t.path)
+                .collect()
         } else {
             paths.into_iter().map(PathBuf::from).collect()
         };
@@ -224,12 +277,84 @@ impl Live {
         }
     }
 
-    /// Ask Claude about `subject`, sending only metadata (see `ai::context`).
-    fn ask(&self, subject: &Subject) -> Result<String, String> {
+    /// Ask Claude about `subject` and stream the answer into the model.
+    fn explain(&self, subject: Subject) -> Result<Option<String>, String> {
+        let cancel = {
+            let mut s = lock(&self.shared);
+            s.asking.store(true, Ordering::Relaxed); // a newer question wins
+            s.asking = Arc::new(AtomicBool::new(false));
+            s.claude = ClaudeState::Asking {
+                subject: subject.clone(),
+                text: String::new(),
+            };
+            s.asking.clone()
+        };
+        self.changed();
+        let mine = |s: &Shared| Arc::ptr_eq(&s.asking, &cancel);
+        let mut last = Instant::now() - Duration::from_secs(1);
+        let mut on_text = |text: &str| {
+            {
+                let mut s = lock(&self.shared);
+                if !mine(&s) {
+                    return;
+                }
+                s.claude = ClaudeState::Asking {
+                    subject: subject.clone(),
+                    text: text.to_string(),
+                };
+            }
+            if last.elapsed() >= Duration::from_millis(100) {
+                last = Instant::now();
+                self.changed();
+            }
+        };
+        let result = self
+            .with_topic(&subject, |t| ai::ask_stream(t, &mut on_text, &cancel))
+            .unwrap_or_else(|e| Err(ai::Failure::plain(e)));
+        let mut s = lock(&self.shared);
+        if !mine(&s) || cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match result {
+            Ok(Some(text)) => {
+                s.answers.retain(|(subj, _)| *subj != subject);
+                s.answers.push((subject.clone(), text.clone()));
+                s.claude = ClaudeState::Answered {
+                    subject,
+                    text: text.clone(),
+                };
+                Ok(Some(text))
+            }
+            Ok(None) => {
+                s.claude = ClaudeState::Idle;
+                Ok(None)
+            }
+            Err(f) => {
+                let sentence = match &f.fix {
+                    Some(fix) => format!("{} {fix}", f.message),
+                    None => f.message.clone(),
+                };
+                s.claude = ClaudeState::Failed {
+                    subject,
+                    message: f.message,
+                    fix: f.fix,
+                };
+                Err(sentence)
+            }
+        }
+    }
+
+    /// Build the question's topic from fresh data, metadata only (see
+    /// `ai::context`), and hand it to `f`.
+    fn with_topic<R>(
+        &self,
+        subject: &Subject,
+        f: impl FnOnce(&ai::Topic) -> R,
+    ) -> Result<R, String> {
         let snap = crate::net::snapshot();
         let report = scan::load_report();
-        match subject {
-            Subject::Overview => ai::ask(&ai::Topic::Overview {
+        Ok(match subject {
+            Subject::Overview => f(&ai::Topic::Overview {
                 scan: report.as_ref(),
                 net: &snap,
                 signature_age_hours: scan::signature_age().map(|a| a.as_secs() / 3600),
@@ -239,7 +364,7 @@ impl Live {
                     .into_iter()
                     .find(|s| expected::key(s) == *key)
                     .ok_or("That port is no longer open.")?;
-                ai::ask(&ai::Topic::Socket { socket: &s })
+                f(&ai::Topic::Socket { socket: &s })
             }
             Subject::Place { label } => {
                 let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
@@ -247,18 +372,18 @@ impl Live {
                     .iter()
                     .find(|p| p.label == *label)
                     .ok_or("There are no connections to that place anymore.")?;
-                ai::ask(&ai::Topic::Place { place })
+                f(&ai::Topic::Place { place })
             }
             Subject::Threat { path } => {
                 let r = report.ok_or("There is no scan result.")?;
                 let finding = r
                     .findings
                     .iter()
-                    .find(|f| f.path == *path)
+                    .find(|x| x.path == *path)
                     .ok_or("That file is not in the last scan result.")?;
-                ai::ask(&ai::Topic::Finding { finding })
+                f(&ai::Topic::Finding { finding })
             }
-        }
+        })
     }
 }
 
@@ -285,6 +410,13 @@ pub struct Inputs<'a> {
     pub timeline: Timeline,
     pub running: Option<Progress>,
     pub claude_inline: bool,
+    pub claude: ClaudeState,
+    pub answers: Vec<(Subject, String)>,
+    /// The folder list.
+    pub targets: &'a [Target],
+    /// Known counts by path: the last scan's and those taken since.
+    pub counts: &'a HashMap<String, FolderCount>,
+    pub folders_customised: bool,
     pub home_dir: &'a Path,
 }
 
@@ -312,34 +444,45 @@ pub fn assemble(i: Inputs) -> Model {
         })
         .collect();
     open_ports.sort_by_key(|p| (p.expected, p.port));
-    let uncounted = |p: &Path| Folder {
-        label: tilde(p, i.home_dir),
-        path: p.display().to_string(),
-        files: 0,
-        counted: false,
-        threats: Vec::new(),
-        children: Vec::new(),
+    let findings: &[Finding] = i.report.map_or(&[], |r| &r.findings);
+    let entry = |path: &Path, default: bool, removed: bool| {
+        let key = path.display().to_string();
+        let mut f = match i.counts.get(&key) {
+            Some(c) => folder(c, findings, i.home_dir),
+            None => Folder {
+                label: tilde(path, i.home_dir),
+                path: key,
+                files: 0,
+                counted: false,
+                default: false,
+                removed: false,
+                threats: threats_in(findings, path, false),
+                children: Vec::new(),
+            },
+        };
+        f.default = default;
+        f.removed = removed;
+        f
     };
-    let folders = match i.report {
-        Some(r) if !r.folders.is_empty() => r
-            .folders
-            .iter()
-            .map(|f| folder(f, &r.findings, i.home_dir))
-            .collect(),
-        // Counts are being taken in the background; threats still show.
-        Some(r) => r
-            .paths
-            .iter()
-            .map(|p| Folder {
-                threats: threats_in(&r.findings, Path::new(p), false),
-                ..uncounted(Path::new(p))
-            })
-            .collect(),
-        None => scan::default_targets(i.home_dir)
-            .iter()
-            .map(|p| uncounted(p))
-            .collect(),
-    };
+    let mut folders: Vec<Folder> = i
+        .targets
+        .iter()
+        .map(|t| entry(&t.path, t.default, false))
+        .collect();
+    // Folders taken out of the list keep their threats on show until the
+    // next scan replaces the report.
+    if let Some(r) = i.report {
+        for p in &r.paths {
+            let path = Path::new(p);
+            if !i.targets.iter().any(|t| t.path == path)
+                && findings
+                    .iter()
+                    .any(|f| Path::new(&f.path).starts_with(path))
+            {
+                folders.push(entry(path, false, true));
+            }
+        }
+    }
     let scan = match (&i.running, i.report) {
         (Some(p), _) => ScanState::Running {
             fraction: p.fraction,
@@ -367,6 +510,9 @@ pub fn assemble(i: Inputs) -> Model {
         signature_age_secs: i.sig_age.map(|d| d.as_secs()),
         timeline: i.timeline,
         claude_inline: i.claude_inline,
+        claude: i.claude,
+        answers: i.answers,
+        folders_customised: i.folders_customised,
     }
 }
 
@@ -403,6 +549,8 @@ fn folder(f: &FolderCount, findings: &[Finding], home: &Path) -> Folder {
         path: f.path.clone(),
         files: f.files,
         counted: true,
+        default: false,
+        removed: false,
         threats: threats_in(findings, root, false),
         children: f
             .children
@@ -419,6 +567,8 @@ fn folder(f: &FolderCount, findings: &[Finding], home: &Path) -> Folder {
                     path: path.display().to_string(),
                     files: *files,
                     counted: true,
+                    default: false,
+                    removed: false,
                     threats: threats_in(findings, &path, loose),
                     children: Vec::new(),
                 }
@@ -431,9 +581,17 @@ fn folder(f: &FolderCount, findings: &[Finding], home: &Path) -> Folder {
 pub fn facts() -> Vec<String> {
     let live = get();
     // A one-shot run cannot wait for the background count: count now.
-    if let Some(r) = scan::load_report().filter(|r| r.folders.is_empty()) {
-        scan::backfill_folders(&scan::report_path(), r.time);
-    }
+    let known: Vec<String> = scan::load_report()
+        .map(|r| r.folders.into_iter().map(|f| f.path).collect())
+        .unwrap_or_default();
+    let missing: Vec<String> = live
+        .targets(&home_dir())
+        .into_iter()
+        .map(|t| t.path.display().to_string())
+        .filter(|p| !known.contains(p))
+        .collect();
+    lock(&live.shared).counting.extend(missing.iter().cloned());
+    live.count(missing);
     let m = live.model();
     let mut out = vec![format!("verdict:  {}", m.verdict.text)];
     out.push(match live.geo_db() {
@@ -483,10 +641,29 @@ pub fn facts() -> Vec<String> {
                 .unwrap_or_default()
         ));
     }
+    if let Some(problem) = live.with_saved(|s| s.1.clone()) {
+        out.push(format!("folders:  {problem}"));
+    }
+    out.push(format!(
+        "folders:  {} ({})",
+        crate::folders::list_path().display(),
+        if m.folders_customised {
+            "changed by you"
+        } else {
+            "Foil's defaults"
+        }
+    ));
     for f in &m.folders {
         out.push(format!(
-            "folder:   {}  {} files, {} subfolders, {} threats",
+            "folder:   {}{}  {} files, {} subfolders, {} threats",
             f.label,
+            if f.removed {
+                " (removed, kept for its threats)"
+            } else if f.default {
+                ""
+            } else {
+                " (added)"
+            },
             if f.counted {
                 f.files.to_string()
             } else {
@@ -570,21 +747,59 @@ mod tests {
             }],
         };
         let expected: BTreeSet<String> = ["tcp/22/sshd".to_string()].into();
-        let m = assemble(Inputs {
-            now: 1600,
-            snap: &snap,
-            report: Some(&report),
-            engine: Some(Engine::Daemon),
-            sig_age: Some(Duration::from_secs(3600)),
-            expected: &expected,
-            places: vec![],
-            home: None,
-            open_for: &[7200, 60],
-            timeline: History::open(PathBuf::from("/nonexistent/h")).timeline(1600),
-            running: None,
-            claude_inline: false,
-            home_dir: home,
-        });
+        let target = |p: &str, default| Target {
+            path: PathBuf::from(p),
+            default,
+        };
+        let from_report: HashMap<String, FolderCount> = report
+            .folders
+            .iter()
+            .map(|f| (f.path.clone(), f.clone()))
+            .collect();
+        let build = |targets: &[Target], counts: &HashMap<String, FolderCount>| {
+            assemble(Inputs {
+                now: 1600,
+                snap: &snap,
+                report: Some(&report),
+                engine: Some(Engine::Daemon),
+                sig_age: Some(Duration::from_secs(3600)),
+                expected: &expected,
+                places: vec![],
+                home: None,
+                open_for: &[7200, 60],
+                timeline: History::open(PathBuf::from("/nonexistent/h")).timeline(1600),
+                running: None,
+                claude_inline: false,
+                claude: ClaudeState::Idle,
+                answers: vec![],
+                targets,
+                counts,
+                folders_customised: targets.iter().any(|t| !t.default),
+                home_dir: home,
+            })
+        };
+
+        // A folder just added is listed at once, not counted yet.
+        let added = [
+            target("/home/me/Downloads", true),
+            target("/home/me/Code", false),
+        ];
+        let m = build(&added, &from_report);
+        assert!(m.folders_customised);
+        assert_eq!(m.folders.len(), 2);
+        assert!(m.folders[0].counted && m.folders[0].default);
+        let code = &m.folders[1];
+        assert_eq!(code.label, "~/Code");
+        assert!(!code.counted && !code.default && !code.removed && code.files == 0);
+
+        // A removed folder keeps its threats on show until the next scan.
+        let m = build(&[target("/home/me/Code", false)], &from_report);
+        assert_eq!(m.folders.len(), 2);
+        assert!(m.folders[1].removed && m.folders[1].counted);
+        assert_eq!(m.folders[1].threats.len(), 2);
+
+        let m = build(&[target("/home/me/Downloads", true)], &from_report);
+        assert!(!m.folders_customised);
         assert_eq!(m.open_ports.len(), 2, "v4 and v6 binds of one port are one");
         assert_eq!(m.open_ports[0].key, "tcp/5432/postgres", "unexpected first");
         assert_eq!(m.open_ports[0].open_for_secs, 60);

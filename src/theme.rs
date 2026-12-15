@@ -375,7 +375,15 @@ button.foil-b.pri:hover { background-color: @foil_accent; color: @foil_on_accent
 button.foil-b.quiet { border-color: transparent; padding-left: 0; color: @foil_muted; }
 button.foil-b.quiet:hover { background: none; color: @foil_strong; }
 button.foil-b:focus-visible, button.foil-row:focus-visible { outline: 1px solid @foil_accent; outline-offset: 2px; }
-.foil-key { opacity: 0.7; }
+.foil-key {
+  font-size: 0.78em; color: @foil_muted; border: 1px solid @foil_border; border-radius: 3px;
+  padding: 0 4px; margin-left: 6px; min-height: 0;
+}
+.pri .foil-key { color: inherit; border-color: currentColor; opacity: 0.8; }
+.foil-notice.warn { color: @foil_warn; }
+.foil-notice.bad { color: @foil_bad; }
+.foil-code { border: 1px solid @foil_border; border-radius: 3px; }
+.foil-code > button.foil-row { border-bottom: none; border-top: 1px solid @foil_hair; min-height: 28px; }
 .foil-rows { border-top: 1px solid @foil_hair; }
 button.foil-row {
   min-height: 36px; padding: 0 8px; border-radius: 0; background: none; box-shadow: none;
@@ -389,6 +397,11 @@ button.foil-row.focused { outline: 1px solid @foil_accent; outline-offset: -1px;
   padding: 16px 20px;
 }
 scrolledwindow.foil-page > viewport, scrolledwindow.foil-page { background: none; }
+.foil-pair { border-bottom: 1px solid @foil_hair; }
+.foil-pair > button.foil-row { border-bottom: none; }
+.foil-drawer { background-color: @window_bg_color; border-left: 1px solid @foil_border; }
+.foil-verdict link { color: @foil_strong; text-decoration-line: underline; }
+.foil-verdict link:hover { color: @foil_accent; }
 "#;
 
 /// The first candidate whose hue lies in `hue` (degrees, may wrap past 360)

@@ -1,52 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <!-- Foil: a dark shield wrapped in a thin holographic foil. Plain paths and
-       gradients only (no use/clip/filter), so QtSvg renders it like rsvg. -->
-  <defs>
-    <!-- muted foil: pale teal, slate blue, dusty violet, a touch of warm metal -->
-    <linearGradient id="foil" x1="30" y1="10" x2="76" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#A9D9DE"/>
-      <stop offset=".35" stop-color="#8E9AC4"/>
-      <stop offset=".7" stop-color="#9C8AB8"/>
-      <stop offset="1" stop-color="#B98FA6"/>
-    </linearGradient>
-    <radialGradient id="warm" cx="112" cy="44" r="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#E6CBAE" stop-opacity=".7"/>
-      <stop offset=".45" stop-color="#D9B3A4" stop-opacity=".35"/>
-      <stop offset="1" stop-color="#FF8FC0" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="spec" x1="30" y1="10" x2="70" y2="70" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#fff" stop-opacity=".3"/>
-      <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="body" cx="58" cy="34" r="84" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#22252f"/>
-      <stop offset=".55" stop-color="#11131f"/>
-      <stop offset="1" stop-color="#06070b"/>
-    </radialGradient>
-    <radialGradient id="glow" cx="64" cy="104" r="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#9C8AB8" stop-opacity=".12"/>
-      <stop offset="1" stop-color="#FF8FC0" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="shadow" cx="64" cy="121" r="40" gradientTransform="translate(0 96.8) scale(1 .2)" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#000" stop-opacity=".35"/>
-      <stop offset="1" stop-color="#000" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-
-  <ellipse cx="64" cy="121" rx="40" ry="6" fill="url(#shadow)"/>
-
-  <!-- foil rim -->
-  <path d="M64 8C77 16.5 92 20.5 108 20.5C110.2 20.5 112 22.3 112 24.5V57C112 87.5 92 108.5 64 120C36 108.5 16 87.5 16 57V24.5C16 22.3 17.8 20.5 20 20.5C36 20.5 51 16.5 64 8Z" fill="url(#foil)"/>
-  <path d="M64 8C77 16.5 92 20.5 108 20.5C110.2 20.5 112 22.3 112 24.5V57C112 87.5 92 108.5 64 120C36 108.5 16 87.5 16 57V24.5C16 22.3 17.8 20.5 20 20.5C36 20.5 51 16.5 64 8Z" fill="url(#warm)"/>
-  <path d="M64 8C77 16.5 92 20.5 108 20.5C110.2 20.5 112 22.3 112 24.5V57C112 87.5 92 108.5 64 120C36 108.5 16 87.5 16 57V24.5C16 22.3 17.8 20.5 20 20.5C36 20.5 51 16.5 64 8Z" fill="url(#spec)"/>
-
-  <!-- dark folded body: lit left half, faint inner glow -->
-  <path d="M64 16.64C74.92 23.78 87.52 27.14 100.96 27.14C102.81 27.14 104.32 28.65 104.32 30.5V57.8C104.32 83.42 87.52 101.06 64 110.72C40.48 101.06 23.68 83.42 23.68 57.8V30.5C23.68 28.65 25.19 27.14 27.04 27.14C40.48 27.14 53.08 23.78 64 16.64Z" fill="url(#body)"/>
-  <path d="M64 110.72C40.48 101.06 23.68 83.42 23.68 57.8V30.5C23.68 28.65 25.19 27.14 27.04 27.14C40.48 27.14 53.08 23.78 64 16.64Z" fill="#fff" fill-opacity=".045"/>
-  <path d="M64 16.64C74.92 23.78 87.52 27.14 100.96 27.14C102.81 27.14 104.32 28.65 104.32 30.5V57.8C104.32 83.42 87.52 101.06 64 110.72C40.48 101.06 23.68 83.42 23.68 57.8V30.5C23.68 28.65 25.19 27.14 27.04 27.14C40.48 27.14 53.08 23.78 64 16.64Z" fill="url(#glow)"/>
-  <path d="M64 17V110.5" stroke="url(#foil)" stroke-width=".8" stroke-opacity=".35"/>
-
-  <!-- bevel where foil meets body -->
-  <path d="M64 16.64C74.92 23.78 87.52 27.14 100.96 27.14C102.81 27.14 104.32 28.65 104.32 30.5V57.8C104.32 83.42 87.52 101.06 64 110.72C40.48 101.06 23.68 83.42 23.68 57.8V30.5C23.68 28.65 25.19 27.14 27.04 27.14C40.48 27.14 53.08 23.78 64 16.64Z" fill="none" stroke="#05060a" stroke-opacity=".55" stroke-width="1.4"/>
-  <path d="M64 16.64C74.92 23.78 87.52 27.14 100.96 27.14C102.81 27.14 104.32 28.65 104.32 30.5V57.8C104.32 83.42 87.52 101.06 64 110.72C40.48 101.06 23.68 83.42 23.68 57.8V30.5C23.68 28.65 25.19 27.14 27.04 27.14C40.48 27.14 53.08 23.78 64 16.64Z" fill="none" stroke="#fff" stroke-opacity=".12" stroke-width=".6"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<rect x="4" y="4" width="120" height="120" rx="28" fill="#171717" stroke="#3a3a3a" stroke-width="2"/>
+<circle cx="64" cy="64" r="47.5" fill="none" stroke="#CCD0CF" stroke-width="8" stroke-dasharray="7.2 5.2355" transform="rotate(-91.7 64 64)"/>
+<circle cx="64" cy="64" r="35" fill="#202020" stroke="#9a9d9c" stroke-width="3.5"/>
+<ellipse cx="64" cy="64" rx="15" ry="35" fill="none" stroke="#626463" stroke-width="3"/>
+<path d="M29,64 H99" fill="none" stroke="#626463" stroke-width="3"/>
+<path d="M44,79 C46,40 70,34 84,49" fill="none" stroke="#ECEEED" stroke-width="6.5" stroke-linecap="round"/>
+<circle cx="44" cy="79" r="7.5" fill="#ECEEED"/>
+<circle cx="84" cy="49" r="7.5" fill="#E0A85A"/>
 </svg>

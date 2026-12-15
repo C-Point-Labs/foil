@@ -92,15 +92,6 @@ pub fn files_per_tick(total: u64) -> u64 {
     nice.max(20.0) as u64
 }
 
-/// "5432", or "27036/udp" when another open port has the same number.
-pub fn port_name(m: &Model, p: &crate::model::OpenPort) -> String {
-    if m.open_ports.iter().filter(|q| q.port == p.port).count() > 1 {
-        format!("{}/{}", p.port, p.proto)
-    } else {
-        p.port.to_string()
-    }
-}
-
 /// Some folder's files are still being counted (in the background).
 pub fn counting(m: &Model) -> bool {
     m.folders.iter().any(|f| !f.counted)
@@ -153,6 +144,61 @@ pub fn time_summary(m: &Model) -> String {
         .count();
     parts.push(format!("{} opened", plural(opened, "port", "ports")));
     parts.join(" · ")
+}
+
+/// "/home/me/Music" as "~/Music".
+pub fn home_short(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// What "Scan now" does, in one line, with the real folder names.
+pub fn scan_tip(m: &Model) -> String {
+    if matches!(m.scan, ScanState::Running { .. }) {
+        return "Stops the scan. What was checked so far stays checked.".into();
+    }
+    let names: Vec<&str> = m
+        .folders
+        .iter()
+        .filter(|f| !f.removed)
+        .map(|f| f.label.trim_start_matches("~/"))
+        .collect();
+    let list = match names.len() {
+        0 => "your folders".to_string(),
+        1..=4 => {
+            let (last, rest) = names.split_last().expect("not empty");
+            if rest.is_empty() {
+                last.to_string()
+            } else {
+                format!("{} and {last}", rest.join(", "))
+            }
+        }
+        _ => format!("{}, …", names[..3].join(", ")),
+    };
+    let how_long = match m.scan {
+        ScanState::Done { took_ms, .. } if took_ms > 0 => {
+            let secs = took_ms.div_ceil(1000);
+            if secs < 90 {
+                format!(
+                    " Takes about {}.",
+                    plural(secs as usize, "second", "seconds")
+                )
+            } else {
+                let min = (secs + 30) / 60;
+                format!(
+                    " Takes about {}.",
+                    plural(min as usize, "minute", "minutes")
+                )
+            }
+        }
+        _ => String::new(),
+    };
+    format!("Checks {list} for malware.{how_long}")
 }
 
 #[cfg(test)]

@@ -3,14 +3,24 @@
 //! collision-free columns beside it. Drag rotates, scroll zooms.
 
 use super::canvas::{Out, Painter, Shape, pen};
-use super::labels::{self, Below, GAP, LINES, PAD, STEP, Sides, below, busiest, stack};
+use super::labels::{self, Below, Fixed, GAP, LINES, PAD, STEP, below, stack, steady};
 use super::{App, Target};
 use crate::land;
 use crate::model::{GeoPoint, Model};
 use gtk::cairo;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
+
+/// How long the globe takes to turn to a place or back home, and how long
+/// leaders and dimming take to follow a place over the horizon.
+const TURN_US: i64 = 450_000;
+const FADE_US: f64 = 120_000.0;
+
+/// A turn of the globe in progress: from, to (lat, lon), when it started,
+/// and whether it ends at the home view.
+type Turn = ((f64, f64), (f64, f64), i64, bool);
 
 #[derive(Default)]
 pub struct Globe {
@@ -18,7 +28,79 @@ pub struct Globe {
     view: Cell<Option<(f64, f64)>>,
     zoom: Cell<f64>,
     radius: Cell<f64>,
+    /// The home view: centred on home and the places together.
     auto: Cell<(f64, f64)>,
+    /// Which side each place's label is on, decided once from the home
+    /// view, so labels never jump while the globe turns.
+    sides: RefCell<HashMap<String, bool>>,
+    /// How far each place is on the near side, eased (0 far, 1 near).
+    near: RefCell<HashMap<String, f64>>,
+    last_frame: Cell<i64>,
+    /// A turn in progress: from, to (lat, lon), start time, and whether it
+    /// ends at home.
+    turn: Cell<Option<Turn>>,
+    /// Where the "home view" affordance is, while it shows.
+    home_btn: Cell<Option<(f64, f64, f64, f64)>>,
+    /// A turn was asked for that the next frame should start.
+    want_home: Cell<bool>,
+    /// Where each label sits (its centre y), kept while the places come and
+    /// go, so a new place fits in without moving the others. Cleared when
+    /// the pane changes size.
+    slot_y: RefCell<HashMap<String, f64>>,
+    slot_for: Cell<(f64, f64, f64)>,
+    /// The order of the labels listed under the drawing.
+    below_order: RefCell<Vec<String>>,
+}
+
+impl Globe {
+    fn current(&self) -> (f64, f64) {
+        self.view.get().unwrap_or(self.auto.get())
+    }
+
+    fn start_turn(&self, to: (f64, f64), home: bool) {
+        let from = self.current();
+        self.turn.set(Some((from, to, super::now_us(), home)));
+    }
+
+    /// The view while a turn is in progress, and whether it is still going.
+    fn turning(&self) -> bool {
+        let Some((from, to, t0, home)) = self.turn.get() else {
+            return false;
+        };
+        let t = if super::animations() {
+            ((super::now_us() - t0) as f64 / TURN_US as f64).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let e = 1.0 - (1.0 - t).powi(3);
+        let mut dl = to.1 - from.1;
+        while dl > PI {
+            dl -= 2.0 * PI;
+        }
+        while dl < -PI {
+            dl += 2.0 * PI;
+        }
+        if t >= 1.0 {
+            self.turn.set(None);
+            self.view.set(if home { None } else { Some(to) });
+            return false;
+        }
+        self.view
+            .set(Some((from.0 + (to.0 - from.0) * e, from.1 + dl * e)));
+        true
+    }
+
+    fn away_from_home(&self) -> bool {
+        match self.view.get() {
+            None => false,
+            Some(v) => {
+                let h = self.auto.get();
+                let d = |a: (f64, f64)| [a.0.cos() * a.1.sin(), a.0.sin(), a.0.cos() * a.1.cos()];
+                let (x, y) = (d(v), d(h));
+                x[0] * y[0] + x[1] * y[1] + x[2] * y[2] < 0.9995
+            }
+        }
+    }
 }
 
 /// Land as points on a grid of about 1.9°, [sin lat, cos lat, sin lon, cos lon].
@@ -146,7 +228,9 @@ fn auto_centre(m: &Model) -> (f64, f64) {
     ((s[1] / len).asin().clamp(-1.2, 1.2), s[0].atan2(s[2]))
 }
 
-/// The great circle from `a` to `b`, lifted off the surface towards its middle.
+/// The great circle from `a` to `b` (in view space, z towards the viewer),
+/// lifted off the surface towards its middle. Near the horizon it lies flat,
+/// so an arc never rises over the edge of the globe.
 fn arc_points(a: [f64; 3], b: [f64; 3]) -> Vec<([f64; 3], f64)> {
     let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
     let ang = dot.acos();
@@ -167,8 +251,13 @@ fn arc_points(a: [f64; 3], b: [f64; 3]) -> Vec<([f64; 3], f64)> {
                 ka * a[1] + kb * b[1],
                 ka * a[2] + kb * b[2],
             ];
-            let lift = 1.0 + (0.05 + 0.3 * ang / PI) * (PI * t).sin();
-            (v, lift)
+            let up = (v[2] / 0.35).clamp(0.0, 1.0);
+            let up = up * up * (3.0 - 2.0 * up);
+            let k = 1.0 + up * (0.05 + 0.3 * ang / PI) * (PI * t).sin();
+            // Never past the globe's outline on screen.
+            let edge = (1.0 - v[2] * v[2]).max(1e-6).sqrt();
+            let k = k.min((0.985 / edge).max(1.0));
+            (v, k)
         })
         .collect()
 }
@@ -197,8 +286,10 @@ impl Painter for Globe {
     }
 
     fn drag(&self, dx: f64, dy: f64) -> bool {
+        // The user's hand wins over any turn in progress.
+        self.turn.set(None);
         let r = self.radius.get().max(40.0);
-        let (lat, lon) = self.view.get().unwrap_or(self.auto.get());
+        let (lat, lon) = self.current();
         let lat = (lat + dy / r).clamp(-1.4, 1.4);
         self.view.set(Some((lat, lon - dx / r)));
         true
@@ -214,21 +305,68 @@ impl Painter for Globe {
         true
     }
 
+    fn double_click(&self) -> bool {
+        self.want_home.set(true);
+        true
+    }
+
+    fn press(&self, x: f64, y: f64) -> bool {
+        if self.hot(x, y) {
+            self.want_home.set(true);
+            return true;
+        }
+        false
+    }
+
+    fn hot(&self, x: f64, y: f64) -> bool {
+        self.home_btn
+            .get()
+            .is_some_and(|(bx, by, bw, bh)| x >= bx && x <= bx + bw && y >= by && y <= by + bh)
+    }
+
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out) {
         let m = app.model.borrow();
         let t = app.tones.get();
         let pad = 6.0;
-        self.auto.set(auto_centre(&m));
-        let (lat0, lon0) = self.view.get().unwrap_or(self.auto.get());
+        let now = super::now_us();
+        let dt = if self.last_frame.get() == 0 {
+            1e9
+        } else {
+            (now - self.last_frame.get()) as f64
+        };
+        self.last_frame.set(now);
+        let home_view = auto_centre(&m);
+        self.auto.set(home_view);
+
+        // Turns asked for from outside: home (0, double click, the button),
+        // or to face a selected place.
+        let home_asked = self.want_home.replace(false) | app.globe_home.replace(false);
+        if home_asked && self.view.get().is_some() {
+            self.start_turn(home_view, true);
+        }
+        if let Some(label) = app.face.borrow_mut().take()
+            && let Some(g) = m
+                .places
+                .iter()
+                .find(|p| p.label == label)
+                .and_then(|p| p.at)
+        {
+            let to = (
+                (g.lat as f64).to_radians().clamp(-1.2, 1.2),
+                (g.lon as f64).to_radians(),
+            );
+            self.start_turn(to, false);
+        }
+        let mut busy = self.turning();
+        let (lat0, lon0) = self.current();
         let zoom = if self.zoom.get() == 0.0 {
             1.0
         } else {
             self.zoom.get()
         };
 
-        // Labels first: their width decides how the globe and columns share
-        // the width (see `labels`).
         let placed: Vec<_> = m.places.iter().filter(|p| p.at.is_some()).collect();
+        let at = |p: &crate::model::Place| p.at.unwrap_or(GeoPoint { lat: 0.0, lon: 0.0 });
         let labels: Vec<_> = placed
             .iter()
             .map(|p| {
@@ -245,36 +383,64 @@ impl Painter for Globe {
             .max(20.0);
         let lh = pen::size(&more_l).1;
         LINES.with(|l| l.set((bh, lh)));
-        // Which column each label goes in: the side of the globe it is on.
-        let unit = Proj::new(lat0, lon0, 0.0, 0.0, 1.0);
-        let on_right: Vec<bool> = placed
-            .iter()
-            .map(|p| unit.vec(p.at.unwrap_or(GeoPoint { lat: 0.0, lon: 0.0 }))[0] > 0.0)
-            .collect();
-        let widest = |right: bool| {
-            labels
-                .iter()
-                .zip(&on_right)
-                .filter(|(_, r)| **r == right)
-                .map(|((a, b), _)| pen::size(a).0.max(pen::size(b).0))
-                .fold(0.0f64, f64::max)
-        };
+
+        // Geometry from the pane alone: the labels never move the globe.
         let under = below(w);
-        let (base_r, cx, cy, cols) = if under {
+        let (base_r, cx, cy, col) = if under {
             let b = Below::new(w);
-            (b.r, b.cx, b.cy, [0.0, 0.0])
+            (b.r, b.cx, b.cy, 0.0)
         } else {
-            let sd = Sides::new(
-                w,
-                ((h - 2.0 * pad) / 2.0).max(30.0),
-                [widest(false), widest(true)],
-            );
-            (sd.r, sd.cx, h / 2.0, sd.col)
+            let f = Fixed::new(w, ((h - 2.0 * pad) / 2.0).max(30.0));
+            (f.r, f.cx, h / 2.0, f.col)
         };
         let r = base_r * zoom;
         self.radius.set(r);
         let pr = Proj::new(lat0, lon0, cx, cy, r);
         let s = (base_r / 230.0).max(0.45);
+
+        // Each place's side, from the home view, kept while it stays.
+        let home_pr = Proj::new(home_view.0, home_view.1, cx, cy, base_r);
+        {
+            let mut sides = self.sides.borrow_mut();
+            sides.retain(|l, _| placed.iter().any(|p| p.label == *l));
+            for p in &placed {
+                sides
+                    .entry(p.label.clone())
+                    .or_insert_with(|| home_pr.vec(at(p))[0] > 0.0);
+            }
+        }
+        let sides = self.sides.borrow();
+        let on_right: Vec<bool> = placed.iter().map(|p| sides[&p.label]).collect();
+
+        // How near each place is, eased over about 120 ms.
+        let vecs: Vec<[f64; 3]> = placed.iter().map(|p| pr.vec(at(p))).collect();
+        let nears: Vec<f64> = {
+            let mut near = self.near.borrow_mut();
+            near.retain(|l, _| placed.iter().any(|p| p.label == *l));
+            placed
+                .iter()
+                .zip(&vecs)
+                .map(|(p, v)| {
+                    let goal = if v[2] >= 0.0 { 1.0 } else { 0.0 };
+                    let cur = near.entry(p.label.clone()).or_insert(goal);
+                    let step = if super::animations() {
+                        dt / FADE_US
+                    } else {
+                        1.0
+                    };
+                    if (*cur - goal).abs() <= step {
+                        *cur = goal;
+                    } else {
+                        *cur += step * (goal - *cur).signum();
+                        busy = true;
+                    }
+                    *cur * *cur * (3.0 - 2.0 * *cur)
+                })
+                .collect()
+        };
+        if busy {
+            app.animate_for(40_000);
+        }
 
         cr.save().ok();
         cr.rectangle(0.0, 0.0, w, h);
@@ -331,25 +497,24 @@ impl Painter for Globe {
         }
         let _ = cr.stroke();
 
-        // Where each place lands on screen; far-side places sit on the rim.
-        let spots: Vec<(f64, f64, bool)> = placed
+        // Where each place is on screen (only meaningful on the near side),
+        // and how much of its leader and dot to show: eased in time, and
+        // fading as the place nears the horizon, so they never point at a
+        // place that has gone round the back.
+        let spots: Vec<(f64, f64)> = vecs.iter().map(|v| pr.scr(*v, 1.0)).collect();
+        let shown: Vec<f64> = vecs
             .iter()
-            .map(|p| {
-                let v = pr.vec(p.at.unwrap_or(GeoPoint { lat: 0.0, lon: 0.0 }));
-                if v[2] >= 0.0 {
-                    let (x, y) = pr.scr(v, 1.0);
-                    (x, y, true)
-                } else {
-                    let l = v[0].hypot(v[1]).max(1e-6);
-                    let (x, y) = pr.scr([v[0] / l, v[1] / l, 0.0], 1.0);
-                    (x, y, false)
-                }
+            .zip(&nears)
+            .map(|(v, n)| {
+                let z = (v[2] / 0.08).clamp(0.0, 1.0);
+                n.min(z * z * (3.0 - 2.0 * z))
             })
             .collect();
 
-        // Arcs.
-        let home = m.home.map(|g| (pr.vec(g), g));
-        if let Some((hv, _)) = home {
+        // Arcs: drawn up to the horizon, fading out as they reach it.
+        let home = m.home.map(|g| pr.vec(g));
+        if let Some(hv) = home {
+            let fade = |z: f64| (z / 0.15).clamp(0.0, 1.0);
             for (i, p) in placed.iter().enumerate() {
                 let target = Target::Place(p.label.clone());
                 let mut colour = app.blend(|sel| match sel {
@@ -360,36 +525,58 @@ impl Painter for Globe {
                 if app.is_hover(&target) && !app.is_sel(&target) {
                     colour = colour.mix(t.strong, 0.6);
                 }
-                pen::set(cr, colour);
                 cr.set_line_width((1.0 + (p.connections as f64 / 9.0).min(2.0)) * s.max(0.75));
-                cr.set_line_cap(cairo::LineCap::Round);
-                let pts = arc_points(hv, pr.vec(p.at.unwrap_or(GeoPoint { lat: 0.0, lon: 0.0 })));
+                let pts = arc_points(hv, vecs[i]);
                 let grow = app.arc_progress(&p.label);
                 let last = ((pts.len() - 1) as f64 * grow).ceil() as usize;
+                let xy: Vec<(f64, f64)> = pts.iter().map(|(v, k)| pr.scr(*v, *k)).collect();
+                let alpha: Vec<f64> = pts.iter().map(|(v, _)| fade(v[2])).collect();
+                // Fully visible runs as one path (clean joins); the fading
+                // ends segment by segment.
+                cr.set_line_cap(cairo::LineCap::Round);
+                pen::set(cr, colour);
                 let mut down = false;
-                for (j, (v, k)) in pts.iter().enumerate().take(last + 1) {
-                    let visible = v[2] > 0.0 || k * v[0].hypot(v[1]) > 1.0;
-                    let (x, y) = pr.scr(*v, *k);
-                    if visible && down {
-                        cr.line_to(x, y);
-                    } else if visible {
-                        cr.move_to(x, y);
+                for j in 0..last.min(pts.len() - 1) {
+                    if alpha[j] >= 1.0 && alpha[j + 1] >= 1.0 {
+                        if !down {
+                            cr.move_to(xy[j].0, xy[j].1);
+                            down = true;
+                        }
+                        cr.line_to(xy[j + 1].0, xy[j + 1].1);
+                    } else if down {
+                        let _ = cr.stroke();
+                        down = false;
                     }
-                    down = visible;
-                    let _ = j;
                 }
-                let _ = cr.stroke();
-                let _ = i;
+                if down {
+                    let _ = cr.stroke();
+                }
+                cr.set_line_cap(cairo::LineCap::Butt);
+                for j in 0..last.min(pts.len() - 1) {
+                    let a = (alpha[j] + alpha[j + 1]) / 2.0;
+                    if a >= 1.0 || a <= 0.01 {
+                        continue;
+                    }
+                    pen::set_a(cr, colour, a);
+                    cr.move_to(xy[j].0, xy[j].1);
+                    cr.line_to(xy[j + 1].0, xy[j + 1].1);
+                    let _ = cr.stroke();
+                }
             }
         }
 
-        // Where each shown label goes: (index, x, y, right-aligned?, width).
+        // Label slots: fixed by the home view, so the text never moves or
+        // changes while the globe turns. (index, x, y, right-aligned?, width)
         let mut spots_l: Vec<(usize, f64, f64, bool, f64)> = Vec::new();
         let mut mores: Vec<(usize, f64, f64, bool)> = Vec::new();
         if under {
             let b = Below::new(w);
-            let weights: Vec<u64> = placed.iter().map(|p| p.connections as u64).collect();
-            let (order, hidden) = busiest(&weights);
+            let now: Vec<(&str, u64)> = placed
+                .iter()
+                .map(|p| (p.label.as_str(), p.connections as u64))
+                .collect();
+            let (order, hidden, remember) = steady(&self.below_order.borrow(), &now);
+            self.below_order.replace(remember);
             for (k, &i) in order.iter().enumerate() {
                 let (x, y) = b.cell(k, bh);
                 spots_l.push((i, x, y, false, b.col_w));
@@ -399,23 +586,35 @@ impl Painter for Globe {
                 mores.push((hidden, PAD, b.top + rows * (bh + STEP), false));
             }
         } else {
+            if self.slot_for.replace((w, h, bh)) != (w, h, bh) {
+                self.slot_y.borrow_mut().clear();
+            }
+            let mut slot_y = self.slot_y.borrow_mut();
+            slot_y.retain(|l, _| placed.iter().any(|p| p.label == *l));
             for right in [false, true] {
                 let items: Vec<(usize, f64, u64)> = (0..placed.len())
                     .filter(|i| on_right[*i] == right)
-                    .map(|i| (i, spots[i].1, placed[i].connections as u64))
+                    .map(|i| {
+                        let hy = slot_y
+                            .get(&placed[i].label)
+                            .copied()
+                            .unwrap_or_else(|| home_pr.scr(home_pr.vec(at(placed[i])), 1.0).1);
+                        (i, hy, placed[i].connections as u64)
+                    })
                     .collect();
                 if items.is_empty() {
                     continue;
                 }
-                let (pos, hidden) = stack(&items, bh, lh, pad, h - pad);
-                let lw = cols[usize::from(right)];
+                // Room is kept at the bottom for the home-view button.
+                let (pos, hidden) = stack(&items, bh, lh, pad, h - pad - lh - 4.0);
                 let lx = if right {
                     cx + base_r + GAP
                 } else {
                     cx - base_r - GAP
                 };
                 for (i, y) in &pos {
-                    spots_l.push((*i, lx, *y, !right, lw));
+                    spots_l.push((*i, lx, *y, !right, col));
+                    slot_y.insert(placed[*i].label.clone(), y + bh / 2.0);
                 }
                 if hidden > 0 {
                     let y = pos.last().map_or(pad, |p| p.1 + bh + 2.0);
@@ -437,14 +636,18 @@ impl Painter for Globe {
                 Some(Target::Place(l)) if *l == p.label => t.strong,
                 _ => t.fg,
             });
-            out.text(a, x_of(aw), y, if lit { t.strong } else { ink });
-            out.text(b, x_of(bw), y + ah, t.muted);
+            // On the far side the label stays, dimmed.
+            let near = nears[i];
+            let dim = |c: crate::theme::Rgb| c.mix(t.border, 0.55 * (1.0 - near));
+            out.text(a, x_of(aw), y, dim(if lit { t.strong } else { ink }));
+            out.text(b, x_of(bw), y + ah, dim(t.muted));
 
-            // Dashed leader from the dot to the label (not when listed below).
-            let (sx, sy, _) = spots[i];
-            if !under {
+            // Dashed leader from the place to its label, only while the
+            // place faces us (not when the labels are listed below).
+            let (sx, sy) = spots[i];
+            if !under && shown[i] > 0.01 {
                 let ex = if flush_right { lx + 8.0 } else { lx - 8.0 };
-                pen::set(cr, if lit { t.mid } else { t.border });
+                pen::set_a(cr, if lit { t.mid } else { t.border }, shown[i]);
                 cr.set_line_width(1.0);
                 cr.set_dash(&[2.0, 3.0], 0.0);
                 cr.move_to(sx, sy);
@@ -456,7 +659,6 @@ impl Painter for Globe {
             let bw_max = aw.max(bw);
             let rect = (x_of(bw_max) - 4.0, y - 2.0, bw_max + 8.0, bh + 4.0);
             out.hit(target.clone(), Shape::Rect(rect.0, rect.1, rect.2, rect.3));
-            out.hit(target.clone(), Shape::Circle(sx, sy, 11.0));
             if app.is_focus(&target) {
                 pen::focus_rect(
                     cr,
@@ -473,25 +675,24 @@ impl Painter for Globe {
             let tw = pen::size(&l).0;
             out.text(&l, if flush_right { x - tw } else { x }, y, t.muted);
         }
-        // Places hidden from a full column still get a dot and a hit area.
+        // A dot for each place on the near side; nothing on the rim.
         for (i, p) in placed.iter().enumerate() {
-            let target = Target::Place(p.label.clone());
-            let (x, y, front) = spots[i];
-            let lit = app.is_sel(&target) || app.is_hover(&target);
-            pen::set(cr, if lit { t.strong } else { t.fg });
-            cr.arc(x, y, 3.5, 0.0, 2.0 * PI);
-            if front {
-                let _ = cr.fill();
-            } else {
-                cr.set_line_width(1.0);
-                let _ = cr.stroke();
+            let near = shown[i];
+            if near <= 0.01 {
+                continue;
             }
-            if !out.hits.iter().any(|(h, _)| *h == target) {
+            let target = Target::Place(p.label.clone());
+            let (x, y) = spots[i];
+            let lit = app.is_sel(&target) || app.is_hover(&target);
+            pen::set_a(cr, if lit { t.strong } else { t.fg }, near);
+            cr.arc(x, y, 3.5, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            if near > 0.5 {
                 out.hit(target, Shape::Circle(x, y, 11.0));
             }
         }
 
-        if let Some((hv, _)) = home
+        if let Some(hv) = home
             && hv[2] > 0.0
         {
             let (x, y) = pr.scr(hv, 1.0);
@@ -501,6 +702,21 @@ impl Painter for Globe {
             let _ = cr.stroke();
             cr.arc(x, y, 3.5, 0.0, 2.0 * PI);
             let _ = cr.fill();
+        }
+
+        // Only when the view is not the home view: a quiet way back.
+        self.home_btn.set(None);
+        if self.away_from_home() && self.turn.get().is_none_or(|t| !t.3) {
+            let l = pen::text(&out.pc, "↺ home view · 0", 0.6, false);
+            let (tw, th) = pen::size(&l);
+            let (bx, by) = if under {
+                (w - PAD - tw, PAD)
+            } else {
+                (w - PAD - tw, h - PAD - th)
+            };
+            out.text(&l, bx, by, t.muted);
+            self.home_btn
+                .set(Some((bx - 4.0, by - 2.0, tw + 8.0, th + 4.0)));
         }
         cr.restore().ok();
     }

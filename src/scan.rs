@@ -442,28 +442,6 @@ pub fn load_report_at(path: &Path) -> Option<ScanReport> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Count the folders of a report saved without counts (older Foil), and
-/// store them in it. Does nothing when the saved report has changed since
-/// (`time` differs) or already has counts. Returns the counts.
-pub fn backfill_folders(path: &Path, time: u64) -> Option<Vec<crate::folders::FolderCount>> {
-    let report = load_report_at(path).filter(|r| r.time == time)?;
-    if !report.folders.is_empty() {
-        return Some(report.folders);
-    }
-    let mut budget = crate::folders::MAX_FILES;
-    let folders: Vec<_> = report
-        .paths
-        .iter()
-        .map(|p| crate::folders::count(Path::new(p), &mut budget, None))
-        .collect();
-    // Re-read: a scan may have finished while counting.
-    if let Some(mut now) = load_report_at(path).filter(|r| r.time == time && r.folders.is_empty()) {
-        now.folders = folders.clone();
-        let _ = save_report_at(path, &now);
-    }
-    Some(folders)
-}
-
 /// Quarantine a file from the last scan's findings and mark it in the saved
 /// report. Refuses paths that are not an open finding.
 pub fn quarantine_finding(path: &str) -> std::io::Result<PathBuf> {
@@ -607,30 +585,6 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
         assert!(quarantine(&link).is_err());
-    }
-
-    #[test]
-    fn backfills_counts_into_an_old_report() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("Downloads");
-        std::fs::create_dir_all(dir.join("pdf")).unwrap();
-        std::fs::write(dir.join("pdf/a.pdf"), "x").unwrap();
-        std::fs::write(dir.join("b"), "x").unwrap();
-        let path = tmp.path().join("last-scan.json");
-        // A report written before counts existed: no "folders" key at all.
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"time":7,"paths":["{}"],"engine":"clamd","outcome":"clean","findings":[],"errors":[],"duration_ms":1}}"#,
-                dir.display()
-            ),
-        )
-        .unwrap();
-        assert!(backfill_folders(&path, 8).is_none(), "a newer report wins");
-        let counts = backfill_folders(&path, 7).unwrap();
-        assert_eq!(counts[0].files, 2);
-        assert_eq!(counts[0].children.len(), 2);
-        assert_eq!(load_report_at(&path).unwrap().folders, counts, "cached");
     }
 
     #[test]

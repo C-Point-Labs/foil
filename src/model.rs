@@ -67,6 +67,11 @@ pub struct Folder {
     /// `children` is empty): before the first scan, or for a moment after
     /// start when the last scan report has no counts.
     pub counted: bool,
+    /// Came with Foil rather than added by the user. False for children.
+    pub default: bool,
+    /// No longer in the folder list, but shown until the next scan because
+    /// the last scan found threats in it. False for children.
+    pub removed: bool,
     pub threats: Vec<Threat>,
     /// First-level subfolders, largest first; loose files are one entry
     /// labelled "other". Their `children` are empty.
@@ -126,7 +131,11 @@ pub struct Model {
     pub open_ports: Vec<OpenPort>,
     /// Listeners that only this machine can reach.
     pub local_listeners: usize,
+    /// The folders "Scan now" covers, in list order (defaults first), then
+    /// removed folders that still hold threats from the last scan.
     pub folders: Vec<Folder>,
+    /// The user changed the folder list (`Action::ResetFolders` undoes it).
+    pub folders_customised: bool,
     pub scan: ScanState,
     /// "clamd" / "clamscan"; `None` when no scanner is installed.
     pub scanner: Option<String>,
@@ -135,6 +144,34 @@ pub struct Model {
     /// Whether Claude answers inside Foil (an API key is set) or the question
     /// is handed to `omarchy agent`.
     pub claude_inline: bool,
+    /// The current question to Claude.
+    pub claude: ClaudeState,
+    /// The last answer per subject in this run of Foil, oldest first, so a
+    /// reselected item can show its answer again.
+    pub answers: Vec<(Subject, String)>,
+}
+
+/// The current question to Claude and how far it got.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ClaudeState {
+    #[default]
+    Idle,
+    /// Claude is writing; `text` is the answer so far (empty at first).
+    Asking {
+        subject: Subject,
+        text: String,
+    },
+    Answered {
+        subject: Subject,
+        text: String,
+    },
+    /// `message` in plain words ("Claude is not signed in."); `fix` says what
+    /// to do about it, when there is something to do.
+    Failed {
+        subject: Subject,
+        message: String,
+        fix: Option<String>,
+    },
 }
 
 /// What the interface can ask for. `perform` carries one out (blocking: call
@@ -154,6 +191,22 @@ pub enum Action {
         path: String,
     },
     Explain(Subject),
+    /// Stop the question Claude is answering.
+    CancelExplain,
+    /// Add a folder to the scan list. Refused (as a sentence) when it is
+    /// missing, unreadable, a system folder, already listed, inside a listed
+    /// folder or holding one. `perform` returns `Ok(Some(warning))` for the
+    /// whole home folder, which replaces the folders inside it.
+    AddFolder {
+        path: String,
+    },
+    /// Take a folder out of the scan list (its threats stay visible until the
+    /// next scan).
+    RemoveFolder {
+        path: String,
+    },
+    /// Back to Foil's default folders.
+    ResetFolders,
 }
 
 /// What a question to Claude is about. Only names and numbers leave the machine.
@@ -212,6 +265,8 @@ pub fn demo() -> Model {
         path: label.replace('~', "/home/demo"),
         files,
         counted: true,
+        default: true,
+        removed: false,
         threats: Vec::new(),
         children: children
             .iter()
@@ -220,6 +275,8 @@ pub fn demo() -> Model {
                 path: format!("{}/{name}", label.replace('~', "/home/demo")),
                 files: *files,
                 counted: true,
+                default: false,
+                removed: false,
                 threats: Vec::new(),
                 children: Vec::new(),
             })
@@ -328,6 +385,7 @@ pub fn demo() -> Model {
             ),
         ],
         local_listeners: 50,
+        folders_customised: false,
         folders: vec![
             folder(
                 "~/Documents",
@@ -381,6 +439,8 @@ pub fn demo() -> Model {
             signature_updates: (0..24).map(|h| h * 3600 + 17 * 60).collect(),
         },
         claude_inline: false,
+        claude: ClaudeState::Idle,
+        answers: Vec::new(),
     }
 }
 

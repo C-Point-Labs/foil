@@ -69,6 +69,18 @@ pub trait Painter {
     fn scroll(&self, _dy: f64) -> bool {
         false
     }
+    /// A click on empty space at (x, y) the painter handles itself.
+    fn press(&self, _x: f64, _y: f64) -> bool {
+        false
+    }
+    /// A double click on empty space.
+    fn double_click(&self) -> bool {
+        false
+    }
+    /// Something of the painter's own is clickable at (x, y).
+    fn hot(&self, _x: f64, _y: f64) -> bool {
+        false
+    }
 }
 
 mod imp {
@@ -220,9 +232,27 @@ impl Canvas {
             let (x, y) = g.start_point().unwrap_or((0.0, 0.0));
             if let (Some(t), Some(app)) = (c.target_at(x, y), c.imp().app.borrow().upgrade()) {
                 app.pick(t);
+            } else if let Some(p) = c.imp().painter.borrow().as_ref()
+                && p.press(x, y)
+            {
+                c.queue_draw();
             }
         });
         c.add_controller(drag);
+
+        let double = gtk::GestureClick::new();
+        let weak = c.downgrade();
+        double.connect_pressed(move |_, n, x, y| {
+            let Some(c) = weak.upgrade() else { return };
+            if n == 2
+                && c.target_at(x, y).is_none()
+                && let Some(p) = c.imp().painter.borrow().as_ref()
+                && p.double_click()
+            {
+                c.queue_draw();
+            }
+        });
+        c.add_controller(double);
 
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let weak = c.downgrade();
@@ -263,7 +293,18 @@ impl Canvas {
 
     fn hover_at(&self, at: Option<(f64, f64)>) {
         let t = at.and_then(|(x, y)| self.target_at(x, y));
-        self.set_cursor_from_name(Some(if t.is_some() { "pointer" } else { "default" }));
+        let own = at.is_some_and(|(x, y)| {
+            self.imp()
+                .painter
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.hot(x, y))
+        });
+        self.set_cursor_from_name(Some(if t.is_some() || own {
+            "pointer"
+        } else {
+            "default"
+        }));
         if let Some(app) = self.imp().app.borrow().upgrade()
             && *app.hover.borrow() != t
         {

@@ -95,13 +95,7 @@ fn self_check() -> std::process::ExitCode {
     for line in live::facts() {
         println!("{line}");
     }
-    match ai::backend() {
-        Ok(ai::Backend::Api(src)) => {
-            println!("claude:   API ready ({}, model {})", src.label(), ai::MODEL)
-        }
-        Ok(ai::Backend::OmarchyAgent) => println!("claude:   via omarchy agent (no API key set)"),
-        Err(e) => println!("claude:   not configured: {e}"),
-    }
+    println!("claude:   {}", ai::describe_backend());
     if verdict.level == status::Level::Ok {
         std::process::ExitCode::SUCCESS
     } else {
