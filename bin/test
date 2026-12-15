@@ -5,13 +5,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo fmt --check
-cargo clippy --all-targets --quiet -- -D warnings
-cargo test --quiet
-cargo build --release --quiet
+cargo clippy --locked --all-targets --quiet -- -D warnings
+cargo test --locked --quiet
+cargo build --release --locked --quiet
 
 # The firewall helper is a package of its own (helper/).
-(cd helper && cargo fmt --check && cargo clippy --all-targets --quiet -- -D warnings \
-  && cargo test --quiet && cargo build --release --quiet)
+(cd helper && cargo fmt --check && cargo clippy --locked --all-targets --quiet -- -D warnings \
+  && cargo test --locked --quiet && cargo build --release --locked --quiet)
+
+# The launcher entry and the AppStream metadata, when the tools are there.
+if command -v desktop-file-validate >/dev/null; then
+  desktop-file-validate data/com.cpointlabs.Foil.desktop
+fi
+if command -v appstreamcli >/dev/null; then
+  appstreamcli validate --no-net --explain data/com.cpointlabs.Foil.metainfo.xml
+fi
 
 echo "--- self-check"
 ./target/release/foil --self-check || true   # exit 1 just means "not fully protected"
