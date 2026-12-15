@@ -8,14 +8,15 @@ Security at a glance for [Omarchy](https://omarchy.org). One window shows whethe
 - **Doing something about it**: block an address or a place, close a port to other computers, stop a program, turn the firewall on; each shows what will happen first, and every change can be removed.
 - **Review**: walk through everything that needs attention, one by one, deciding each.
 - **AI second opinion**: an agent of your choice explains a finding, a port, a place or the whole dashboard in plain language.
-- **Search** (`/` or Ctrl+F) over places, addresses, ports, programs, folders, threats, quarantined files and Foil's own changes; every address, path, port and hash can be copied.
-- **Notifications** when a scan ends or finds something while the window is not in front (Settings → Notifications).
+- **Setting itself up**: every check that is not fine gets a row with a one-click fix: install the virus scanner, update its signatures, start its fast scanner, install or turn on the firewall, download the city database for the map.
+- **Search** (`/` or Ctrl+F) over places, addresses, ports, programs, folders, threats, quarantined files, the checks (scanner, signatures, firewall, map) and Foil's own changes; every address, path, port and hash can be copied.
+- **Notifications** when a scan ends or finds something, or something Foil set up finishes or fails, while the window is not in front (Settings → Notifications).
 
 Foil follows the active Omarchy theme and font, and restyles itself live when you switch themes.
 
 ## Install
 
-Foil needs GTK 4.14+, libadwaita 1.5+ and ClamAV (all in Omarchy / Arch).
+Foil needs GTK 4.14+ and libadwaita 1.5+ (both in Omarchy / Arch). It scans with ClamAV, which Foil installs from its window when it is missing (or install it with the line below).
 
 ```sh
 sudo pacman -S --needed gtk4 libadwaita clamav rust
@@ -24,9 +25,9 @@ bin/install          # builds and installs to ~/.local; asks for your password o
 
 This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry and icon. `bin/install --uninstall` removes Foil, its launcher entry, icon and firewall helper (with every block Foil added), then asks about each thing Foil kept: your settings, the history and last scan, the quarantine and the city database.
 
-The one thing that needs your password is Foil's firewall helper, the small program that lets you block things from Foil (see "Security model"). Decline it and nothing is broken: Foil sets the helper up from its window the first time you block something. `bin/install --remove-helper` takes it away again, together with every block Foil added.
+The one thing installing asks your password for is Foil's helper, the small program that changes the firewall and sets up the software Foil stands on (see "Security model"). Decline it and nothing is broken: Foil sets the helper up from its window the first time it needs it. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 
-To see where connections go on the globe, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Foil offers to set this up from its window; from a terminal it is:
+To see where connections go on the globe, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
 
 ```sh
 bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/foil/
@@ -34,7 +35,14 @@ bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/f
 
 Without it Foil works the same, but lists every connection under "Unknown location".
 
-For fast scans ClamAV's scanner service should run and its virus signatures stay fresh; Foil offers to set this up from its window too, and otherwise scans with ClamAV's slower stand-alone scanner. From a terminal:
+The virus scanner is set up from the window too, each from its own row on the overview, through the helper:
+
+- **No virus scanner**, or **No virus signatures**: **Install…** (or **Download…**) installs ClamAV, downloads its virus signatures and starts its fast scanner.
+- **Old virus signatures** (more than 3 days): **Update…**.
+- **Fast scanner not running** (under **Set up**: scans work without it, only slower): **Start…**.
+- **No firewall**: **Install…** installs ufw, Omarchy's firewall, and turns it on. **Firewall off**: **Turn on…**.
+
+Each first shows the exact steps it will take, then asks for your password once; the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
 
 ```sh
 sudo freshclam && sudo systemctl enable --now clamav-freshclam clamav-daemon
@@ -58,6 +66,8 @@ Under **Settings → Agent** you choose one of these, or **Auto**, or **Off** (F
 **Auto** tries, in this order: when your Omarchy default agent is Claude Code, Claude Code and then the API key; when it is a local model, your endpoint. Then the first that can answer inside Foil (endpoint, API key, Claude Code). Then your Omarchy default agent in a terminal, then Codex, then OpenCode. A Claude Code that turns out not to be signed in is passed by for the rest of the session, and the question goes to the next agent that answers inside Foil.
 
 For a terminal, Foil opens your default terminal itself (not through `omarchy agent`, which starts every agent in auto-approve mode). The agent gets no API keys or tokens from Foil's environment, runs in Foil's own empty folder (`~/.local/state/foil/claude-cwd`), and reads the question from a file there that only you can read (`foil-question.md`); the command line only names that file. The window stays open when the agent ends, so a sign-in error stays readable.
+
+When the second opinion fails because the agent is not signed in (Claude Code, or an Anthropic sign-in that expired), it offers **Sign in…**: Foil opens your terminal with exactly that program's sign-in, with no keys or tokens from Foil's environment, and asks the same question again when you come back to the window.
 
 **What is sent**, and nothing else: Foil's instructions, the answer language, and this metadata:
 
@@ -154,8 +164,8 @@ Every action first shows what will happen in plain words, with the exact firewal
 
 ## Security model
 
-- Foil runs entirely as your user: no root, no setuid. The single exception is `foil-helper` (the `helper/` folder, standard library only), which changes the firewall and is started through polkit, which asks for your password every time and says what is about to change.
-- The helper accepts nine fixed requests (block an address, close a port, remove a block, remove all, firewall on, expire, set up the virus scanner, update virus signatures, install the firewall) and nothing else. Arguments are parsed into typed values and passed to `/usr/bin/ufw` as a fixed list of words: no shell, no rule text from outside. It refuses anything that would cut you off: this computer's own addresses, the router, the name servers, and a remote login in use.
+- Foil runs entirely as your user: no root, no setuid. The single exception is `foil-helper` (the `helper/` folder, standard library only), which changes the firewall, sets up ClamAV and ufw, and is started through polkit, which asks for your password every time and says what is about to change.
+- The helper accepts nine fixed requests (block an address, close a port, remove a block, remove all, firewall on, expire, set up the virus scanner, update virus signatures, install the firewall) and nothing else, apart from putting itself in place and taking itself away (`bin/install`). Arguments are parsed into typed values and passed to `/usr/bin/ufw` as a fixed list of words: no shell, no rule text from outside. It refuses anything that would cut you off: this computer's own addresses, the router, the name servers, and a remote login in use.
 - The three software requests take no arguments at all. The helper decides their steps itself from what it reads on the machine (is ClamAV installed, are there signatures, are its services running, is ufw installed) and runs only fixed programs at absolute paths with fixed words: `/usr/bin/pacman -S --needed --noconfirm clamav` (or `ufw`), `/usr/bin/freshclam`, `/usr/bin/systemctl enable --now` for ClamAV's two services or `ufw.service`, and `/usr/bin/ufw --force enable`. Each runs with an empty environment, no input, a time limit, and only the end of its output kept; `foil-helper --dry-run <request>` prints the exact steps, which is what the confirmation shows. Each has its own polkit action and message. The city database for the map is downloaded by Foil itself, as you, without a password.
 - Foil's rules carry a label (`foil:…`) in ufw's own files. Foil lists and removes only rules with that label and of the exact shape it writes; your rules and Omarchy's are never touched.
 - Blocks "until restart" are taken out at start-up by `foil-expire.service`, which runs the helper with no input.
@@ -201,7 +211,7 @@ Overrides for testing:
 
 | Variable | Does |
 |---|---|
-| `FOIL_DEMO` | The fixed design model instead of this machine: `1`, or a variant (`threat`, `threats`, `scan`, `gaps`, `uncounted`, `warnings`, `first`; see `src/ui/demo.rs`). Never writes anything. |
+| `FOIL_DEMO` | The fixed design model instead of this machine: `1`, or a variant (`threat`, `threats`, `scan`, `gaps`, `uncounted`, `warnings`, `first`, and what Foil sets up: `scanner-missing`, `signatures-old`, `firewall-off`, `firewall-missing`, `no-map`, `map`, `helper-step`; see `src/ui/demo.rs`). Never writes anything. |
 | `FOIL_DEMO_AGENT` | `fail`: the demo's agent fails as if not signed in. |
 | `FOIL_DEMO_PICK` | Steps the demo window runs, separated by `;` (`bin/shots` uses them). |
 | `FOIL_CONFIG_DIR`, `FOIL_STATE_DIR`, `FOIL_QUARANTINE_DIR` | Where settings, history and scan results, and the quarantine live. |
@@ -216,7 +226,7 @@ Overrides for testing:
 | `FOIL_SHOT_BACKDROP` | Screenshots over a busy backdrop, to judge a translucent window. |
 | `FOIL_ICON_SHEET` | Where the icon sheet test writes its picture (`bin/shots --icons`). |
 | `FOIL_GEOMETRY_TEST` | Run the window layout test on a real display. |
-| `FOIL_HELPER_SHA256` | Set at build time by `bin/install` and `bin/test`: the digest of the firewall helper this `foil` may set up. |
+| `FOIL_HELPER_SHA256` | Set at build time by `bin/install` and `bin/test`: the digest of the helper this `foil` may set up. |
 | `FOIL_BIN` | The `foil` that `bin/shots` runs. |
 
 | File | Does |
@@ -235,7 +245,8 @@ Overrides for testing:
 | `src/expected.rs` | Ports marked as expected, hints for well-known programs |
 | `src/history.rs` | The last 24 hours |
 | `src/settings.rs` | Settings, from `settings.json` |
-| `src/status.rs` | The one-line verdict, and `--self-check` |
+| `src/status.rs` | The checks behind the verdict, each with its fix; the one-line verdict, and `--self-check` |
+| `src/setup.rs` | Setting up from the window in the background: the city database, the helper's software requests, and how far each got |
 | `src/ai.rs` | The agents: API calls, credential lookup, terminal hand-over |
 | `src/theme.rs` | Omarchy `colors.toml` → libadwaita stylesheet |
 | `src/icons.rs` | Foil's icon, installed for the desktop |
@@ -251,7 +262,7 @@ Overrides for testing:
 | `src/ui/answer.rs` | An agent's answer as blocks, safe commands only |
 | `src/ui/text.rs` | Words and numbers as the window writes them |
 | `src/ui/demo.rs` | The design model and its variants |
-| `helper/` | `foil-helper`, the firewall helper started through polkit (standard library only) |
+| `helper/` | `foil-helper`, the helper started through polkit that changes the firewall and sets up ClamAV and ufw (standard library only) |
 
 ## Data and attribution
 
