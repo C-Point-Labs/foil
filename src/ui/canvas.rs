@@ -1,0 +1,330 @@
+//! A drawn view (globe, disc, timeline) as a GTK widget.
+//!
+//! The widget asks its painter for a height for every width, draws it with
+//! cairo, and turns pointer motion and clicks into `Target`s using the hit
+//! regions the painter recorded while drawing.
+
+use super::{App, Target};
+use gtk::prelude::*;
+use gtk::subclass::prelude::*;
+use gtk::{cairo, glib, graphene, pango};
+use std::cell::RefCell;
+use std::f64::consts::TAU;
+use std::rc::{Rc, Weak};
+
+/// A clickable region, in widget pixels.
+#[derive(Debug, Clone, Copy)]
+pub enum Shape {
+    Rect(f64, f64, f64, f64),
+    Circle(f64, f64, f64),
+    /// Centre, inner and outer radius, start and end angle in radians,
+    /// clockwise from twelve o'clock.
+    Sector(f64, f64, f64, f64, f64, f64),
+}
+
+impl Shape {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        match *self {
+            Shape::Rect(rx, ry, w, h) => x >= rx && x <= rx + w && y >= ry && y <= ry + h,
+            Shape::Circle(cx, cy, r) => (x - cx).powi(2) + (y - cy).powi(2) <= r * r,
+            Shape::Sector(cx, cy, r0, r1, a0, a1) => {
+                let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                let a = (x - cx).atan2(-(y - cy)).rem_euclid(TAU);
+                d >= r0 && d <= r1 && a >= a0 && a <= a1
+            }
+        }
+    }
+}
+
+/// What a painter produces besides its cairo drawing: hit regions in
+/// priority order, and text, which GTK renders on top with proper hinting.
+pub struct Out {
+    pub pc: pango::Context,
+    pub hits: Vec<(Target, Shape)>,
+    pub texts: Vec<(pango::Layout, f64, f64, crate::theme::Rgb, f64)>,
+}
+
+impl Out {
+    pub fn hit(&mut self, t: Target, s: Shape) {
+        self.hits.push((t, s));
+    }
+    /// Text with its top-left at (x, y).
+    pub fn text(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb) {
+        self.texts.push((l.clone(), x, y, c, 1.0));
+    }
+    pub fn text_a(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb, a: f64) {
+        self.texts.push((l.clone(), x, y, c, a));
+    }
+}
+
+/// What a drawn view must provide.
+pub trait Painter {
+    fn height_for(&self, width: i32) -> i32;
+    /// Draw, and return the hit regions in priority order.
+    fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out);
+    /// Drag on empty space (globe rotation). Returns true when handled.
+    fn drag(&self, _dx: f64, _dy: f64) -> bool {
+        false
+    }
+    fn scroll(&self, _dy: f64) -> bool {
+        false
+    }
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Canvas {
+        pub painter: RefCell<Option<Rc<dyn Painter>>>,
+        pub app: RefCell<Weak<App>>,
+        pub hits: RefCell<Vec<(Target, Shape)>>,
+        /// The height last asked for, to notice when the content needs another.
+        pub asked: std::cell::Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Canvas {
+        const NAME: &'static str = "FoilCanvas";
+        type Type = super::Canvas;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Canvas {}
+
+    impl WidgetImpl for Canvas {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            if orientation == gtk::Orientation::Horizontal {
+                return (200, 200, -1, -1);
+            }
+            let painter = self.painter.borrow();
+            let Some(p) = painter.as_ref() else {
+                return (200, 200, -1, -1);
+            };
+            if for_size < 0 {
+                // Without a width the minimum is the height at the minimum
+                // width, so it never exceeds any height-for-width answer.
+                let (a, b) = (p.height_for(200), p.height_for(440));
+                (a.min(b), a.max(b), -1, -1)
+            } else {
+                let h = p.height_for(for_size);
+                self.asked.set((for_size, h));
+                (h, h, -1, -1)
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (w, h) = (obj.width() as f64, obj.height() as f64);
+            let (Some(painter), Some(app)) =
+                (self.painter.borrow().clone(), self.app.borrow().upgrade())
+            else {
+                return;
+            };
+            if w < 1.0 || h < 1.0 {
+                return;
+            }
+            let mut out = Out {
+                pc: obj.pango_context(),
+                hits: Vec::new(),
+                texts: Vec::new(),
+            };
+            {
+                let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+                painter.draw(&app, &cr, w, h, &mut out);
+            }
+            for (layout, x, y, c, a) in &out.texts {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(x.round() as f32, y.round() as f32));
+                let rgba = gtk::gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, *a as f32);
+                snapshot.append_layout(layout, &rgba);
+                snapshot.restore();
+            }
+            *self.hits.borrow_mut() = out.hits;
+            // Label sizes or counts changed what this view needs: measure again.
+            let (fw, fh) = self.asked.get();
+            if fw > 0 && painter.height_for(fw) != fh {
+                obj.queue_resize();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Canvas(ObjectSubclass<imp::Canvas>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Canvas {
+    pub fn new(app: &Rc<App>, painter: Rc<dyn Painter>, label: &str) -> Canvas {
+        let c: Canvas = glib::Object::new();
+        c.imp().painter.replace(Some(painter.clone()));
+        c.imp().app.replace(Rc::downgrade(app));
+        c.set_hexpand(true);
+        c.set_has_tooltip(true);
+        c.update_property(&[gtk::accessible::Property::Label(label)]);
+
+        let motion = gtk::EventControllerMotion::new();
+        let weak = c.downgrade();
+        motion.connect_motion(move |_, x, y| {
+            if let Some(c) = weak.upgrade() {
+                c.hover_at(Some((x, y)));
+            }
+        });
+        let weak = c.downgrade();
+        motion.connect_leave(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.hover_at(None);
+            }
+        });
+        c.add_controller(motion);
+
+        // One drag gesture does both: a short press is a click, a longer
+        // drag on empty space is handed to the painter (globe rotation).
+        let drag = gtk::GestureDrag::new();
+        let last = Rc::new(std::cell::Cell::new((0.0, 0.0, false)));
+        let l = last.clone();
+        drag.connect_drag_begin(move |_, _, _| l.set((0.0, 0.0, false)));
+        let (weak, l, p) = (c.downgrade(), last.clone(), painter.clone());
+        drag.connect_drag_update(move |g, dx, dy| {
+            let (px, py, moving) = l.get();
+            if !moving && dx.hypot(dy) < 4.0 {
+                return;
+            }
+            let start = g.start_point().unwrap_or((0.0, 0.0));
+            if !moving
+                && weak
+                    .upgrade()
+                    .is_some_and(|c| c.target_at(start.0, start.1).is_some())
+            {
+                return; // A drag that starts on a thing does not rotate.
+            }
+            if p.drag(dx - px, dy - py)
+                && let Some(c) = weak.upgrade()
+            {
+                c.queue_draw();
+            }
+            l.set((dx, dy, true));
+        });
+        let weak = c.downgrade();
+        drag.connect_drag_end(move |g, dx, dy| {
+            let Some(c) = weak.upgrade() else { return };
+            if last.get().2 || dx.hypot(dy) >= 4.0 {
+                return;
+            }
+            let (x, y) = g.start_point().unwrap_or((0.0, 0.0));
+            if let (Some(t), Some(app)) = (c.target_at(x, y), c.imp().app.borrow().upgrade()) {
+                app.pick(t);
+            }
+        });
+        c.add_controller(drag);
+
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let weak = c.downgrade();
+        scroll.connect_scroll(move |_, _, dy| {
+            let Some(c) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if painter.scroll(dy) {
+                c.queue_draw();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        c.add_controller(scroll);
+
+        c.connect_query_tooltip(|c, x, y, _, tip| {
+            let app = c.imp().app.borrow().upgrade();
+            match (c.target_at(x as f64, y as f64), app) {
+                (Some(t), Some(app)) => {
+                    tip.set_text(Some(&app.describe(&t)));
+                    true
+                }
+                _ => false,
+            }
+        });
+        c
+    }
+
+    pub fn target_at(&self, x: f64, y: f64) -> Option<Target> {
+        self.imp()
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, s)| s.contains(x, y))
+            .map(|(t, _)| t.clone())
+    }
+
+    fn hover_at(&self, at: Option<(f64, f64)>) {
+        let t = at.and_then(|(x, y)| self.target_at(x, y));
+        self.set_cursor_from_name(Some(if t.is_some() { "pointer" } else { "default" }));
+        if let Some(app) = self.imp().app.borrow().upgrade()
+            && *app.hover.borrow() != t
+        {
+            app.hover.replace(t);
+            self.queue_draw();
+        }
+    }
+}
+
+/// Small drawing helpers shared by the painters.
+pub mod pen {
+    use crate::theme::Rgb;
+    use gtk::{cairo, pango};
+
+    pub fn set(cr: &cairo::Context, c: Rgb) {
+        cr.set_source_rgb(c.0, c.1, c.2);
+    }
+
+    pub fn set_a(cr: &cairo::Context, c: Rgb, a: f64) {
+        cr.set_source_rgba(c.0, c.1, c.2, a);
+    }
+
+    /// A text layout in the widget's font, `scale` times its size.
+    pub fn text(pc: &pango::Context, s: &str, scale: f64, bold: bool) -> pango::Layout {
+        let layout = pango::Layout::new(pc);
+        let mut font = pc.font_description().unwrap_or_default();
+        let size = if font.size() > 0 {
+            font.size()
+        } else {
+            11 * pango::SCALE
+        };
+        font.set_size((size as f64 * scale) as i32);
+        font.set_weight(if bold {
+            pango::Weight::Bold
+        } else {
+            pango::Weight::Normal
+        });
+        layout.set_font_description(Some(&font));
+        layout.set_text(s);
+        layout
+    }
+
+    /// Logical size in pixels.
+    pub fn size(l: &pango::Layout) -> (f64, f64) {
+        let (w, h) = l.pixel_size();
+        (w as f64, h as f64)
+    }
+
+    /// Cap a layout's width, ellipsizing in the middle (keeps "…, US").
+    pub fn cap(l: &pango::Layout, max: f64) {
+        if size(l).0 > max {
+            l.set_width((max.max(8.0) * pango::SCALE as f64) as i32);
+            l.set_ellipsize(pango::EllipsizeMode::End);
+        }
+    }
+
+    /// A 1 px accent outline, for keyboard focus.
+    pub fn focus_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, accent: Rgb) {
+        set(cr, accent);
+        cr.set_line_width(1.0);
+        cr.rectangle(x.round() + 0.5, y.round() + 0.5, w.round(), h.round());
+        let _ = cr.stroke();
+    }
+}

@@ -2,6 +2,8 @@
 
 use crate::net::Snapshot;
 use crate::scan::{Engine, Outcome, ScanReport};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +37,19 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    /// One sentence naming what needs attention: "Worth a look: postgres on
+    /// port 5432 is open to your network".
+    pub fn sentence(&self) -> String {
+        match self.level {
+            Level::Ok => format!("{}: nothing needs your attention", self.headline),
+            _ => format!(
+                "{}: {}",
+                self.headline,
+                self.subline().replace("  ·  ", "; ")
+            ),
+        }
+    }
+
     pub fn subline(&self) -> String {
         let worst: Vec<&str> = self
             .checks
@@ -67,12 +82,72 @@ pub fn human_age(d: Duration) -> String {
     }
 }
 
+/// The verdict, with the ports the user marked as expected (from disk) ignored.
 pub fn evaluate(
     engine: Option<Engine>,
     signature_age: Option<Duration>,
     scan: Option<&ScanReport>,
     net: &Snapshot,
     now: u64,
+) -> Verdict {
+    evaluate_with(
+        engine,
+        signature_age,
+        scan,
+        net,
+        now,
+        &crate::expected::load(),
+    )
+}
+
+/// Join names as "a", "a and b", "a, b and c", "a, b, c and 2 more".
+pub fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] if names.len() <= 3 => format!("{} and {last}", rest.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// Exposed ports that are not marked expected, one per key, by port.
+pub fn unexpected_ports<'a>(
+    net: &'a Snapshot,
+    expected: &BTreeSet<String>,
+) -> Vec<&'a crate::net::Socket> {
+    let mut seen = BTreeSet::new();
+    let mut v: Vec<_> = net
+        .exposed()
+        .filter(|s| {
+            let k = crate::expected::key(s);
+            !expected.contains(&k) && seen.insert(k)
+        })
+        .collect();
+    v.sort_by_key(|s| s.local_port);
+    v
+}
+
+/// "postgres on port 5432", or "port 5353" for a service Foil cannot see.
+fn port_name(s: &crate::net::Socket) -> String {
+    match &s.process {
+        Some(p) => format!("{p} on port {}", s.local_port),
+        None => format!("Port {}", s.local_port),
+    }
+}
+
+fn short_name(s: &crate::net::Socket) -> String {
+    s.process
+        .clone()
+        .unwrap_or_else(|| format!("port {}", s.local_port))
+}
+
+pub fn evaluate_with(
+    engine: Option<Engine>,
+    signature_age: Option<Duration>,
+    scan: Option<&ScanReport>,
+    net: &Snapshot,
+    now: u64,
+    expected: &BTreeSet<String>,
 ) -> Verdict {
     let mut checks = Vec::new();
 
@@ -117,10 +192,26 @@ pub fn evaluate(
             let open = r.findings.iter().filter(|f| !f.quarantined).count();
             let age = Duration::from_secs(now.saturating_sub(r.time));
             match r.outcome {
-                Outcome::Infected if open > 0 => Check {
-                    level: Level::Bad,
-                    text: format!("{open} threat{} found", if open == 1 { "" } else { "s" }),
-                },
+                Outcome::Infected if open > 0 => {
+                    let names: Vec<String> = r
+                        .findings
+                        .iter()
+                        .filter(|f| !f.quarantined)
+                        .map(|f| {
+                            Path::new(&f.path)
+                                .file_name()
+                                .map_or(f.path.clone(), |n| n.to_string_lossy().into_owned())
+                        })
+                        .collect();
+                    Check {
+                        level: Level::Bad,
+                        text: if open == 1 {
+                            format!("{} was flagged as a threat", names[0])
+                        } else {
+                            format!("{open} threats found: {}", name_list(&names))
+                        },
+                    }
+                }
                 Outcome::Failed => Check {
                     level: Level::Warn,
                     text: "Last scan failed".into(),
@@ -141,19 +232,27 @@ pub fn evaluate(
         }
     });
 
-    let exposed = net.exposed().count();
-    checks.push(if exposed == 0 {
-        Check {
+    let open = unexpected_ports(net, expected);
+    checks.push(match open.as_slice() {
+        [] => Check {
             level: Level::Ok,
-            text: "No ports open to the network".into(),
-        }
-    } else {
-        Check {
+            text: "No unexpected ports open to the network".into(),
+        },
+        [s] => Check {
             level: Level::Warn,
-            text: format!(
-                "{exposed} port{} open to the network",
-                if exposed == 1 { "" } else { "s" }
-            ),
+            text: format!("{} is open to your network", port_name(s)),
+        },
+        many => {
+            let mut names: Vec<String> = many.iter().map(|s| short_name(s)).collect();
+            names.dedup();
+            Check {
+                level: Level::Warn,
+                text: format!(
+                    "{} ports are open to your network: {}",
+                    many.len(),
+                    name_list(&names)
+                ),
+            }
         }
     });
 
@@ -184,6 +283,7 @@ mod tests {
             findings,
             errors: vec![],
             duration_ms: 1,
+            folders: vec![],
         }
     }
 
@@ -226,7 +326,8 @@ mod tests {
             NOW,
         );
         assert_eq!(v.level, Level::Bad);
-        assert_eq!(v.subline(), "1 threat found");
+        assert_eq!(v.subline(), "eicar was flagged as a threat");
+        assert_eq!(v.sentence(), "Action needed: eicar was flagged as a threat");
     }
 
     #[test]
@@ -257,6 +358,60 @@ mod tests {
         assert_eq!(v.level, Level::Warn);
         assert!(v.subline().contains("Signatures updated 4 days ago"));
         assert!(v.subline().contains("Last scan 10 days ago"));
+    }
+
+    fn listener(port: u16, process: &str) -> crate::net::Socket {
+        crate::net::Socket {
+            proto: crate::net::Proto::Tcp,
+            local: "0.0.0.0".parse().unwrap(),
+            local_port: port,
+            remote: "0.0.0.0".parse().unwrap(),
+            remote_port: 0,
+            state: 0x0A,
+            uid: 1000,
+            inode: port as u64,
+            process: Some(process.into()),
+            pid: Some(1),
+        }
+    }
+
+    #[test]
+    fn expected_ports_are_ignored_and_others_named() {
+        let r = scan(Outcome::Clean, vec![], NOW - 600);
+        let net = Snapshot {
+            sockets: vec![
+                listener(22, "sshd"),
+                listener(5432, "postgres"),
+                listener(3000, "node"),
+            ],
+        };
+        let eval = |exp: &[&str]| {
+            let exp = exp.iter().map(|s| s.to_string()).collect();
+            evaluate_with(Some(Engine::Daemon), Some(HOUR), Some(&r), &net, NOW, &exp)
+        };
+        let v = eval(&[]);
+        assert_eq!(v.level, Level::Warn);
+        assert_eq!(
+            v.sentence(),
+            "Worth a look: 3 ports are open to your network: sshd, node and postgres"
+        );
+        let v = eval(&["tcp/22/sshd", "tcp/3000/node"]);
+        assert_eq!(
+            v.sentence(),
+            "Worth a look: postgres on port 5432 is open to your network"
+        );
+        let v = eval(&["tcp/22/sshd", "tcp/3000/node", "tcp/5432/postgres"]);
+        assert_eq!(v.level, Level::Ok);
+        assert_eq!(v.sentence(), "Protected: nothing needs your attention");
+    }
+
+    #[test]
+    fn names_join_naturally() {
+        let n = |v: &[&str]| name_list(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(n(&["a"]), "a");
+        assert_eq!(n(&["a", "b"]), "a and b");
+        assert_eq!(n(&["a", "b", "c"]), "a, b and c");
+        assert_eq!(n(&["a", "b", "c", "d", "e"]), "a, b, c and 2 more");
     }
 
     #[test]

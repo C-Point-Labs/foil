@@ -1,7 +1,14 @@
 //! Foil: security at a glance for Omarchy.
 
 mod ai;
+mod expected;
+mod folders;
+mod geo;
+mod history;
 mod icons;
+mod land;
+mod live;
+mod model;
 mod net;
 mod scan;
 mod status;
@@ -78,6 +85,16 @@ fn self_check() -> std::process::ExitCode {
         snap.exposed().count(),
         snap.established().count()
     );
+    let held: std::collections::BTreeSet<_> = snap
+        .exposed()
+        .map(|s| (s.local_port, s.process_label()))
+        .collect();
+    for (port, by) in held {
+        println!("  open:   {port} {by}");
+    }
+    for line in live::facts() {
+        println!("{line}");
+    }
     match ai::backend() {
         Ok(ai::Backend::Api(src)) => {
             println!("claude:   API ready ({}, model {})", src.label(), ai::MODEL)

@@ -1,0 +1,211 @@
+//! Open ports the user marked as expected, and what well-known ones are.
+//!
+//! Stored in `$XDG_CONFIG_HOME/foil/expected.json` (directory 0700, file
+//! 0600). A missing or unreadable file means nothing is marked.
+
+use crate::net::Socket;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub fn config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("FOIL_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(home.join(".config"))
+        .join("foil")
+}
+
+pub fn path() -> PathBuf {
+    config_dir().join("expected.json")
+}
+
+/// Stable identity of an open port: "tcp/5432/postgres". Sockets of other
+/// users, whose program Foil cannot see, use "system".
+pub fn key(s: &Socket) -> String {
+    format!(
+        "{}/{}/{}",
+        s.proto.label().to_lowercase(),
+        s.local_port,
+        program(s)
+    )
+}
+
+pub fn program(s: &Socket) -> String {
+    s.process.clone().unwrap_or_else(|| "system".into())
+}
+
+pub fn load() -> BTreeSet<String> {
+    load_from(&path())
+}
+
+pub fn load_from(path: &Path) -> BTreeSet<String> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        expected: BTreeSet<String>,
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
+        .map(|f| f.expected)
+        .unwrap_or_default()
+}
+
+/// Mark or unmark `key`, and write the file atomically with private permissions.
+pub fn set(path: &Path, key: &str, expected: bool) -> std::io::Result<BTreeSet<String>> {
+    let mut set = load_from(path);
+    if expected {
+        set.insert(key.to_string());
+    } else {
+        set.remove(key);
+    }
+    write_private(
+        path,
+        &serde_json::to_vec_pretty(&serde_json::json!({ "expected": set }))?,
+    )?;
+    Ok(set)
+}
+
+/// Write `bytes` to `path` via a 0600 temporary file and rename, creating the
+/// parent directory as 0700.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// One plain sentence about a well-known program or port; `None` when Foil
+/// does not know it. A port alone is only used when the program is hidden
+/// (another user's service), and the sentence says so.
+pub fn hint(program: &str, port: u16) -> Option<String> {
+    let by_program = match program {
+        "sshd" | "sshd-session" => "sshd lets you log in to this machine from another one.",
+        "cupsd" => "The printing service. It usually only needs to be reachable from this machine.",
+        "avahi-daemon" => {
+            "Avahi announces this machine on the local network so printers and shares can find it."
+        }
+        "systemd-resolve" | "systemd-resolved" => "The system's name resolver.",
+        "dnsmasq" => "A small DNS and DHCP server, often started by libvirt or a hotspot.",
+        "postgres" | "postmaster" => {
+            "A database. Other devices on your network can reach its login."
+        }
+        "mysqld" | "mariadbd" => {
+            "A MySQL/MariaDB database. Other devices on your network can reach its login."
+        }
+        "redis-server" => {
+            "A Redis database. It often has no password, so it should not be open to the network."
+        }
+        "mongod" => "A MongoDB database. Other devices on your network can reach it.",
+        "node" | "bun" | "deno" => {
+            "A JavaScript program, often a development server. It is usually meant for this machine only."
+        }
+        "python" | "python3" => {
+            "A Python program, often a development server. It is usually meant for this machine only."
+        }
+        "ruby" | "puma" | "rails" => {
+            "A Ruby program, often a development server. It is usually meant for this machine only."
+        }
+        "php" | "php-fpm" => "A PHP program, often a development server.",
+        "nginx" | "httpd" | "caddy" | "apache2" => "A web server.",
+        "docker-proxy" => "Docker forwards this port to a container.",
+        "syncthing" => "Syncthing, which keeps folders in sync between your devices.",
+        "transmission-daemon"
+        | "transmission-da"
+        | "transmission-gtk"
+        | "transmission-qt"
+        | "qbittorrent"
+        | "qbittorrent-nox"
+        | "deluged" => "Used for torrents. It is open on purpose while it runs.",
+        "kdeconnectd" | "gsconnect" => "KDE Connect, which pairs this machine with your phone.",
+        "spotify" => "Spotify looks for other Spotify devices on your network.",
+        "steam" => "Steam, for in-home streaming and downloads from other computers.",
+        "ollama" => "Ollama, which runs language models. Anyone who can reach it can use them.",
+        "rpcbind" => "rpcbind, used by NFS file sharing.",
+        "smbd" | "nmbd" => "Samba, Windows file sharing.",
+        "chronyd" => "chrony keeps the clock right.",
+        "tailscaled" => "Tailscale, a private network between your own devices.",
+        _ => "",
+    };
+    if !by_program.is_empty() {
+        return Some(by_program.into());
+    }
+    if program != "system" {
+        return None;
+    }
+    let usual = match port {
+        22 => "sshd, remote login",
+        53 => "a DNS server",
+        67 | 68 => "DHCP",
+        111 => "rpcbind, for NFS file sharing",
+        123 => "time synchronisation",
+        137..=139 | 445 => "Samba, Windows file sharing",
+        631 => "printing (CUPS)",
+        5353 => "Avahi/mDNS, local network discovery",
+        5355 => "LLMNR, local name lookup",
+        _ => return None,
+    };
+    Some(format!(
+        "A system service; this port is normally {usual}. Foil cannot see which program holds it without root."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn persists_with_private_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("foil/expected.json");
+        assert!(load_from(&p).is_empty(), "missing file is empty");
+        set(&p, "tcp/22/sshd", true).unwrap();
+        set(&p, "udp/51413/transmission", true).unwrap();
+        let got = set(&p, "udp/51413/transmission", false).unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["tcp/22/sshd"]);
+        assert!(load_from(&p).contains("tcp/22/sshd"));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(mode(p.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn corrupt_file_is_empty_and_recoverable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("expected.json");
+        std::fs::write(&p, "{not json").unwrap();
+        assert!(load_from(&p).is_empty());
+        set(&p, "tcp/3000/node", true).unwrap();
+        assert_eq!(load_from(&p).len(), 1);
+    }
+
+    #[test]
+    fn hints_never_guess() {
+        assert!(hint("sshd", 2222).is_some());
+        assert!(hint("mystery-daemon", 22).is_none(), "known program only");
+        assert!(hint("system", 22).unwrap().contains("cannot see"));
+        assert!(hint("system", 4444).is_none());
+    }
+}

@@ -1,0 +1,348 @@
+//! The last 24 hours: connection bars per bucket (gaps where Foil was not
+//! running), one lane per open port, scans, signature updates and "now".
+
+use super::canvas::{Out, Painter, Shape, pen};
+use super::text::clock;
+use super::{App, Target};
+use gtk::cairo;
+use std::cell::Cell;
+use std::f64::consts::TAU;
+
+const DAY: f64 = 24.0 * 3600.0;
+const BARS: f64 = 78.0;
+
+/// The busiest bucket (first of the busiest run).
+pub fn peak(c: &[Option<u32>]) -> Option<usize> {
+    let max = c.iter().flatten().max()?;
+    if *max == 0 {
+        return None;
+    }
+    c.iter().position(|v| *v == Some(*max))
+}
+
+/// The run of buckets equal to the peak, as an inclusive range.
+fn peak_run(c: &[Option<u32>]) -> Option<(usize, usize)> {
+    let p = peak(c)?;
+    let max = c[p];
+    let mut e = p;
+    while e + 1 < c.len() && c[e + 1] == max {
+        e += 1;
+    }
+    Some((p, e))
+}
+
+pub struct Timeline;
+
+thread_local! {
+    static LINE: Cell<f64> = const { Cell::new(15.0) };
+}
+
+fn rows(n_lanes: usize) -> (f64, f64, f64, f64, f64) {
+    let lh = LINE.with(|l| l.get());
+    let row = lh.max(15.0);
+    let base = lh + 4.0 + BARS;
+    let lanes = base + 22.0;
+    let scans = if n_lanes == 0 {
+        base + 22.0
+    } else {
+        lanes + (n_lanes - 1) as f64 * row + 20.0
+    };
+    let sigs = scans + 20.0;
+    (base, lanes, scans, sigs, row)
+}
+
+impl Painter for Timeline {
+    fn height_for(&self, _width: i32) -> i32 {
+        let n = super::SELF
+            .with(|s| s.borrow().upgrade())
+            .map_or(0, |a| a.model.borrow().open_ports.len());
+        let (_, _, _, sigs, _) = rows(n);
+        let lh = LINE.with(|l| l.get());
+        (sigs + 18.0 + lh + 4.0).ceil() as i32
+    }
+
+    fn draw(&self, app: &App, cr: &cairo::Context, w: f64, _h: f64, out: &mut Out) {
+        let m = app.model.borrow();
+        let t = app.tones.get();
+        let tl = &m.timeline;
+        let pc = out.pc.clone();
+        let small = |s: &str| pen::text(&pc, s, 0.68, false);
+        let lh = pen::size(&small("0")).1;
+        LINE.with(|l| l.set(lh));
+        let (base, lanes_y, scans_y, sigs_y, row) = rows(m.open_ports.len());
+
+        let lane_labels: Vec<_> = m
+            .open_ports
+            .iter()
+            .map(|p| small(&format!("{} {}", super::text::port_name(&m, p), p.program)))
+            .collect();
+        let fixed = [small("connections"), small("scans"), small("signatures")];
+        let widest = lane_labels
+            .iter()
+            .chain(fixed.iter())
+            .map(|l| pen::size(l).0)
+            .fold(0.0, f64::max);
+        let lc = widest.clamp(60.0, (w * 0.35).max(60.0));
+        let x0 = lc + 12.0;
+        let x1 = w - 20.0;
+        let pw = (x1 - x0).max(10.0);
+        let at = |ago: f64| x0 + (1.0 - (ago / DAY).clamp(0.0, 1.0)) * pw;
+        let right_at = |l: &gtk::pango::Layout, y: f64, out: &mut Out, c| {
+            pen::cap(l, lc);
+            out.text(l, lc - pen::size(l).0, y - lh / 2.0, c);
+        };
+        right_at(&fixed[0], base - BARS / 2.0 - 8.0, out, t.muted);
+
+        // Connection bars, grouped so a bar is never thinner than ~1 px.
+        let n = tl.connections.len().max(1);
+        let span = (n as f64 * tl.bucket_secs as f64).min(DAY);
+        let step = pw * span / DAY / n as f64;
+        let group = (2.5 / step).ceil().max(1.0) as usize;
+        let max = tl
+            .connections
+            .iter()
+            .flatten()
+            .max()
+            .copied()
+            .unwrap_or(0)
+            .max(1) as f64;
+        let run = peak_run(&tl.connections);
+        let bar_w = (step * group as f64 * 0.5).max(1.0);
+        let x_of = |i: usize| {
+            let ago = (n - 1 - i) as f64 * tl.bucket_secs as f64;
+            at(ago) - step / 2.0
+        };
+        let peak_t = run.map(|(p, _)| Target::Bucket(p));
+        let mut present_runs: Vec<(f64, f64, bool)> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let end = (i + group).min(n);
+            let slice = &tl.connections[i..end];
+            let v = slice.iter().flatten().max().copied();
+            let xa = x_of(i) - step / 2.0;
+            let xb = x_of(end - 1) + step / 2.0;
+            let present = v.is_some();
+            match present_runs.last_mut() {
+                Some(r) if r.2 == present => r.1 = xb,
+                _ => present_runs.push((xa, xb, present)),
+            }
+            if let Some(v) = v {
+                let in_peak = run.is_some_and(|(a, b)| i <= b && end > a);
+                let idx = i + slice.iter().position(|x| *x == Some(v)).unwrap_or(0);
+                let tg = if in_peak {
+                    peak_t.clone().unwrap_or(Target::Bucket(idx))
+                } else {
+                    Target::Bucket(idx)
+                };
+                let sel = app.is_sel(&tg);
+                let colour = if sel {
+                    t.strong
+                } else if in_peak || app.is_hover(&tg) {
+                    t.fg
+                } else {
+                    t.bars
+                };
+                let x = (xa + xb) / 2.0;
+                let bh = (v as f64 / max * BARS).max(if v > 0 { 1.0 } else { 0.0 });
+                if bh > 0.0 {
+                    pen::set(cr, colour);
+                    cr.set_line_width(bar_w);
+                    cr.move_to(x, base);
+                    cr.line_to(x, base - bh);
+                    let _ = cr.stroke();
+                }
+                out.hit(tg, Shape::Rect(xa, base - BARS - 4.0, xb - xa, BARS + 6.0));
+            }
+            i = end;
+        }
+        // The baseline: solid where Foil was running, dotted where it was not.
+        cr.set_line_width(1.0);
+        for (a, b, present) in &present_runs {
+            if *present {
+                pen::set(cr, t.hair);
+                cr.set_dash(&[], 0.0);
+            } else {
+                pen::set(cr, t.mid);
+                cr.set_dash(&[1.0, 3.0], 0.0);
+            }
+            cr.move_to(*a, base + 0.5);
+            cr.line_to(*b, base + 0.5);
+            let _ = cr.stroke();
+        }
+        cr.set_dash(&[], 0.0);
+        if let (Some((a, b)), Some(tg)) = (run, peak_t.clone()) {
+            let v = tl.connections[a].unwrap_or(0);
+            let l = small(&v.to_string());
+            let x = (x_of(a) + x_of(b)) / 2.0;
+            let (lw, _) = pen::size(&l);
+            let ink = if app.is_sel(&tg) { t.strong } else { t.fg };
+            out.text(
+                &l,
+                (x - lw / 2.0).clamp(0.0, w - lw),
+                base - BARS - lh - 2.0,
+                ink,
+            );
+            if app.is_focus(&tg) {
+                let xa = x_of(a) - step;
+                let xb = x_of(b) + step;
+                pen::focus_rect(
+                    cr,
+                    xa - 3.0,
+                    base - BARS - lh - 4.0,
+                    xb - xa + 6.0,
+                    BARS + lh + 8.0,
+                    t.accent,
+                );
+            }
+            // The run is one target; put its hit first so it wins.
+            out.hits.insert(
+                0,
+                (
+                    tg,
+                    Shape::Rect(
+                        x_of(a) - step,
+                        base - BARS - lh - 4.0,
+                        x_of(b) - x_of(a) + 2.0 * step,
+                        BARS + lh + 8.0,
+                    ),
+                ),
+            );
+        }
+
+        // One lane per open port, from when it opened.
+        for (k, (p, l)) in m.open_ports.iter().zip(&lane_labels).enumerate() {
+            let y = lanes_y + k as f64 * row;
+            let tg = Target::Port(p.key.clone());
+            let sel = app.is_sel(&tg);
+            let bg = app.blend(|s| if s == Some(&tg) { t.sub } else { t.bg });
+            let bg = if app.is_hover(&tg) && !sel {
+                t.hover
+            } else {
+                bg
+            };
+            if bg != t.bg {
+                pen::set(cr, bg);
+                cr.rectangle(0.0, y - row / 2.0, w, row);
+                let _ = cr.fill();
+            }
+            let tone = if p.expected { t.mid } else { t.warn };
+            let ink = if sel {
+                t.strong
+            } else if p.expected {
+                t.muted
+            } else {
+                t.warn
+            };
+            right_at(l, y, out, ink);
+            let xs = at(p.open_for_secs as f64);
+            pen::set(cr, tone);
+            cr.set_line_width(3.0);
+            cr.move_to(xs, y);
+            cr.line_to(x1, y);
+            let _ = cr.stroke();
+            cr.arc(xs, y, 3.5, 0.0, TAU);
+            let _ = cr.fill();
+            out.hit(tg.clone(), Shape::Rect(0.0, y - row / 2.0, w, row));
+            if app.is_focus(&tg) {
+                pen::focus_rect(cr, 1.0, y - row / 2.0, w - 3.0, row - 1.0, t.accent);
+            }
+        }
+
+        // Scans.
+        right_at(&fixed[1], scans_y, out, t.muted);
+        pen::set(cr, t.hair);
+        cr.set_line_width(1.0);
+        cr.move_to(x0, scans_y + 0.5);
+        cr.line_to(x1, scans_y + 0.5);
+        let _ = cr.stroke();
+        for (k, s) in tl.scans.iter().enumerate() {
+            let tg = Target::Scan(k);
+            let x = at(s.ago_secs as f64);
+            let bad = s.threats > 0;
+            let fill = if bad {
+                t.bad
+            } else if app.is_sel(&tg) {
+                t.strong
+            } else {
+                t.bg
+            };
+            cr.arc(x, scans_y, 5.0, 0.0, TAU);
+            pen::set(cr, fill);
+            let _ = cr.fill_preserve();
+            pen::set(
+                cr,
+                if bad {
+                    t.bad
+                } else if app.is_hover(&tg) {
+                    t.strong
+                } else {
+                    t.fg
+                },
+            );
+            cr.set_line_width(1.5);
+            let _ = cr.stroke();
+            out.hit(
+                tg.clone(),
+                Shape::Rect(x - 12.0, scans_y - 10.0, 24.0, 20.0),
+            );
+            if app.is_focus(&tg) {
+                pen::focus_rect(cr, x - 9.0, scans_y - 9.0, 18.0, 18.0, t.accent);
+            }
+        }
+
+        // Signature updates.
+        right_at(&fixed[2], sigs_y, out, t.muted);
+        let st = Target::Signatures;
+        let lit = app.is_sel(&st) || app.is_hover(&st);
+        pen::set(cr, if lit { t.strong } else { t.muted });
+        cr.set_line_width(1.0);
+        for ago in &tl.signature_updates {
+            let x = at(*ago as f64).round() + 0.5;
+            cr.move_to(x, sigs_y - 3.5);
+            cr.line_to(x, sigs_y + 3.5);
+        }
+        let _ = cr.stroke();
+        if !tl.signature_updates.is_empty() {
+            out.hit(st.clone(), Shape::Rect(0.0, sigs_y - 7.0, w, 14.0));
+            if app.is_focus(&st) {
+                pen::focus_rect(cr, 1.0, sigs_y - 7.0, w - 3.0, 14.0, t.accent);
+            }
+        }
+
+        // Now, and the hours.
+        pen::set(cr, t.mid);
+        cr.set_line_width(1.0);
+        cr.move_to(x1.round() + 0.5, base - BARS - 2.0);
+        cr.line_to(x1.round() + 0.5, sigs_y + 8.0);
+        let _ = cr.stroke();
+        let ly = sigs_y + 16.0;
+        let now = small("now");
+        let (nw, _) = pen::size(&now);
+        out.text(&now, x1 - nw, ly, t.strong);
+        let sample = pen::size(&small("00:00")).0;
+        let every = if pw / 4.0 > sample * 1.8 { 1 } else { 2 };
+        for k in (0..4).step_by(every) {
+            let ago = DAY - k as f64 * DAY / 4.0;
+            let l = small(&clock(ago as u64));
+            let (lw, _) = pen::size(&l);
+            let x = at(ago) - lw / 2.0;
+            if x + lw < x1 - nw - 8.0 {
+                out.text(&l, x.max(0.0), ly, t.muted);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_ignores_gaps_and_finds_the_run() {
+        let c = vec![None, Some(3), Some(9), Some(9), None, Some(2)];
+        assert_eq!(peak(&c), Some(2));
+        assert_eq!(peak_run(&c), Some((2, 3)));
+        assert_eq!(peak(&[None, None]), None);
+        assert_eq!(peak(&[Some(0)]), None);
+    }
+}

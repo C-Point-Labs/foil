@@ -124,6 +124,10 @@ pub enum Topic<'a> {
     Socket {
         socket: &'a crate::net::Socket,
     },
+    /// A place on the globe: its label, remote addresses and local programs.
+    Place {
+        place: &'a crate::model::Place,
+    },
 }
 
 /// The JSON context sent to Claude. Metadata only.
@@ -161,6 +165,15 @@ pub fn context(topic: &Topic) -> Value {
         Topic::Finding { finding: f } => json!({
             "question": "ClamAV flagged this file. What is it, how worried should I be, and what should I do?",
             "finding": finding(f),
+        }),
+        Topic::Place { place } => json!({
+            "question": "This machine has connections to this place. Is that expected for a desktop, and should I do anything?",
+            "place": {
+                "location": place.label,
+                "connections": place.connections,
+                "remoteAddresses": place.addresses.iter().take(20).collect::<Vec<_>>(),
+                "localPrograms": place.programs,
+            },
         }),
         Topic::Socket { socket } => json!({
             "question": "Is this network socket expected on a desktop, and should I do anything about it?",
@@ -315,6 +328,7 @@ mod tests {
             }],
             errors: vec![],
             duration_ms: 10,
+            folders: vec![],
         }
     }
 

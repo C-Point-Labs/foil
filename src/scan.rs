@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +40,9 @@ pub struct ScanReport {
     pub findings: Vec<Finding>,
     pub errors: Vec<String>,
     pub duration_ms: u64,
+    /// File counts per scanned folder, taken during the scan.
+    #[serde(default)]
+    pub folders: Vec<crate::folders::FolderCount>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +120,13 @@ pub fn command_for(engine: Engine, targets: &[PathBuf]) -> Command {
     let mut cmd = match engine {
         Engine::Daemon => {
             let mut c = Command::new("clamdscan");
-            c.args(["--fdpass", "--multiscan", "--infected", "--no-summary"]);
+            c.args(["--fdpass", "--multiscan", "--no-summary"]);
             c
         }
         Engine::Standalone => {
             let mut c = Command::new("clamscan");
             c.args([
                 "--recursive",
-                "--infected",
                 "--no-summary",
                 "--max-filesize=100M",
                 "--max-scansize=400M",
@@ -168,31 +171,97 @@ pub fn parse_output(stdout: &str, stderr: &str) -> (Vec<Finding>, Vec<String>) {
 
 /// Run a scan synchronously (call from a worker thread).
 pub fn run(targets: &[PathBuf]) -> ScanReport {
+    run_with(targets, &|_| {}, &AtomicBool::new(false))
+}
+
+/// Progress of a running scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    /// 0.0..=1.0 once the files are counted and the scanner reports per file.
+    pub fraction: Option<f32>,
+    /// The file just scanned, or what Foil is doing.
+    pub current: String,
+}
+
+/// Run a scan, reporting progress and stopping early when `stop` is set.
+/// Counts the files per target first (kept in the report), then scans. A
+/// stopped scan returns `Outcome::Failed` with the error "Stopped" and is
+/// not recorded in the history. Call from a worker thread.
+pub fn run_with(targets: &[PathBuf], progress: &dyn Fn(Progress), stop: &AtomicBool) -> ScanReport {
     let started = std::time::Instant::now();
-    let paths = targets.iter().map(|p| p.display().to_string()).collect();
+    let paths: Vec<String> = targets.iter().map(|p| p.display().to_string()).collect();
+    let failed = |engine: &str, errors: Vec<String>, folders| ScanReport {
+        time: now(),
+        paths: paths.clone(),
+        engine: engine.into(),
+        outcome: Outcome::Failed,
+        findings: vec![],
+        errors,
+        duration_ms: started.elapsed().as_millis() as u64,
+        folders,
+    };
     let Some(engine) = detect_engine() else {
-        return ScanReport {
-            time: now(),
-            paths,
-            engine: "none".into(),
-            outcome: Outcome::Failed,
-            findings: vec![],
-            errors: vec!["ClamAV is not installed (pacman -S clamav)".into()],
-            duration_ms: 0,
-        };
+        return failed(
+            "none",
+            vec!["ClamAV is not installed (pacman -S clamav)".into()],
+            vec![],
+        );
     };
-    let output = command_for(engine, targets).output();
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let (mut findings, mut errors, code) = match output {
-        Ok(o) => {
-            let (f, e) = parse_output(
-                &String::from_utf8_lossy(&o.stdout),
-                &String::from_utf8_lossy(&o.stderr),
-            );
-            (f, e, o.status.code())
+    progress(Progress {
+        fraction: None,
+        current: "Counting files".into(),
+    });
+    let mut budget = crate::folders::MAX_FILES;
+    let mut list = Vec::new();
+    let folders: Vec<_> = targets
+        .iter()
+        .map(|t| crate::folders::count(t, &mut budget, Some(&mut list)))
+        .collect();
+    let total: u64 = folders.iter().map(|f| f.files).sum();
+    let complete = !folders.iter().any(|f| f.capped);
+
+    // clamd reports per file only for a file list; use one when the walk saw
+    // everything and every name fits on a line.
+    let list_file = (engine == Engine::Daemon
+        && complete
+        && !list.is_empty()
+        && list
+            .iter()
+            .all(|p| !p.as_os_str().as_encoded_bytes().contains(&b'\n')))
+    .then(|| write_file_list(&list).ok())
+    .flatten();
+    let mut cmd = match &list_file {
+        Some(f) => {
+            let mut c = Command::new("clamdscan");
+            c.args(["--fdpass", "--multiscan", "--no-summary"])
+                .arg(format!("--file-list={}", f.display()));
+            c
         }
-        Err(e) => (vec![], vec![format!("{}: {e}", engine.label())], None),
+        None => command_for(engine, targets),
     };
+    let per_file = list_file.is_some() || engine == Engine::Standalone;
+    let result = stream(&mut cmd, stop, |line, done| {
+        progress(Progress {
+            fraction: (per_file && total > 0).then(|| (done as f32 / total as f32).min(1.0)),
+            current: line.rsplit_once(": ").map_or(line, |(p, _)| p).to_string(),
+        })
+    });
+    if let Some(f) = list_file {
+        let _ = std::fs::remove_file(f);
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (stdout, stderr, code) = match result {
+        Ok(Some(r)) => r,
+        Ok(None) => return failed(engine.label(), vec!["Stopped".into()], folders),
+        Err(e) => {
+            return failed(
+                engine.label(),
+                vec![format!("{}: {e}", engine.label())],
+                folders,
+            );
+        }
+    };
+    let (mut findings, mut errors) = parse_output(&stdout, &stderr);
     for f in &mut findings {
         if let Ok(meta) = std::fs::metadata(&f.path) {
             f.size = Some(meta.len());
@@ -211,7 +280,7 @@ pub fn run(targets: &[PathBuf]) -> ScanReport {
     } else {
         Outcome::Clean
     };
-    ScanReport {
+    let report = ScanReport {
         time: now(),
         paths,
         engine: engine.label().into(),
@@ -219,7 +288,89 @@ pub fn run(targets: &[PathBuf]) -> ScanReport {
         findings,
         errors,
         duration_ms,
+        folders,
+    };
+    if report.outcome != Outcome::Failed {
+        let _ = crate::history::History::open_default().record_scan(
+            report.time,
+            total,
+            duration_ms,
+            report.findings.len(),
+        );
     }
+    report
+}
+
+/// The list of files for clamdscan, private to the user, in the state dir.
+fn write_file_list(list: &[PathBuf]) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = Vec::new();
+    for p in list {
+        bytes.extend_from_slice(p.as_os_str().as_bytes());
+        bytes.push(b'\n');
+    }
+    let path = state_dir().join(format!("scan-list.{}", std::process::id()));
+    crate::expected::write_private(&path, &bytes)?;
+    Ok(path)
+}
+
+/// Run `cmd`, calling `line(text, results so far)` for every per-file
+/// result on stdout. Returns `Ok(None)` when stopped (the child is killed).
+fn stream(
+    cmd: &mut Command,
+    stop: &AtomicBool,
+    mut line: impl FnMut(&str, u64),
+) -> std::io::Result<Option<(String, String, Option<i32>)>> {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let err_thread = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = err.read_to_end(&mut s);
+        String::from_utf8_lossy(&s).into_owned()
+    });
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(out)
+            .split(b'\n')
+            .map_while(Result::ok)
+        {
+            if tx.send(String::from_utf8_lossy(&l).into_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = String::new();
+    let mut done = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(l) => {
+                if l.ends_with(": OK") || l.ends_with(" FOUND") || l.ends_with(": Empty file") {
+                    done += 1;
+                    line(&l, done);
+                }
+                stdout.push_str(&l);
+                stdout.push('\n');
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait()?;
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Some((stdout, stderr, status.code())))
 }
 
 /// SHA-256 via coreutils, so Foil needs no crypto dependency.
@@ -258,7 +409,7 @@ pub fn signature_age() -> Option<Duration> {
 
 // ---------------------------------------------------------------- state
 
-fn state_dir() -> PathBuf {
+pub fn state_dir() -> PathBuf {
     if let Ok(d) = std::env::var("FOIL_STATE_DIR") {
         return PathBuf::from(d);
     }
@@ -271,16 +422,61 @@ fn state_dir() -> PathBuf {
         .join("foil")
 }
 
+pub fn report_path() -> PathBuf {
+    state_dir().join("last-scan.json")
+}
+
 pub fn save_report(report: &ScanReport) -> std::io::Result<()> {
-    let dir = state_dir();
-    std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("last-scan.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(report)?)?;
-    std::fs::rename(tmp, dir.join("last-scan.json"))
+    save_report_at(&report_path(), report)
+}
+
+pub fn save_report_at(path: &Path, report: &ScanReport) -> std::io::Result<()> {
+    crate::expected::write_private(path, &serde_json::to_vec_pretty(report)?)
 }
 
 pub fn load_report() -> Option<ScanReport> {
-    serde_json::from_slice(&std::fs::read(state_dir().join("last-scan.json")).ok()?).ok()
+    load_report_at(&report_path())
+}
+
+pub fn load_report_at(path: &Path) -> Option<ScanReport> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Count the folders of a report saved without counts (older Foil), and
+/// store them in it. Does nothing when the saved report has changed since
+/// (`time` differs) or already has counts. Returns the counts.
+pub fn backfill_folders(path: &Path, time: u64) -> Option<Vec<crate::folders::FolderCount>> {
+    let report = load_report_at(path).filter(|r| r.time == time)?;
+    if !report.folders.is_empty() {
+        return Some(report.folders);
+    }
+    let mut budget = crate::folders::MAX_FILES;
+    let folders: Vec<_> = report
+        .paths
+        .iter()
+        .map(|p| crate::folders::count(Path::new(p), &mut budget, None))
+        .collect();
+    // Re-read: a scan may have finished while counting.
+    if let Some(mut now) = load_report_at(path).filter(|r| r.time == time && r.folders.is_empty()) {
+        now.folders = folders.clone();
+        let _ = save_report_at(path, &now);
+    }
+    Some(folders)
+}
+
+/// Quarantine a file from the last scan's findings and mark it in the saved
+/// report. Refuses paths that are not an open finding.
+pub fn quarantine_finding(path: &str) -> std::io::Result<PathBuf> {
+    let mut report = load_report().ok_or_else(|| std::io::Error::other("no scan report"))?;
+    let finding = report
+        .findings
+        .iter_mut()
+        .find(|f| f.path == path && !f.quarantined)
+        .ok_or_else(|| std::io::Error::other("not a finding of the last scan"))?;
+    let dest = quarantine(Path::new(path))?;
+    finding.quarantined = true;
+    save_report(&report)?;
+    Ok(dest)
 }
 
 /// Move a detected file into Foil's quarantine (owned by the user, mode 0400,
@@ -414,6 +610,30 @@ mod tests {
     }
 
     #[test]
+    fn backfills_counts_into_an_old_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Downloads");
+        std::fs::create_dir_all(dir.join("pdf")).unwrap();
+        std::fs::write(dir.join("pdf/a.pdf"), "x").unwrap();
+        std::fs::write(dir.join("b"), "x").unwrap();
+        let path = tmp.path().join("last-scan.json");
+        // A report written before counts existed: no "folders" key at all.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"time":7,"paths":["{}"],"engine":"clamd","outcome":"clean","findings":[],"errors":[],"duration_ms":1}}"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(backfill_folders(&path, 8).is_none(), "a newer report wins");
+        let counts = backfill_folders(&path, 7).unwrap();
+        assert_eq!(counts[0].files, 2);
+        assert_eq!(counts[0].children.len(), 2);
+        assert_eq!(load_report_at(&path).unwrap().folders, counts, "cached");
+    }
+
+    #[test]
     fn report_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("FOIL_STATE_DIR", tmp.path()) };
@@ -425,6 +645,7 @@ mod tests {
             findings: vec![],
             errors: vec![],
             duration_ms: 5,
+            folders: vec![],
         };
         save_report(&r).unwrap();
         let back = load_report();

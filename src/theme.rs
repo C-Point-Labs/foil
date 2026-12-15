@@ -151,16 +151,10 @@ impl Palette {
             }
             css.push_str("}\n");
         }
-        css.push_str(&format!(
-            "@define-color foil_muted {muted};\n@define-color foil_border {border};\n\
-             @define-color foil_ok {green};\n@define-color foil_warn {yellow};\n\
-             @define-color foil_bad {red};\n",
-            muted = self.muted,
-            border = self.border,
-            green = self.green,
-            yellow = self.yellow,
-            red = self.red,
-        ));
+        let t = Tones::from_palette(self);
+        for (name, value) in t.named() {
+            css.push_str(&format!("@define-color {name} {};\n", value.hex()));
+        }
         if let Some(font) = font.filter(|f| is_safe_font_name(f)) {
             css.push_str(&format!(
                 "window, window * {{ font-family: \"{font}\"; }}\n"
@@ -171,31 +165,230 @@ impl Palette {
     }
 }
 
+/// An sRGB colour, 0..1 per channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgb(pub f64, pub f64, pub f64);
+
+impl Rgb {
+    pub fn parse(hex: &str) -> Rgb {
+        let (r, g, b) = rgb(hex);
+        Rgb(r, g, b)
+    }
+    pub fn hex(self) -> String {
+        let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", c(self.0), c(self.1), c(self.2))
+    }
+    /// Mix towards `o` by `t` (0..1).
+    pub fn mix(self, o: Rgb, t: f64) -> Rgb {
+        Rgb(
+            self.0 + (o.0 - self.0) * t,
+            self.1 + (o.1 - self.1) * t,
+            self.2 + (o.2 - self.2) * t,
+        )
+    }
+    pub fn luminance(self) -> f64 {
+        luminance(&self.hex())
+    }
+}
+
+/// WCAG contrast ratio between two colours.
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (x, y) = (a.luminance(), b.luminance());
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Every colour the window draws with, derived from the theme palette.
+///
+/// Greys are steps between background and foreground, so any theme, dark or
+/// light, keeps the same hierarchy. The accent is only for the scan button,
+/// focus and the scan sweep; amber and red are kept apart from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tones {
+    pub dark: bool,
+    pub bg: Rgb,
+    /// Body text.
+    pub fg: Rgb,
+    /// Titles and the selected thing.
+    pub strong: Rgb,
+    pub muted: Rgb,
+    /// Panel separators and row rules.
+    pub hair: Rgb,
+    /// Button outlines and leader lines.
+    pub border: Rgb,
+    /// The globe outline and quiet strokes.
+    pub mid: Rgb,
+    pub land: Rgb,
+    pub grat: Rgb,
+    pub sphere: Rgb,
+    /// Folder segments, subfolder segments, and a dimmed selection.
+    pub seg: Rgb,
+    pub sub: Rgb,
+    pub seg_hi: Rgb,
+    pub hover: Rgb,
+    pub bars: Rgb,
+    pub accent: Rgb,
+    pub on_accent: Rgb,
+    pub ok: Rgb,
+    pub warn: Rgb,
+    /// Threat fill; `bad_text` is the same red made readable as text.
+    pub bad: Rgb,
+    pub bad_text: Rgb,
+    pub bad_dim: Rgb,
+}
+
+impl Tones {
+    pub fn from_palette(p: &Palette) -> Tones {
+        let bg = Rgb::parse(&p.background);
+        let fg = Rgb::parse(&p.foreground);
+        let extreme = if p.dark {
+            Rgb(1.0, 1.0, 1.0)
+        } else {
+            Rgb(0.0, 0.0, 0.0)
+        };
+        let step = |t: f64| bg.mix(fg, t);
+        let accent = Rgb::parse(&p.accent);
+        let readable = |c: Rgb, min: f64| {
+            let mut c = c;
+            let mut i = 0;
+            while contrast(c, bg) < min && i < 20 {
+                c = c.mix(extreme.mix(fg, if p.dark { 0.0 } else { 0.3 }), 0.1);
+                i += 1;
+            }
+            c
+        };
+        let warn = readable(apart(Rgb::parse(&p.yellow), accent), 4.5);
+        let bad = apart(Rgb::parse(&p.red), accent);
+        Tones {
+            dark: p.dark,
+            bg,
+            fg,
+            strong: readable(fg.mix(extreme, 0.5), 7.0),
+            muted: readable(step(0.75), 4.5),
+            hair: step(0.12),
+            border: step(0.19),
+            mid: step(0.37),
+            land: step(if p.dark { 0.48 } else { 0.42 }),
+            grat: step(0.10),
+            sphere: bg.mix(Rgb(0.0, 0.0, 0.0), if p.dark { 0.13 } else { 0.025 }),
+            seg: step(0.155),
+            sub: step(0.085),
+            seg_hi: step(0.28),
+            hover: step(0.045),
+            bars: step(0.62),
+            on_accent: if contrast(bg, accent) >= contrast(Rgb(1.0, 1.0, 1.0), accent) {
+                bg
+            } else {
+                Rgb(1.0, 1.0, 1.0)
+            },
+            accent,
+            ok: readable(Rgb::parse(&p.green), 3.0),
+            warn,
+            bad,
+            bad_text: readable(bad.mix(extreme, 0.3), 4.5),
+            bad_dim: bg.mix(bad, 0.28),
+        }
+    }
+
+    fn named(&self) -> [(&'static str, Rgb); 12] {
+        [
+            ("foil_fg", self.fg),
+            ("foil_strong", self.strong),
+            ("foil_muted", self.muted),
+            ("foil_hair", self.hair),
+            ("foil_border", self.border),
+            ("foil_hover", self.hover),
+            ("foil_accent", self.accent),
+            ("foil_on_accent", self.on_accent),
+            ("foil_ok", self.ok),
+            ("foil_warn", self.warn),
+            ("foil_bad", self.bad_text),
+            ("foil_mid", self.mid),
+        ]
+    }
+}
+
+/// `c`, turned away from `accent` when the two would read as one colour.
+fn apart(c: Rgb, accent: Rgb) -> Rgb {
+    let (h, s, l) = hsl(&c.hex());
+    let (ha, sa, la) = hsl(&accent.hex());
+    let mut d = (h - ha).abs();
+    if d > 180.0 {
+        d = 360.0 - d;
+    }
+    if sa < 0.25 || d >= 18.0 || (l - la).abs() >= 0.18 {
+        return c;
+    }
+    // Push the hue a little further from the accent, keeping its family.
+    let away = if (h - ha).rem_euclid(360.0) < 180.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    from_hsl((h + away * (18.0 - d + 4.0)).rem_euclid(360.0), s, l)
+}
+
+fn from_hsl(h: f64, s: f64, l: f64) -> Rgb {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Rgb(r + m, g + m, b + m)
+}
+
 /// Foil's own widget styling. Only uses the named colours above, so every
-/// theme restyles it.
+/// theme restyles it. Hairlines, no fills, small radii: the drawing carries it.
 const APP_CSS: &str = r#"
-.foil-hero { padding: 28px 8px 12px 8px; }
-.foil-headline { font-size: 26pt; font-weight: 800; }
-.foil-subline { color: @foil_muted; }
-.foil-badge { border-radius: 999px; min-width: 76px; min-height: 76px; }
-.foil-badge.ok { background: alpha(@foil_ok, 0.18); color: @foil_ok; }
-.foil-badge.warn { background: alpha(@foil_warn, 0.18); color: @foil_warn; }
-.foil-badge.bad { background: alpha(@foil_bad, 0.18); color: @foil_bad; }
-.foil-card { padding: 18px; border: 1px solid @foil_border; }
-.foil-card-title { font-weight: 700; color: @foil_muted; font-size: 9pt; letter-spacing: 1px; }
-.foil-card-value { font-size: 18pt; font-weight: 800; }
-.foil-card-detail { color: @foil_muted; font-size: 9.5pt; }
-.foil-dot { min-width: 10px; min-height: 10px; border-radius: 999px; }
-.foil-dot.ok { background: @foil_ok; }
-.foil-dot.warn { background: @foil_warn; }
-.foil-dot.bad { background: @foil_bad; }
-.foil-mono { font-family: monospace; font-size: 9.5pt; }
+window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
+.foil-top { padding: 10px 24px; border-bottom: 1px solid @foil_hair; }
+.foil-strong { color: @foil_strong; }
+.foil-bold { font-weight: 700; }
 .foil-muted { color: @foil_muted; }
-.foil-ok { color: @foil_ok; }
-.foil-warn { color: @foil_warn; }
-.foil-bad { color: @foil_bad; }
-.foil-ai { padding: 14px; }
-.foil-ai text { background: transparent; }
+.foil-small { font-size: 0.93em; }
+.foil-tnum { font-feature-settings: "tnum"; }
+.foil-mark.ok { color: @foil_ok; }
+.foil-mark.warn { color: @foil_warn; }
+.foil-mark.bad { color: @foil_bad; }
+.foil-panel { padding: 16px 24px; }
+.foil-panel.rule-left { border-left: 1px solid @foil_hair; }
+.foil-panel.rule-top { border-top: 1px solid @foil_hair; }
+.foil-inspector { padding: 16px 20px; }
+.foil-inspector.rule-left { border-left: 1px solid @foil_hair; }
+.foil-inspector.rule-top { border-top: 1px solid @foil_hair; }
+.foil-h2 { font-size: 1.14em; font-weight: 700; color: @foil_strong; }
+.foil-title { font-size: 1.57em; font-weight: 700; color: @foil_strong; }
+button.foil-b {
+  min-height: 28px; padding: 0 10px; border-radius: 4px;
+  border: 1px solid @foil_border; background: none; box-shadow: none;
+  font-size: 0.93em; font-weight: 400; color: @foil_fg;
+  transition: background-color 120ms, border-color 120ms, color 120ms;
+}
+button.foil-b:hover { border-color: @foil_mid; background-color: @foil_hover; }
+button.foil-b.pri { border-color: @foil_accent; color: @foil_accent; }
+button.foil-b.pri:hover { background-color: @foil_accent; color: @foil_on_accent; }
+button.foil-b.quiet { border-color: transparent; padding-left: 0; color: @foil_muted; }
+button.foil-b.quiet:hover { background: none; color: @foil_strong; }
+button.foil-b:focus-visible, button.foil-row:focus-visible { outline: 1px solid @foil_accent; outline-offset: 2px; }
+.foil-key { opacity: 0.7; }
+.foil-rows { border-top: 1px solid @foil_hair; }
+button.foil-row {
+  min-height: 36px; padding: 0 8px; border-radius: 0; background: none; box-shadow: none;
+  border-bottom: 1px solid @foil_hair; font-weight: 400; color: @foil_fg;
+}
+button.foil-row.tall { min-height: 48px; padding-top: 4px; padding-bottom: 4px; }
+button.foil-row:hover { background-color: @foil_hover; }
+button.foil-row.focused { outline: 1px solid @foil_accent; outline-offset: -1px; }
+.foil-keys {
+  background-color: @window_bg_color; border: 1px solid @foil_border; border-radius: 4px;
+  padding: 16px 20px;
+}
+scrolledwindow.foil-page > viewport, scrolledwindow.foil-page { background: none; }
 "#;
 
 /// The first candidate whose hue lies in `hue` (degrees, may wrap past 360)
@@ -324,13 +517,22 @@ pub fn omarchy_font() -> Option<String> {
     (out.status.success() && is_safe_font_name(&name)).then_some(name)
 }
 
-/// The parent directories to watch for theme switches.
+/// The directories to watch for theme switches and edits.
 pub fn watch_dirs() -> Vec<PathBuf> {
-    theme_dirs()
-        .iter()
-        .filter_map(|d| d.parent().map(Path::to_path_buf))
-        .filter(|d| d.is_dir())
-        .collect()
+    // The parent sees Omarchy swap the whole theme directory; the directory
+    // itself sees colors.toml edited in place.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in theme_dirs() {
+        for w in [d.parent().map(Path::to_path_buf), Some(d.clone())]
+            .into_iter()
+            .flatten()
+        {
+            if w.is_dir() && !dirs.contains(&w) {
+                dirs.push(w);
+            }
+        }
+    }
+    dirs
 }
 
 #[cfg(test)]
