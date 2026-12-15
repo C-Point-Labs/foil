@@ -102,26 +102,36 @@ mod tests {
             "remove",
             "remove-all",
             "firewall-on",
+            "set-up-scanner",
+            "update-signatures",
+            "install-firewall",
         ] {
             assert!(
                 POLICY_TEXT.contains(&format!("exec.argv1\">{verb}</annotate>")),
                 "{verb}"
             );
         }
-        assert_eq!(POLICY_TEXT.matches("exec.path\">").count(), 5);
+        assert_eq!(POLICY_TEXT.matches("exec.path\">").count(), 8);
         assert_eq!(
             POLICY_TEXT
                 .matches(&format!("exec.path\">{BIN}</annotate>"))
                 .count(),
-            5
+            8
         );
         // The password is asked every time, at this computer's own screen.
         assert_eq!(
             POLICY_TEXT
                 .matches("<allow_active>auth_admin</allow_active>")
                 .count(),
-            5
+            8
         );
+        // Every software request is a policy action of its own.
+        for job in crate::software::Job::ALL {
+            assert!(
+                POLICY_TEXT.contains(&format!("com.cpointlabs.Foil.{}\"", job.verb())),
+                "{job:?}"
+            );
+        }
         assert!(!POLICY_TEXT.contains("auth_admin_keep") && !POLICY_TEXT.contains(">yes<"));
         assert!(UNIT_TEXT.contains(&format!("ExecStart={BIN} expire\n")));
     }
