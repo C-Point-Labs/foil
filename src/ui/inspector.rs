@@ -1,0 +1,2344 @@
+//! The inspector column: an overview of what needs attention, or, with
+//! something selected, what it is, one sentence, facts and actions.
+
+use super::answer;
+use super::attention::{self, Item, PORT_CHOICES, Triage};
+use super::disc::has_threat;
+use super::glyph::{self, Glyph};
+use super::text::{ago, clock, long, plural, short, thousands, took, total_files};
+use super::{App, Target};
+use crate::firewall::{Status as Firewall, Target as Block};
+use crate::model::{Action, AgentChoice, Confirm, Folder, Model, ScanState, Subject};
+use crate::protect::Act as Act_;
+use adw::prelude::*;
+use gtk::glib;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Muted,
+    Warn,
+    Bad,
+}
+
+impl Tone {
+    fn class(self) -> &'static str {
+        match self {
+            Tone::Plain => "foil-strong",
+            Tone::Muted => "foil-muted",
+            Tone::Warn => "warn",
+            Tone::Bad => "bad",
+        }
+    }
+}
+
+/// What an action row does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    /// Hand an action to the data layer.
+    Do(Action),
+    /// Mark every key of one program as expected, or flag them again.
+    Expect(Vec<String>, bool),
+    /// In a review: leave this one and go to the next.
+    Skip,
+    /// In a review: take the last decision back.
+    Undo,
+    /// Leave the review, back to the overview.
+    Back,
+    /// Start a review of everything that needs attention.
+    Review,
+    /// Open or close the overview's "Expected (n)" list.
+    ToggleExpected,
+    /// Choose a folder to add, with the desktop's folder chooser.
+    PickFolder,
+    /// Add this folder to the scan list (also: undo a removal).
+    AddFolder(String),
+    /// Take this folder out of the scan list, with an Undo.
+    RemoveFolder(String),
+    /// Show the folder in the file manager.
+    Open(String),
+    /// Open or close the overview's "Folders (n)" list.
+    ToggleFolders,
+    /// Show what a protective action would do, and ask before doing it.
+    Ask(Act_),
+    /// On the confirmation: go ahead.
+    Confirm,
+    /// On the confirmation: leave everything as it is.
+    Cancel,
+    /// On the confirmation of a block: keep it until removed (true) or
+    /// only until the computer restarts.
+    Keep(bool),
+}
+
+/// A protective action waiting for the user's yes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    pub act: Act_,
+    /// What it would do, or why Foil refuses it.
+    pub confirm: Result<Confirm, String>,
+    /// Approved; the password prompt is open or the change is under way.
+    pub busy: bool,
+}
+
+/// A row that only shows a fact and carries one button: the firewall being
+/// off, a block Foil added.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fixed {
+    pub glyph: &'static str,
+    pub tone: Tone,
+    pub label: String,
+    pub sub: String,
+    pub button: (String, Cmd),
+    pub tip: String,
+}
+
+/// The second opinion about what the page shows, from whichever agent the
+/// owner chose.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opinion {
+    /// Still writing; empty before the first words.
+    Writing(String),
+    Answered(String),
+    Failed {
+        message: String,
+        fix: Option<String>,
+    },
+    /// The agent answers in a terminal: the question went there.
+    Handed,
+}
+
+/// One line about what just happened ("Stopped scanning ~/Music"), with
+/// an Undo when it can be taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    pub tone: Tone,
+    pub undo: Option<Cmd>,
+}
+
+/// What the page shows besides its own content.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Extra {
+    pub opinion: Option<Opinion>,
+    pub asker: Asker,
+    pub notice: Option<Notice>,
+}
+
+/// Who a second opinion comes from: the agent in use, by its display name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Asker {
+    /// None: no agent is chosen or set up.
+    pub name: Option<String>,
+    /// Second opinions are switched off: no asking at all.
+    pub off: bool,
+}
+
+impl Asker {
+    pub fn of(m: &Model) -> Self {
+        Asker {
+            name: m.agents.iter().find(|a| a.in_use).map(|a| a.name.clone()),
+            off: m.settings.agent == AgentChoice::Off,
+        }
+    }
+
+    /// The action's label: "Ask Codex".
+    pub fn ask(&self) -> String {
+        match &self.name {
+            Some(n) => format!("Ask {n}"),
+            None => "Get a second opinion".into(),
+        }
+    }
+
+    /// What the answer is headed with.
+    pub fn head(&self) -> String {
+        self.name.clone().unwrap_or_else(|| "Second opinion".into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Act {
+    pub label: String,
+    pub key: &'static str,
+    pub tone: Tone,
+    pub cmd: Cmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detail {
+    /// In a review: "1 of 4".
+    pub step: Option<String>,
+    pub kind: String,
+    pub tone: Tone,
+    pub title: String,
+    pub text: String,
+    /// What the choices do, in one line.
+    pub note: Option<String>,
+    pub facts: Vec<(String, String)>,
+    pub actions: Vec<Act>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub glyph: &'static str,
+    /// Drawn instead of `glyph`: the row's kind or state as an icon.
+    pub icon: Option<Glyph>,
+    pub tone: Tone,
+    pub label: String,
+    pub sub: String,
+    pub target: Target,
+    /// A button on the row itself ("Flag again").
+    pub button: Option<(String, Cmd)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overview {
+    pub title: String,
+    pub text: String,
+    pub rows: Vec<Row>,
+    /// Ports marked as expected, under a collapsed "Expected (n)".
+    pub expected: Vec<Row>,
+    pub expanded: bool,
+    /// The scanned folders, under a collapsed "Folders (n)".
+    pub folders: Vec<Row>,
+    pub folders_open: bool,
+    /// The folder list differs from Foil's defaults.
+    pub customised: bool,
+    /// Things that need attention and have no page of their own.
+    pub fixed: Vec<Fixed>,
+    /// Every block Foil added to the firewall, each with "Remove".
+    pub changes: Vec<Fixed>,
+}
+
+/// The question for a second opinion a page offers, if any.
+pub fn subject_of(d: &Detail) -> Option<Subject> {
+    d.actions.iter().find_map(|a| match &a.cmd {
+        Cmd::Do(Action::Explain(s)) => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// A folder or subfolder by path, with the top-level folder it belongs to.
+pub fn find_folder<'a>(m: &'a Model, path: &str) -> Option<(&'a Folder, Option<&'a Folder>)> {
+    for f in &m.folders {
+        if f.path == path {
+            return Some((f, None));
+        }
+        if let Some(c) = f.children.iter().find(|c| c.path == path) {
+            return Some((c, Some(f)));
+        }
+    }
+    None
+}
+
+fn folder_title(f: &Folder, parent: Option<&Folder>) -> String {
+    match parent {
+        Some(p) => format!("{}/{}", p.label, f.label),
+        None => f.label.clone(),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn explain(subject: Subject) -> Act {
+    Act {
+        // Named after the agent in use when shown (`Inspector::actions`).
+        label: "Get a second opinion".into(),
+        key: "a",
+        tone: Tone::Plain,
+        cmd: Cmd::Do(Action::Explain(subject)),
+    }
+}
+
+fn skip() -> Act {
+    Act {
+        label: "Skip".into(),
+        key: "→",
+        tone: Tone::Plain,
+        cmd: Cmd::Skip,
+    }
+}
+
+pub fn overview(m: &Model, expanded: bool, folders_open: bool) -> Overview {
+    let rows: Vec<Row> = attention::items(m)
+        .into_iter()
+        .map(|i| match &i {
+            Item::Threat { top, .. } => Row {
+                glyph: "■",
+                icon: None,
+                tone: Tone::Bad,
+                label: i.name(),
+                sub: format!("threat in {top}"),
+                target: i.target(),
+                button: None,
+            },
+            Item::Port(g) => Row {
+                glyph: "▲",
+                icon: None,
+                tone: Tone::Warn,
+                label: g.label(),
+                // The verdict says they are open to the network; each row
+                // says for how long, and what Foil cannot see.
+                sub: if g.unknown() {
+                    format!("open for {} · program not visible", short(g.open_for_secs))
+                } else {
+                    format!("open for {}", short(g.open_for_secs))
+                },
+                target: g.target(),
+                button: None,
+            },
+        })
+        .collect();
+    let expected = attention::port_groups(m)
+        .into_iter()
+        .filter(|g| g.expected)
+        .map(|g| Row {
+            glyph: "·",
+            icon: Some(Glyph::Expected),
+            tone: Tone::Muted,
+            label: g.label(),
+            // The section says they are expected; the row says for how long.
+            sub: format!("open for {}", short(g.open_for_secs)),
+            target: g.target(),
+            button: Some(("Flag again".into(), Cmd::Expect(g.keys.clone(), false))),
+        })
+        .collect();
+    let scanner = match (&m.scanner, m.signature_age_secs) {
+        (Some(_), Some(age)) => format!(
+            "The scanner is running and its signatures are {} old.",
+            long(age)
+        ),
+        (Some(_), None) => "The scanner is running.".into(),
+        (None, _) => "No virus scanner is installed.".into(),
+    };
+    let mut fixed = Vec::new();
+    if m.protection.firewall == Firewall::Off {
+        fixed.push(Fixed {
+            glyph: "▲",
+            tone: Tone::Warn,
+            label: "The firewall is off".into(),
+            sub: "other computers on your network can reach what is open here".into(),
+            button: ("Turn on…".into(), Cmd::Ask(Act_::FirewallOn)),
+            tip: "Shows what turning the firewall on does, then asks".into(),
+        });
+    }
+    let changes = m
+        .protection
+        .changes
+        .iter()
+        .map(|c| Fixed {
+            glyph: "·",
+            tone: Tone::Muted,
+            label: c.label.clone(),
+            sub: c.detail.clone(),
+            button: ("Remove…".into(), Cmd::Ask(Act_::Unblock(vec![c.target]))),
+            tip: "Shows what removing this block does, then asks".into(),
+        })
+        .collect();
+    let (title, text) = if rows.is_empty() && fixed.is_empty() {
+        (
+            "Nothing needs you".to_string(),
+            if super::text::counting(m) {
+                "Nothing is open that you did not approve. Files are still being counted.".into()
+            } else if matches!(m.scan, ScanState::Never) {
+                "Nothing is open that you did not approve. Scan now (Space) to check your files."
+                    .into()
+            } else {
+                format!(
+                    "Nothing is open that you did not approve and no threats in {} files. Scan now (Space) to check your files again.",
+                    thousands(total_files(m))
+                )
+            },
+        )
+    } else {
+        (
+            "Needs your attention".to_string(),
+            format!("Everything else checks out. {scanner}"),
+        )
+    };
+    let folders = m
+        .folders
+        .iter()
+        .filter(|f| !f.removed)
+        .map(|f| Row {
+            glyph: if has_threat(f) { "■" } else { "·" },
+            icon: (!has_threat(f)).then_some(Glyph::Folder),
+            tone: if has_threat(f) {
+                Tone::Bad
+            } else {
+                Tone::Muted
+            },
+            label: f.label.clone(),
+            sub: {
+                let n = if f.counted {
+                    format!("{} files", thousands(f.files))
+                } else {
+                    "counting…".into()
+                };
+                if f.default {
+                    n
+                } else {
+                    format!("added by you · {n}")
+                }
+            },
+            target: Target::Folder(f.path.clone()),
+            button: None,
+        })
+        .collect();
+    Overview {
+        title,
+        text,
+        rows,
+        expected,
+        expanded,
+        folders,
+        folders_open,
+        customised: m.folders_customised,
+        fixed,
+        changes,
+    }
+}
+
+/// The addresses of a place Foil can block, and those it already blocks.
+fn place_blocks(m: &Model, addresses: &[String]) -> (Vec<Block>, Vec<Block>) {
+    let all: Vec<Block> = addresses
+        .iter()
+        .filter_map(|a| Block::address(a).ok())
+        .take(64)
+        .collect();
+    all.into_iter()
+        .partition(|t| !m.protection.changes.iter().any(|c| c.target == *t))
+}
+
+/// Rows for stopping the user's own programs, the first on the key `s`.
+fn stop_rows(programs: &[String]) -> Vec<Act> {
+    programs
+        .iter()
+        .filter(|p| p.as_str() != "system" && !p.is_empty())
+        .take(3)
+        .enumerate()
+        .map(|(i, p)| Act {
+            label: format!("Stop {p}…"),
+            key: if i == 0 { "s" } else { "" },
+            tone: Tone::Plain,
+            cmd: Cmd::Ask(Act_::StopProgram { name: p.clone() }),
+        })
+        .collect()
+}
+
+/// The page that asks before a protective action: what happens in plain
+/// words, the exact firewall change, and the choice.
+pub fn confirmation(p: &Asked) -> Detail {
+    let c = match &p.confirm {
+        Ok(c) => c,
+        Err(why) => {
+            return Detail {
+                step: None,
+                kind: "Not possible".into(),
+                tone: Tone::Muted,
+                title: "Foil will not do this".into(),
+                text: why.clone(),
+                note: Some("Nothing was changed.".into()),
+                facts: Vec::new(),
+                actions: vec![Act {
+                    label: "Back".into(),
+                    key: "n",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Cancel,
+                }],
+            };
+        }
+    };
+    let mut note = Vec::new();
+    if !c.commands.is_empty() {
+        let shown: Vec<&str> = c.commands.iter().take(6).map(String::as_str).collect();
+        let more = match c.commands.len() - shown.len() {
+            0 => String::new(),
+            n => format!("\n… and {n} more like these"),
+        };
+        note.push(format!(
+            "The exact change to the firewall:\n{}{more}",
+            shown.join("\n")
+        ));
+    }
+    if c.password {
+        note.push("Foil asks for your password before it changes anything.".into());
+    }
+    let mut actions = Vec::new();
+    if p.busy {
+        note.push(if c.password {
+            "Waiting for your password…".into()
+        } else {
+            "Working…".into()
+        });
+    } else {
+        if c.password || c.irreversible {
+            actions.push(Act {
+                label: c.confirm.clone(),
+                key: "y",
+                tone: if c.irreversible {
+                    Tone::Bad
+                } else {
+                    Tone::Warn
+                },
+                cmd: Cmd::Confirm,
+            });
+        }
+        if let Act_::Block { keep, .. } = &p.act
+            && c.password
+        {
+            actions.push(Act {
+                label: if *keep {
+                    "Only until restart".into()
+                } else {
+                    "Keep until I remove it".into()
+                },
+                key: "k",
+                tone: Tone::Plain,
+                cmd: Cmd::Keep(!keep),
+            });
+        }
+        actions.push(Act {
+            label: if actions.is_empty() {
+                "Back".into()
+            } else {
+                "Cancel".into()
+            },
+            key: "n",
+            tone: Tone::Plain,
+            cmd: Cmd::Cancel,
+        });
+    }
+    Detail {
+        step: None,
+        kind: if c.irreversible {
+            "Cannot be undone".into()
+        } else {
+            "Before Foil changes anything".into()
+        },
+        tone: if c.irreversible {
+            Tone::Bad
+        } else {
+            Tone::Warn
+        },
+        title: c.question.clone(),
+        text: c.consequences.join("\n\n"),
+        note: (!note.is_empty()).then(|| note.join("\n\n")),
+        facts: Vec::new(),
+        actions,
+    }
+}
+
+/// The review page: the current item, or what was done at the end.
+pub fn triage(m: &Model, t: &Triage) -> Detail {
+    let n = t.items.len();
+    let step = Some(format!("{} of {n}", t.at + 1));
+    match t.current() {
+        Some(
+            i @ Item::Threat {
+                path,
+                signature,
+                top,
+                ..
+            },
+        ) => Detail {
+            step,
+            kind: "Threat found".into(),
+            tone: Tone::Bad,
+            title: i.name(),
+            text: format!(
+                "This file in {top} matches a known virus signature ({signature}). Opening it could harm this machine."
+            ),
+            note: Some("Quarantine moves it where it cannot run. Nothing is deleted.".into()),
+            facts: vec![("Where".into(), path.clone())],
+            actions: vec![
+                Act {
+                    label: "Move to quarantine".into(),
+                    key: "Enter",
+                    tone: Tone::Bad,
+                    cmd: Cmd::Do(Action::Quarantine { path: path.clone() }),
+                },
+                explain(Subject::Threat { path: path.clone() }),
+                skip(),
+            ],
+        },
+        Some(Item::Port(g)) => Detail {
+            step,
+            kind: "Open to your network".into(),
+            tone: Tone::Warn,
+            title: g.label(),
+            text: g.meaning(),
+            note: Some(PORT_CHOICES.into()),
+            facts: vec![("Open for".into(), short(g.open_for_secs))],
+            actions: vec![
+                Act {
+                    label: "This is expected".into(),
+                    key: "e",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Expect(g.keys.clone(), true),
+                },
+                explain(Subject::Port {
+                    key: g.keys[0].clone(),
+                }),
+                skip(),
+            ],
+        },
+        None => {
+            let left = attention::items(m).len();
+            let mut actions = Vec::new();
+            if t.can_undo() {
+                actions.push(Act {
+                    label: "Undo the last one".into(),
+                    key: "u",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Undo,
+                });
+            }
+            actions.push(Act {
+                label: "Back to the overview".into(),
+                key: "Esc",
+                tone: Tone::Plain,
+                cmd: Cmd::Back,
+            });
+            Detail {
+                step: None,
+                kind: "Review".into(),
+                tone: Tone::Muted,
+                title: "Done".into(),
+                text: format!("{}.", t.summary()),
+                note: Some(match left {
+                    0 => "Nothing needs you now.".into(),
+                    n => format!(
+                        "{} still {} your attention.",
+                        plural(n, "thing", "things"),
+                        if n == 1 { "needs" } else { "need" }
+                    ),
+                }),
+                facts: Vec::new(),
+                actions,
+            }
+        }
+    }
+}
+
+/// One line for a tooltip.
+pub fn describe(m: &Model, t: &Target) -> String {
+    match detail(m, t) {
+        Some(d) => format!("{}: {}. Click to see it.", d.kind, d.title),
+        None => String::new(),
+    }
+}
+
+pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
+    let last_scan = match &m.scan {
+        ScanState::Done { age_secs, .. } => ago(*age_secs),
+        ScanState::Running { .. } => "running now".into(),
+        ScanState::Never => "never".into(),
+    };
+    Some(match t {
+        Target::Place(label) => {
+            let p = m.places.iter().find(|p| p.label == *label)?;
+            let who = if p.programs.is_empty() {
+                "A program".to_string()
+            } else {
+                p.programs.join(", ")
+            };
+            let verb = if p.programs.len() > 1 { "are" } else { "is" };
+            let mut facts = Vec::new();
+            if let Some((first, rest)) = p.addresses.split_first() {
+                let more = if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!(" +{}", rest.len())
+                };
+                facts.push(("Address".into(), format!("{first}{more}")));
+            }
+            facts.push(("Connections".into(), p.connections.to_string()));
+            if p.at.is_none() {
+                facts.push(("On the map".into(), "unknown location".into()));
+            }
+            let (open, blocked) = place_blocks(m, &p.addresses);
+            let mut actions = Vec::new();
+            if m.protection.firewall == Firewall::On && m.protection.can_change {
+                if !blocked.is_empty() {
+                    facts.push((
+                        "Blocked by Foil".into(),
+                        if open.is_empty() {
+                            "yes".into()
+                        } else {
+                            format!(
+                                "{} of {} addresses",
+                                blocked.len(),
+                                blocked.len() + open.len()
+                            )
+                        },
+                    ));
+                }
+                if !open.is_empty() {
+                    actions.push(Act {
+                        label: match open.len() {
+                            1 => "Block this address…".into(),
+                            n => format!("Block these {n} addresses…"),
+                        },
+                        key: "b",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Ask(Act_::Block {
+                            targets: open,
+                            keep: false,
+                        }),
+                    });
+                } else if !blocked.is_empty() {
+                    actions.push(Act {
+                        label: "Remove the block…".into(),
+                        key: "b",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Ask(Act_::Unblock(blocked)),
+                    });
+                }
+            }
+            actions.extend(stop_rows(&p.programs));
+            actions.push(explain(Subject::Place {
+                label: p.label.clone(),
+            }));
+            Detail {
+                step: None,
+                note: None,
+                kind: "Remote address".into(),
+                tone: Tone::Muted,
+                title: p.label.clone(),
+                text: format!("{who} on this machine {verb} talking to a server here."),
+                facts,
+                actions,
+            }
+        }
+        Target::Port(key) => {
+            let g = attention::group_of(m, key)?;
+            let flag = !g.expected;
+            let protos = g.protos.join(" + ");
+            let mut protect = Vec::new();
+            let ports: Vec<Block> = g
+                .protos
+                .iter()
+                .filter_map(|p| Block::port(&format!("{}/{p}", g.port)).ok())
+                .collect();
+            if m.protection.can_change && !ports.is_empty() {
+                match m.protection.firewall {
+                    Firewall::On => protect.push(Act {
+                        label: "Close this port…".into(),
+                        key: "c",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Ask(Act_::Block {
+                            targets: ports,
+                            keep: false,
+                        }),
+                    }),
+                    Firewall::Off => protect.push(Act {
+                        label: "Turn on the firewall…".into(),
+                        key: "c",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Ask(Act_::FirewallOn),
+                    }),
+                    _ => {}
+                }
+            }
+            protect.extend(stop_rows(std::slice::from_ref(&g.program)));
+            let mut actions = vec![Act {
+                label: if flag {
+                    "This is expected".into()
+                } else {
+                    "Flag again".into()
+                },
+                key: "e",
+                tone: Tone::Plain,
+                cmd: Cmd::Expect(g.keys.clone(), flag),
+            }];
+            actions.extend(protect);
+            actions.push(explain(Subject::Port {
+                key: g.keys[0].clone(),
+            }));
+            Detail {
+                step: None,
+                kind: if flag {
+                    "Open to your network".into()
+                } else {
+                    "Open · marked as expected".into()
+                },
+                tone: if flag { Tone::Warn } else { Tone::Muted },
+                title: g.label(),
+                text: g.meaning(),
+                note: Some(if flag {
+                    PORT_CHOICES.into()
+                } else {
+                    "Flag again: Foil counts it in the verdict again.".into()
+                }),
+                facts: vec![
+                    ("Port".into(), format!("{} · {protos}", g.port)),
+                    ("Reachable from".into(), "your network".into()),
+                    ("Open for".into(), short(g.open_for_secs)),
+                ],
+                actions,
+            }
+        }
+        Target::Folder(path) => {
+            let (f, parent) = find_folder(m, path)?;
+            let threats: Vec<_> = f
+                .threats
+                .iter()
+                .chain(f.children.iter().flat_map(|c| c.threats.iter()))
+                .filter(|t| !t.quarantined)
+                .collect();
+            let bad = has_threat(f);
+            let mut facts = vec![
+                ("Files".into(), thousands(f.files)),
+                ("Last scan".into(), last_scan),
+            ];
+            let (text, actions) = match threats.first() {
+                Some(t) => {
+                    facts.push(("Signature".into(), t.signature.clone()));
+                    if threats.len() > 1 {
+                        facts.push(("Threats".into(), threats.len().to_string()));
+                    }
+                    (
+                        format!("{} matches a known virus signature.", file_name(&t.path)),
+                        vec![
+                            Act {
+                                label: "Move to quarantine".into(),
+                                key: "Enter",
+                                tone: Tone::Bad,
+                                cmd: Cmd::Do(Action::Quarantine {
+                                    path: t.path.clone(),
+                                }),
+                            },
+                            explain(Subject::Threat {
+                                path: t.path.clone(),
+                            }),
+                        ],
+                    )
+                }
+                None if !f.counted => (
+                    "Foil has not looked in here yet. Scan it to count and check its files.".into(),
+                    Vec::new(),
+                ),
+                None => ("Nothing found here in the last scan.".into(), Vec::new()),
+            };
+            let mut actions = actions;
+            let mut note = None;
+            if f.removed {
+                note = Some("Foil no longer scans this folder. It stays here until the next scan because of what the last one found.".into());
+                actions.push(Act {
+                    label: "Scan this folder again".into(),
+                    key: "",
+                    tone: Tone::Plain,
+                    cmd: Cmd::AddFolder(f.path.clone()),
+                });
+            } else {
+                actions.push(Act {
+                    label: "Scan only this folder".into(),
+                    key: if threats.is_empty() { "Enter" } else { "" },
+                    tone: Tone::Plain,
+                    cmd: Cmd::Do(Action::Scan(vec![f.path.clone()])),
+                });
+            }
+            if f.label != "other" {
+                actions.push(Act {
+                    label: "Open in file manager".into(),
+                    key: "o",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Open(f.path.clone()),
+                });
+            }
+            if parent.is_none() && !f.removed {
+                note = Some("Stop scanning: Foil will no longer check it.".into());
+                actions.push(Act {
+                    label: "Stop scanning this folder".into(),
+                    key: "",
+                    tone: Tone::Plain,
+                    cmd: Cmd::RemoveFolder(f.path.clone()),
+                });
+            }
+            if parent.is_none() {
+                facts.insert(0, ("Path".into(), f.path.clone()));
+                facts.push((
+                    "In the list".into(),
+                    if f.removed {
+                        "removed".into()
+                    } else if f.default {
+                        "came with Foil".into()
+                    } else {
+                        "added by you".into()
+                    },
+                ));
+            }
+            if !f.counted {
+                facts.retain(|(k, _)| k != "Files" && k != "Last scan");
+                facts.push(("Files".into(), "counting…".into()));
+                facts.push(("Last scan".into(), "not yet".into()));
+            }
+            Detail {
+                step: None,
+                note,
+                kind: if bad {
+                    "Threat found".into()
+                } else if f.removed {
+                    "Not scanned any more".into()
+                } else {
+                    "Scanned folder".into()
+                },
+                tone: if bad { Tone::Bad } else { Tone::Muted },
+                title: folder_title(f, parent),
+                text,
+                facts,
+                actions,
+            }
+        }
+        Target::Scan(i) => {
+            let s = m.timeline.scans.get(*i)?;
+            let bad = s.threats > 0;
+            let mut facts = vec![
+                ("Files".into(), thousands(s.files)),
+                ("Took".into(), took(s.took_ms)),
+            ];
+            if bad {
+                facts.push(("Threats".into(), s.threats.to_string()));
+            }
+            Detail {
+                step: None,
+                note: None,
+                kind: if bad {
+                    "Scan · threat found".into()
+                } else {
+                    "Scan".into()
+                },
+                tone: if bad { Tone::Bad } else { Tone::Muted },
+                title: clock(s.ago_secs),
+                text: if bad {
+                    format!(
+                        "This scan found {} in {} files.",
+                        plural(s.threats, "threat", "threats"),
+                        thousands(s.files)
+                    )
+                } else {
+                    format!(
+                        "Checked {} files in {}. Nothing found.",
+                        thousands(s.files),
+                        took(s.took_ms)
+                    )
+                },
+                facts,
+                actions: vec![Act {
+                    label: "Scan again now".into(),
+                    key: "Space",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Do(Action::Scan(Vec::new())),
+                }],
+            }
+        }
+        Target::Bucket(i) => {
+            let tl = &m.timeline;
+            let v = (*tl.connections.get(*i)?)?;
+            let ago_secs = (tl.connections.len() - 1 - i) as u64 * tl.bucket_secs;
+            let busiest = super::timeline::peak(&tl.connections) == Some(*i);
+            Detail {
+                step: None,
+                note: None,
+                kind: if busiest {
+                    "Busiest moment".into()
+                } else {
+                    "Connections".into()
+                },
+                tone: Tone::Muted,
+                title: clock(ago_secs),
+                text: if busiest {
+                    format!(
+                        "{} at once, the most in the last 24 hours.",
+                        plural(v as usize, "connection", "connections")
+                    )
+                } else {
+                    format!(
+                        "{} open around this time.",
+                        plural(v as usize, "connection", "connections")
+                    )
+                },
+                facts: {
+                    let mut f = vec![
+                        ("Connections".into(), v.to_string()),
+                        (
+                            "Between".into(),
+                            format!("{}–{}", clock(ago_secs + tl.bucket_secs), clock(ago_secs)),
+                        ),
+                    ];
+                    f.extend(
+                        super::timeline::split(tl, *i)
+                            .into_iter()
+                            .map(|(p, n)| (p, n.to_string())),
+                    );
+                    f
+                },
+                actions: vec![explain(Subject::Overview)],
+            }
+        }
+        Target::Signatures => {
+            let n = m.timeline.signature_updates.len();
+            Detail {
+                step: None,
+                note: None,
+                kind: "Virus signatures".into(),
+                tone: Tone::Muted,
+                title: match m.signature_age_secs {
+                    Some(a) => format!("Updated {}", ago(a)),
+                    None => "Not updated".into(),
+                },
+                text: match &m.scanner {
+                    Some(s) => format!(
+                        "{s} checks files against these signatures. Foil saw {} in the last 24 hours.",
+                        plural(n, "update", "updates")
+                    ),
+                    None => "No virus scanner is installed, so nothing uses them.".into(),
+                },
+                facts: vec![
+                    (
+                        "Scanner".into(),
+                        m.scanner.clone().unwrap_or_else(|| "none".into()),
+                    ),
+                    ("Updates today".into(), n.to_string()),
+                ],
+                actions: vec![explain(Subject::Overview)],
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------- widgets
+
+fn label(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.set_xalign(0.0);
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+fn para(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = label(text, classes);
+    l.set_wrap(true);
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    l.set_max_width_chars(1);
+    l.set_hexpand(true);
+    l
+}
+
+/// A key, drawn as a key: a small hairline box, apart from the words.
+pub fn keycap(key: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(key));
+    l.add_css_class("foil-key");
+    l.set_valign(gtk::Align::Center);
+    l.update_property(&[gtk::accessible::Property::Label(&format!("key {key}"))]);
+    l
+}
+
+/// A small quiet button: label, and its key on the right.
+pub fn button(text: &str, key: Option<&str>) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.add_css_class("foil-b");
+    b.set_focus_on_click(false);
+    b.set_can_focus(false);
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let l = label(text, &[]);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    inner.append(&l);
+    if let Some(k) = key {
+        inner.append(&keycap(k));
+    }
+    b.set_child(Some(&inner));
+    b.set_tooltip_text(Some(text));
+    b
+}
+
+/// What the inspector shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Page {
+    Overview(Overview),
+    Detail(Detail),
+}
+
+/// What the inspector last drew: page, answer and notice, and focus.
+type Shown = (Page, Extra, Option<Target>);
+
+fn row_button(tall: bool) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.add_css_class("foil-row");
+    if tall {
+        b.add_css_class("tall");
+    }
+    b.set_focus_on_click(false);
+    b.set_can_focus(false);
+    b.set_cursor_from_name(Some("pointer"));
+    b
+}
+
+/// Streaming text is laid out at most this often.
+const RELAYOUT_US: i64 = 100_000;
+
+/// An answer update waiting for the next relayout slot.
+type Pending = Rc<RefCell<Option<(Rc<View>, Opinion)>>>;
+
+/// The inspector: a fixed-width column (or slide-over panel). Its header and
+/// its actions are pinned; only the middle scrolls. Content never changes
+/// its width, and a growing answer updates in place instead of rebuilding.
+pub struct Inspector {
+    pub root: gtk::ScrolledWindow,
+    stack: gtk::Stack,
+    page: Cell<u32>,
+    view: RefCell<Option<Rc<View>>>,
+    shown: RefCell<Option<Shown>>,
+    /// The answer text waiting for its relayout slot.
+    pending: Pending,
+    last_text: Rc<Cell<i64>>,
+    /// In the page's flow (see `set_flow`).
+    flow: Cell<bool>,
+    /// Shown at the end of the overview (the program legend).
+    legend: RefCell<Option<gtk::Widget>>,
+    /// Who answers a question now.
+    asker: RefCell<Asker>,
+}
+
+/// One page as shown: header, scrolling middle (content, then the second opinion), footer.
+struct View {
+    id: String,
+    page: RefCell<Page>,
+    root: gtk::Box,
+    header: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    body: gtk::Box,
+    /// The scrolling column: body, the second opinion, and on the overview its actions.
+    col: gtk::Box,
+    opinion_slot: gtk::Box,
+    footer: gtk::Box,
+    footer_key: RefCell<Option<(Vec<Act>, Option<Notice>)>>,
+    opinion: RefCell<Option<Opinion>>,
+    answer: RefCell<Option<AnswerView>>,
+    rows: RefCell<Vec<(Target, gtk::Widget)>>,
+    /// Keep the end of the answer in view while the reader is at the end.
+    follow: Rc<Cell<bool>>,
+}
+
+/// Identity of a page: the same thing with new numbers updates in place.
+fn page_id(p: &Page) -> String {
+    match p {
+        Page::Overview(_) => "overview".into(),
+        Page::Detail(d) => format!("{}\u{1}{}\u{1}{}", d.kind, d.title, d.step.is_some()),
+    }
+}
+
+/// Fade a new widget in (one shared duration, see theme), unless motion is off.
+pub fn fade_in(w: &impl IsA<gtk::Widget>) {
+    w.add_css_class("foil-fade");
+    if !super::animations() {
+        return;
+    }
+    w.add_css_class("foil-enter");
+    let frames = Cell::new(0);
+    w.add_tick_callback(move |w, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        w.remove_css_class("foil-enter");
+        glib::ControlFlow::Break
+    });
+}
+
+fn clear(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+/// The agent's answer as blocks, updated in place as it grows: blocks that did
+/// not change stay, the last one grows, new ones fade in.
+struct AnswerView {
+    root: gtk::Box,
+    items: RefCell<Vec<(answer::Block, gtk::Widget, gtk::Label)>>,
+    /// "Thinking…", until the first words.
+    thinking: RefCell<Option<gtk::Widget>>,
+}
+
+fn same_kind(a: &answer::Block, b: &answer::Block) -> bool {
+    use answer::Block::*;
+    match (a, b) {
+        (Verdict(x, _), Verdict(y, _)) => x == y,
+        (Text(_), Text(_)) | (Bullet(_), Bullet(_)) | (Code(_), Code(_)) => true,
+        _ => false,
+    }
+}
+
+fn verdict_markup(level: answer::Level, rest: &str) -> String {
+    if rest.is_empty() {
+        format!("<b>{}.</b>", level.label())
+    } else {
+        format!("<b>{}.</b> {rest}", level.label())
+    }
+}
+
+fn set_block(l: &gtk::Label, b: &answer::Block) {
+    match b {
+        answer::Block::Verdict(level, rest) => l.set_markup(&verdict_markup(*level, rest)),
+        answer::Block::Text(m) | answer::Block::Bullet(m) => l.set_markup(m),
+        answer::Block::Code(c) => l.set_text(c),
+    }
+}
+
+/// One command: a hairline row, monospace, wrapping, Copy at its end.
+fn code_row(code: &str) -> (gtk::Widget, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.add_css_class("foil-code");
+    let l = para(code, &["foil-mono", "foil-small"]);
+    l.set_selectable(true);
+    l.set_can_focus(false);
+    l.set_valign(gtk::Align::Center);
+    row.append(&l);
+    let copy = glyph::button(Glyph::Copy, "Copy", None);
+    copy.set_valign(gtk::Align::Start);
+    copy.set_focus_on_click(false);
+    copy.set_cursor_from_name(Some("pointer"));
+    let src = l.clone();
+    copy.connect_clicked(move |b| {
+        b.clipboard().set_text(&src.text());
+        glyph::retarget(b, Glyph::Copied, "Copied", None);
+        let b = b.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+            glyph::retarget(&b, Glyph::Copy, "Copy", None);
+        });
+    });
+    row.append(&copy);
+    (row.upcast(), l)
+}
+
+fn block_widget(b: &answer::Block) -> (gtk::Widget, gtk::Label) {
+    match b {
+        answer::Block::Verdict(level, _) => {
+            let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let (glyph, class) = level.glyph();
+            let g = label(glyph, &["foil-mark", class]);
+            g.set_valign(gtk::Align::Start);
+            h.append(&g);
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            h.append(&l);
+            (h.upcast(), l)
+        }
+        answer::Block::Text(_) => {
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            (l.clone().upcast(), l)
+        }
+        answer::Block::Bullet(_) => {
+            let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let dot = label("•", &["foil-muted"]);
+            dot.set_valign(gtk::Align::Start);
+            h.append(&dot);
+            let l = para("", &[]);
+            set_block(&l, b);
+            l.set_selectable(true);
+            l.set_can_focus(false);
+            h.append(&l);
+            (h.upcast(), l)
+        }
+        answer::Block::Code(c) => code_row(c),
+    }
+}
+
+impl AnswerView {
+    fn new() -> AnswerView {
+        AnswerView {
+            root: gtk::Box::new(gtk::Orientation::Vertical, 8),
+            items: RefCell::new(Vec::new()),
+            thinking: RefCell::new(None),
+        }
+    }
+
+    fn set(&self, blocks: Vec<answer::Block>) {
+        if !blocks.is_empty()
+            && let Some(t) = self.thinking.take()
+        {
+            self.root.remove(&t);
+        }
+        let mut items = self.items.borrow_mut();
+        let mut i = 0;
+        while i < items.len() && i < blocks.len() && items[i].0 == blocks[i] {
+            i += 1;
+        }
+        if i + 1 == items.len() && i < blocks.len() && same_kind(&items[i].0, &blocks[i]) {
+            set_block(&items[i].2, &blocks[i]);
+            items[i].0 = blocks[i].clone();
+            i += 1;
+        }
+        let cut = i.min(items.len());
+        for (_, w, _) in items.drain(cut..) {
+            self.root.remove(&w);
+        }
+        for b in &blocks[i.min(blocks.len())..] {
+            let (w, l) = block_widget(b);
+            fade_in(&w);
+            self.root.append(&w);
+            items.push((b.clone(), w, l));
+        }
+    }
+}
+
+impl Inspector {
+    pub fn new(_app: &Rc<App>) -> Inspector {
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(if super::animations() {
+            gtk::StackTransitionType::Crossfade
+        } else {
+            gtk::StackTransitionType::None
+        });
+        stack.set_transition_duration(super::MOTION_MS);
+        stack.set_vexpand(true);
+        stack.set_interpolate_size(false);
+        // The content never sets the width: a long command wraps, it does
+        // not widen the column.
+        let root = gtk::ScrolledWindow::new();
+        root.add_css_class("foil-inspector");
+        root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        root.set_propagate_natural_width(false);
+        root.set_child(Some(&stack));
+        root.set_vexpand(true);
+        Inspector {
+            root,
+            stack,
+            page: Cell::new(0),
+            view: RefCell::new(None),
+            shown: RefCell::new(None),
+            pending: Rc::new(RefCell::new(None)),
+            last_text: Rc::new(Cell::new(0)),
+            flow: Cell::new(false),
+            legend: RefCell::new(None),
+            asker: RefCell::new(Asker::default()),
+        }
+    }
+
+    /// Part of the page rather than a column: as tall as its content, no
+    /// scrolling of its own, no pinned rows.
+    pub fn set_flow(&self) {
+        self.flow.set(true);
+        // Measured at the width it gets: wrapped text counts every line.
+        self.root
+            .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        self.root.set_propagate_natural_height(true);
+        self.root.set_vexpand(false);
+        self.stack.set_vexpand(false);
+        self.stack.set_vhomogeneous(false);
+    }
+
+    /// Fix the width: the app picks one per size class.
+    pub fn set_width(&self, w: i32) {
+        self.root.set_size_request(w, -1);
+    }
+
+    pub fn show(&self, app: &App, page: Page, focus: Option<&Target>, extra: Extra) {
+        let key = (page.clone(), extra.clone(), focus.cloned());
+        if self.shown.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        self.shown.replace(Some(key));
+        self.asker.replace(extra.asker.clone());
+        let id = page_id(&page);
+        let current = self.view.borrow().clone().filter(|v| v.id == id);
+        let view = match current {
+            Some(v) => {
+                if *v.page.borrow() != page {
+                    // The same thing with new facts: refresh in place, keep
+                    // where the reader is.
+                    let adj = v.scroll.vadjustment();
+                    let at = adj.value();
+                    v.page.replace(page.clone());
+                    self.fill(app, &v, focus);
+                    adj.set_value(at);
+                }
+                v
+            }
+            None => {
+                let v = self.build(app, page, focus);
+                let n = self.page.get() + 1;
+                self.page.set(n);
+                let name = format!("p{}", n % 2);
+                if let Some(old) = self.stack.child_by_name(&name) {
+                    self.stack.remove(&old);
+                }
+                self.stack.add_named(&v.root, Some(&name));
+                self.stack.set_visible_child_name(&name);
+                self.view.replace(Some(v.clone()));
+                v
+            }
+        };
+        for (t, w) in view.rows.borrow().iter() {
+            if focus == Some(t) {
+                w.add_css_class("focused");
+            } else {
+                w.remove_css_class("focused");
+            }
+        }
+        self.opinion(app, &view, extra.opinion.clone());
+        self.footer(app, &view, extra.notice.clone());
+    }
+
+    /// A widget to show at the end of the overview.
+    pub fn set_legend(&self, w: &impl IsA<gtk::Widget>) {
+        self.legend.replace(Some(w.clone().upcast()));
+    }
+
+    /// Put the legend at the end of the overview when that is showing here
+    /// (it can be in one place only; the inspector in use takes it).
+    pub fn take_legend(&self) {
+        let Some(l) = self.legend.borrow().clone() else {
+            return;
+        };
+        let Some(view) = self.view.borrow().clone() else {
+            return;
+        };
+        if !matches!(&*view.page.borrow(), Page::Overview(_)) {
+            return;
+        }
+        if l.parent().as_ref() == Some(view.col.upcast_ref()) {
+            return;
+        }
+        if let Some(p) = l.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
+            p.remove(&l);
+        }
+        view.col.append(&l);
+    }
+
+    fn build(&self, app: &App, page: Page, focus: Option<&Target>) -> Rc<View> {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        header.add_css_class("foil-insp-head");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let opinion_slot = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        col.add_css_class("foil-insp-body");
+        col.append(&body);
+        col.append(&opinion_slot);
+        let scroll = gtk::ScrolledWindow::new();
+        let flow = self.flow.get();
+        if flow {
+            scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+            scroll.set_propagate_natural_height(true);
+        } else {
+            scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            scroll.set_vexpand(true);
+        }
+        scroll.set_child(Some(&col));
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&header);
+        root.append(&scroll);
+        // The overview's actions follow its list; an item's stay pinned at
+        // the bottom, in reach however long the page.
+        if flow || matches!(page, Page::Overview(_)) {
+            footer.add_css_class("foil-insp-inline");
+            col.append(&footer);
+        } else {
+            footer.add_css_class("foil-insp-foot");
+            root.append(&footer);
+        }
+        let view = Rc::new(View {
+            id: page_id(&page),
+            page: RefCell::new(page),
+            root,
+            header,
+            scroll,
+            body,
+            col: col.clone(),
+            opinion_slot,
+            footer,
+            footer_key: RefCell::new(None),
+            opinion: RefCell::new(None),
+            answer: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
+            follow: Rc::new(Cell::new(false)),
+        });
+        // Follow the end only while the reader is at the end; never jump.
+        let adj = view.scroll.vadjustment();
+        let f = view.follow.clone();
+        adj.connect_value_changed(move |a| {
+            // Against the current end: a resize can move value and end at once.
+            f.set(a.value() + a.page_size() >= a.upper() - 24.0);
+        });
+        let f = view.follow.clone();
+        adj.connect_upper_notify(move |a| {
+            if f.get() {
+                to_end(a);
+            }
+        });
+        // The footer growing (Stop becomes the next steps) shortens the view.
+        let f = view.follow.clone();
+        adj.connect_page_size_notify(move |a| {
+            if f.get() {
+                to_end(a);
+            }
+        });
+        self.fill(app, &view, focus);
+        view
+    }
+
+    /// Header and the middle's own content, from the page.
+    fn fill(&self, app: &App, v: &View, focus: Option<&Target>) {
+        clear(&v.header);
+        clear(&v.body);
+        let before: Vec<Target> = v.rows.borrow_mut().drain(..).map(|r| r.0).collect();
+        let page = v.page.borrow().clone();
+        match &page {
+            Page::Detail(d) => self.detail_page(app, v, d),
+            Page::Overview(o) => self.overview_page(app, v, o, focus),
+        }
+        // Rows that just arrived (a list opened, a folder added back) fade in.
+        if !before.is_empty() {
+            for (t, w) in v.rows.borrow().iter() {
+                if !before.contains(t) {
+                    fade_in(w);
+                }
+            }
+        }
+    }
+
+    /// The pinned footer: what just happened (with Undo), then the actions.
+    fn footer(&self, app: &App, v: &View, notice: Option<Notice>) {
+        let acts = self.actions(v);
+        let key = (acts, notice);
+        if v.footer_key.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        clear(&v.footer);
+        let (acts, notice) = &key;
+        if let Some(n) = notice {
+            let t = para(&n.text, &["foil-notice", n.tone.class()]);
+            t.set_margin_bottom(6);
+            fade_in(&t);
+            v.footer.append(&t);
+        }
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.add_css_class("foil-rows");
+        if let Some(Notice {
+            undo: Some(cmd), ..
+        }) = notice
+        {
+            list.append(&self.act_row(
+                app,
+                &Act {
+                    label: "Undo".into(),
+                    key: "u",
+                    tone: Tone::Plain,
+                    cmd: cmd.clone(),
+                },
+            ));
+        }
+        for a in acts {
+            list.append(&self.act_row(app, a));
+        }
+        v.footer
+            .set_visible(list.first_child().is_some() || notice.is_some());
+        v.footer.append(&list);
+        v.footer_key.replace(Some(key));
+    }
+
+    /// The actions the page offers now, the second opinion's state
+    /// included. The question is named after the agent in use, and gone
+    /// when second opinions are off.
+    fn actions(&self, v: &View) -> Vec<Act> {
+        let asker = self.asker.borrow().clone();
+        let mut acts = self.actions_raw(v);
+        acts.retain(|a| !(asker.off && matches!(a.cmd, Cmd::Do(Action::Explain(_)))));
+        for a in &mut acts {
+            if matches!(a.cmd, Cmd::Do(Action::Explain(_))) && a.label == "Get a second opinion" {
+                a.label = asker.ask();
+            }
+        }
+        acts
+    }
+
+    fn actions_raw(&self, v: &View) -> Vec<Act> {
+        let page = v.page.borrow();
+        let opinion = v.opinion.borrow();
+        let (subject, own): (Option<Subject>, Vec<Act>) = match &*page {
+            Page::Detail(d) => (subject_of(d), d.actions.clone()),
+            Page::Overview(o) => {
+                let mut own = Vec::new();
+                if o.rows.len() > 1 {
+                    own.push(Act {
+                        label: format!("Review them one by one ({})", o.rows.len()),
+                        key: "r",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Review,
+                    });
+                }
+                (Some(Subject::Overview), own)
+            }
+        };
+        let (Some(c), Some(subject)) = (opinion.as_ref(), subject) else {
+            return own;
+        };
+        let next: Vec<Act> = own
+            .into_iter()
+            .filter(|a| !matches!(a.cmd, Cmd::Do(Action::Explain(_))))
+            .collect();
+        let ask = |label: &str| Act {
+            label: label.into(),
+            key: "a",
+            tone: Tone::Plain,
+            cmd: Cmd::Do(Action::Explain(subject.clone())),
+        };
+        let mut rows = Vec::new();
+        match c {
+            Opinion::Writing(_) => rows.push(Act {
+                label: "Stop".into(),
+                key: "Esc",
+                tone: Tone::Plain,
+                cmd: Cmd::Do(Action::CancelExplain),
+            }),
+            Opinion::Failed { .. } => {
+                rows.push(ask("Try again"));
+                rows.extend(next);
+            }
+            _ => {
+                rows.extend(next);
+                rows.push(ask("Ask again"));
+            }
+        }
+        rows
+    }
+
+    /// The second opinion's part of the middle: reserved as soon as the question is
+    /// asked, filled in place as the answer grows.
+    fn opinion(&self, _app: &App, v: &Rc<View>, c: Option<Opinion>) {
+        fn kind(c: &Option<Opinion>) -> u8 {
+            match c {
+                None => 0,
+                Some(Opinion::Writing(t)) if t.trim().is_empty() => 1,
+                Some(Opinion::Writing(_)) | Some(Opinion::Answered(_)) => 2,
+                Some(Opinion::Failed { .. }) => 3,
+                Some(Opinion::Handed) => 4,
+            }
+        }
+        let old = v.opinion.replace(c.clone());
+        if old == c {
+            return;
+        }
+        let (ko, kn) = (kind(&old), kind(&c));
+        let asking = matches!(c, Some(Opinion::Writing(_)));
+        let was_asking = matches!(old, Some(Opinion::Writing(_)));
+        if kn == 2 && ko == 2 || kn == 2 && ko == 1 && v.answer.borrow().is_some() {
+            self.answer_text(v, c.unwrap_or(Opinion::Handed));
+            return;
+        }
+        clear(&v.opinion_slot);
+        v.answer.replace(None);
+        v.opinion_slot.set_size_request(-1, -1);
+        let Some(c) = c else { return };
+        let asker = self.asker.borrow().clone();
+        let head = label(
+            &if matches!(c, Opinion::Failed { .. } | Opinion::Handed) {
+                asker.head()
+            } else {
+                format!(
+                    "{} · only the facts above were sent, never file contents",
+                    asker.head()
+                )
+            },
+            &["foil-muted", "foil-small"],
+        );
+        head.set_wrap(true);
+        head.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        head.set_max_width_chars(1);
+        head.set_hexpand(true);
+        v.opinion_slot.append(&head);
+        match &c {
+            Opinion::Writing(_) | Opinion::Answered(_) => {
+                // Room for the answer from the start, so it fills a space
+                // instead of pushing one open.
+                v.opinion_slot.set_size_request(-1, 160);
+                let a = AnswerView::new();
+                let thinking = para("Thinking…", &["foil-muted"]);
+                a.root.append(&thinking);
+                a.thinking.replace(Some(thinking.upcast()));
+                v.opinion_slot.append(&a.root);
+                v.answer.replace(Some(a));
+                if kn == 2 {
+                    self.answer_text(v, c.clone());
+                }
+            }
+            Opinion::Failed { message, fix } => {
+                v.opinion_slot.append(&para(message, &["foil-strong"]));
+                if let Some(fix) = fix {
+                    let a = AnswerView::new();
+                    a.root.add_css_class("foil-muted");
+                    a.set(answer::parse(fix));
+                    v.opinion_slot.append(&a.root);
+                }
+            }
+            Opinion::Handed => {
+                v.opinion_slot.append(&para(
+                    "Asked in a terminal: the answer is there, not in this window.",
+                    &["foil-muted"],
+                ));
+            }
+        }
+        fade_in(&v.opinion_slot);
+        // A new question: bring its space into view, gently, and keep up.
+        if asking && !was_asking {
+            v.follow.set(true);
+            let adj = v.scroll.vadjustment();
+            let scroll = v.scroll.clone();
+            glib::idle_add_local_once(move || {
+                let to = adj.upper() - adj.page_size();
+                if to <= adj.value() {
+                    return;
+                }
+                if super::animations() {
+                    let a2 = adj.clone();
+                    let target = adw::CallbackAnimationTarget::new(move |x| a2.set_value(x));
+                    let anim = adw::TimedAnimation::new(&scroll, adj.value(), to, 250, target);
+                    anim.set_easing(adw::Easing::EaseOutCubic);
+                    anim.play();
+                } else {
+                    adj.set_value(to);
+                }
+            });
+        }
+    }
+
+    /// New answer text: whole words, at most ten relayouts a second.
+    fn answer_text(&self, v: &Rc<View>, c: Opinion) {
+        let now = super::now_us();
+        let wait = self.last_text.get() + RELAYOUT_US - now;
+        let first = self.pending.replace(Some((v.clone(), c))).is_none();
+        if wait > 0 && super::animations() {
+            if first {
+                let (pending, last) = (self.pending.clone(), self.last_text.clone());
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_micros(wait as u64),
+                    move || {
+                        if let Some((v, c)) = pending.take() {
+                            last.set(super::now_us());
+                            apply_answer(&v, &c);
+                        }
+                    },
+                );
+            }
+            return;
+        }
+        if let Some((v, c)) = self.pending.take() {
+            self.last_text.set(now);
+            apply_answer(&v, &c);
+        }
+    }
+
+    fn fold(&self, app: &App, title: &str, open: bool, tip: &str, toggle: Cmd) -> gtk::Button {
+        let head = row_button(false);
+        let h = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let l = label(title, &["foil-muted"]);
+        l.set_hexpand(true);
+        h.append(&l);
+        let chevron = glyph::image(if open { Glyph::Collapse } else { Glyph::Expand });
+        chevron.add_css_class("foil-muted");
+        h.append(&chevron);
+        head.set_child(Some(&h));
+        head.set_tooltip_text(Some(&format!(
+            "{}: {tip}",
+            if open { "Hide" } else { "Show" }
+        )));
+        head.update_property(&[gtk::accessible::Property::Label(title)]);
+        let weak = app.self_weak();
+        head.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.run(toggle.clone());
+            }
+        });
+        head
+    }
+
+    /// One thing in a list: opens it on click. A row with its own button
+    /// ("Flag again") keeps that button beside the row, not inside it, so
+    /// each click does one thing.
+    fn item_row(&self, app: &App, r: &Row, focus: Option<&Target>) -> gtk::Widget {
+        let b = row_button(true);
+        b.set_hexpand(true);
+        if focus == Some(&r.target) {
+            b.add_css_class("focused");
+        }
+        let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let g: gtk::Widget = match r.icon {
+            Some(i) => {
+                let a = glyph::image(i);
+                a.add_css_class("foil-muted");
+                a.set_margin_top(1);
+                a.upcast()
+            }
+            None => label(r.glyph, &["foil-mark", r.tone.class()]).upcast(),
+        };
+        g.set_valign(gtk::Align::Start);
+        h.append(&g);
+        let v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        v.set_hexpand(true);
+        let l1 = label(&r.label, &["foil-strong"]);
+        l1.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let l2 = label(&r.sub, &["foil-muted", "foil-small"]);
+        l2.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        v.append(&l1);
+        if !r.sub.is_empty() {
+            v.append(&l2);
+        }
+        h.append(&v);
+        if r.button.is_none() {
+            let next = glyph::image(Glyph::Next);
+            next.add_css_class("foil-muted");
+            h.append(&next);
+        }
+        b.set_child(Some(&h));
+        b.set_tooltip_text(Some(&format!("{}: click to see it", r.label)));
+        let weak = app.self_weak();
+        let t = r.target.clone();
+        b.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.pick(t.clone());
+            }
+        });
+        let Some((text, cmd)) = &r.button else {
+            return b.upcast();
+        };
+        let pair = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        pair.add_css_class("foil-pair");
+        pair.append(&b);
+        // "Flag again" repeats on every expected port: an icon, named in
+        // its tooltip.
+        let fb = if text == "Flag again" {
+            glyph::button(
+                Glyph::Flag,
+                "Flag again: Foil counts it in the verdict again",
+                None,
+            )
+        } else {
+            let fb = button(text, None);
+            fb.add_css_class("quiet");
+            fb
+        };
+        fb.set_valign(gtk::Align::Center);
+        fb.set_cursor_from_name(Some("pointer"));
+        let weak = app.self_weak();
+        let cmd = cmd.clone();
+        fb.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.run(cmd.clone());
+            }
+        });
+        pair.append(&fb);
+        pair.upcast()
+    }
+
+    /// A fact with one button; the row itself is not a link.
+    fn fixed_row(&self, app: &App, f: &Fixed) -> gtk::Widget {
+        let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        h.add_css_class("foil-row");
+        h.add_css_class("tall");
+        let g = label(f.glyph, &["foil-mark", f.tone.class()]);
+        g.set_valign(gtk::Align::Start);
+        h.append(&g);
+        let v = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        v.set_hexpand(true);
+        let l1 = label(&f.label, &["foil-strong"]);
+        l1.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let l2 = label(&f.sub, &["foil-muted", "foil-small"]);
+        l2.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        v.append(&l1);
+        v.append(&l2);
+        h.append(&v);
+        let b = button(&f.button.0, None);
+        b.add_css_class("quiet");
+        b.set_valign(gtk::Align::Center);
+        b.set_cursor_from_name(Some("pointer"));
+        b.set_tooltip_text(Some(&f.tip));
+        let weak = app.self_weak();
+        let cmd = f.button.1.clone();
+        b.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.run(cmd.clone());
+            }
+        });
+        h.append(&b);
+        h.upcast()
+    }
+
+    fn overview_page(&self, app: &App, v: &View, o: &Overview, focus: Option<&Target>) {
+        let title = para(&o.title, &["foil-h2"]);
+        title.set_accessible_role(gtk::AccessibleRole::Heading);
+        v.header.append(&title);
+        let page = &v.body;
+        page.append(&para(&o.text, &["foil-muted"]));
+        let mut rows_out = Vec::new();
+        if !o.rows.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            for r in &o.rows {
+                let w = self.item_row(app, r, focus);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
+            }
+            page.append(&rows);
+        }
+        if !o.fixed.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            for f in &o.fixed {
+                rows.append(&self.fixed_row(app, f));
+            }
+            page.append(&rows);
+        }
+        if !o.changes.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            let head = label(
+                &format!("Changes Foil made ({})", o.changes.len()),
+                &["foil-muted", "foil-small"],
+            );
+            head.set_margin_top(6);
+            head.set_margin_bottom(6);
+            head.set_margin_start(12);
+            head.set_tooltip_text(Some(
+                "Everything Foil changed in the firewall, read from the firewall itself.",
+            ));
+            rows.append(&head);
+            for f in &o.changes {
+                rows.append(&self.fixed_row(app, f));
+            }
+            if o.changes.len() > 1 {
+                rows.append(&self.act_row(
+                    app,
+                    &Act {
+                        label: "Remove all of them…".into(),
+                        key: "",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Ask(Act_::UnblockAll),
+                    },
+                ));
+            }
+            page.append(&rows);
+        }
+        if !o.expected.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            rows.append(&self.fold(
+                app,
+                &format!("Expected ({})", o.expected.len()),
+                o.expanded,
+                "Ports you marked as expected. Foil does not count them in the verdict.",
+                Cmd::ToggleExpected,
+            ));
+            if o.expanded {
+                for r in &o.expected {
+                    let w = self.item_row(app, r, focus);
+                    rows_out.push((r.target.clone(), w.clone()));
+                    rows.append(&w);
+                }
+            }
+            page.append(&rows);
+        }
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        rows.add_css_class("foil-rows");
+        rows.append(&self.fold(
+            app,
+            &format!("Folders ({})", o.folders.len()),
+            o.folders_open,
+            "The folders Scan now checks.",
+            Cmd::ToggleFolders,
+        ));
+        if o.folders_open {
+            for r in &o.folders {
+                let w = self.item_row(app, r, focus);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
+            }
+            rows.append(&self.act_row(
+                app,
+                &Act {
+                    label: "Add a folder…".into(),
+                    key: "f",
+                    tone: Tone::Plain,
+                    cmd: Cmd::PickFolder,
+                },
+            ));
+            if o.customised {
+                rows.append(&self.act_row(
+                    app,
+                    &Act {
+                        label: "Reset to Foil's defaults".into(),
+                        key: "",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Do(Action::ResetFolders),
+                    },
+                ));
+            }
+        }
+        page.append(&rows);
+        // How to begin, only while there is nothing to pick from the list;
+        // otherwise it is in the ? overlay.
+        if o.rows.is_empty() && o.fixed.is_empty() {
+            page.append(&para(
+                "Click a place on the globe, a slice of the disc or a moment on the timeline. Press ? for keys.",
+                &["foil-muted", "foil-small"],
+            ));
+        }
+        v.rows.replace(rows_out);
+    }
+
+    fn act_row(&self, app: &App, a: &Act) -> gtk::Button {
+        let b = row_button(false);
+        let h = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let l = label(&a.label, &[a.tone.class()]);
+        if matches!(a.tone, Tone::Bad | Tone::Warn) {
+            l.add_css_class("foil-mark");
+        }
+        l.set_hexpand(true);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        h.append(&l);
+        if !a.key.is_empty() {
+            h.append(&keycap(a.key));
+        }
+        b.set_child(Some(&h));
+        b.set_tooltip_text(Some(&if a.key.is_empty() {
+            a.label.clone()
+        } else {
+            format!("{} (key {})", a.label, a.key)
+        }));
+        let weak = app.self_weak();
+        let cmd = a.cmd.clone();
+        b.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.run(cmd.clone());
+            }
+        });
+        b
+    }
+
+    fn detail_page(&self, app: &App, v: &View, d: &Detail) {
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let back = button(
+            if d.step.is_some() {
+                "← stop review"
+            } else {
+                "← overview"
+            },
+            Some("Esc"),
+        );
+        back.add_css_class("quiet");
+        back.set_halign(gtk::Align::Start);
+        back.set_cursor_from_name(Some("pointer"));
+        let weak = app.self_weak();
+        back.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.run(Cmd::Back);
+            }
+        });
+        top.append(&back);
+        if let Some(step) = &d.step {
+            let l = label(step, &["foil-muted", "foil-tnum"]);
+            l.set_hexpand(true);
+            l.set_xalign(1.0);
+            top.append(&l);
+        }
+        v.header.append(&top);
+
+        let head = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let kind = label(&d.kind, &["foil-small"]);
+        kind.add_css_class(match d.tone {
+            Tone::Warn | Tone::Bad => "foil-mark",
+            _ => "foil-muted",
+        });
+        kind.add_css_class(d.tone.class());
+        head.append(&kind);
+        let title = para(&d.title, &["foil-title"]);
+        title.set_accessible_role(gtk::AccessibleRole::Heading);
+        head.append(&title);
+        v.header.append(&head);
+
+        let page = &v.body;
+        page.append(&para(&d.text, &["foil-strong"]));
+        if let Some(n) = &d.note {
+            page.append(&para(n, &["foil-muted"]));
+        }
+        if !d.facts.is_empty() {
+            let facts = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            for (k, val) in &d.facts {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                row.set_homogeneous(true);
+                row.append(&para(k, &["foil-muted", "foil-small"]));
+                let val = para(val, &["foil-small", "foil-tnum"]);
+                val.set_xalign(1.0);
+                val.set_justify(gtk::Justification::Right);
+                row.append(&val);
+                facts.append(&row);
+            }
+            page.append(&facts);
+        }
+    }
+}
+
+/// Scroll to the end, right after the layout pass that moved it (a value
+/// set during the viewport's own allocation is not drawn).
+fn to_end(a: &gtk::Adjustment) {
+    let a = a.clone();
+    glib::idle_add_local_once(move || a.set_value(a.upper() - a.page_size()));
+}
+
+/// Show the answer as far as it is settled.
+fn apply_answer(v: &View, c: &Opinion) {
+    let (text, done) = match c {
+        Opinion::Writing(t) => (t.as_str(), false),
+        Opinion::Answered(t) => (t.as_str(), true),
+        _ => return,
+    };
+    if let Some(a) = v.answer.borrow().as_ref() {
+        let shown = answer::settled(text, done);
+        if shown.trim().is_empty() && !done {
+            return;
+        }
+        a.set(answer::parse(shown));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::demo;
+
+    #[test]
+    fn overview_lists_the_five_ports() {
+        let o = overview(&demo(), false, false);
+        assert_eq!(o.title, "Needs your attention");
+        assert_eq!(o.rows.len(), 5);
+        assert_eq!(o.rows[0].label, "22 · sshd");
+        assert_eq!(
+            o.text,
+            "Everything else checks out. The scanner is running and its signatures are 77 minutes old."
+        );
+    }
+
+    #[test]
+    fn every_target_has_a_detail() {
+        let m = super::super::demo::model("threat");
+        let app_targets = {
+            let mut v: Vec<Target> = m
+                .places
+                .iter()
+                .map(|p| Target::Place(p.label.clone()))
+                .collect();
+            for f in &m.folders {
+                v.push(Target::Folder(f.path.clone()));
+                v.extend(f.children.iter().map(|c| Target::Folder(c.path.clone())));
+            }
+            v.extend(m.open_ports.iter().map(|p| Target::Port(p.key.clone())));
+            v.extend((0..m.timeline.scans.len()).map(Target::Scan));
+            v.push(Target::Bucket(212));
+            v.push(Target::Signatures);
+            v
+        };
+        for t in app_targets {
+            assert!(detail(&m, &t).is_some(), "{t:?}");
+        }
+        let o = overview(&m, false, false);
+        assert_eq!(o.rows[0].label, "invoice.pdf.exe");
+        assert_eq!(o.rows[0].sub, "threat in ~/Downloads");
+        let d = detail(&m, &o.rows[0].target).unwrap();
+        assert_eq!(d.kind, "Threat found");
+        assert_eq!(d.title, "~/Downloads/installers");
+        assert_eq!(d.actions[0].key, "Enter");
+    }
+
+    #[test]
+    fn port_detail_toggles_expected() {
+        let m = demo();
+        let d = detail(&m, &Target::Port("tcp/22/sshd".into())).unwrap();
+        assert_eq!(d.title, "22 · sshd");
+        assert_eq!(
+            d.actions[0].cmd,
+            Cmd::Expect(vec!["tcp/22/sshd".into()], true)
+        );
+        assert_eq!(d.note.as_deref(), Some(PORT_CHOICES));
+    }
+
+    fn asks(d: &Detail) -> Vec<(String, Act_)> {
+        d.actions
+            .iter()
+            .filter_map(|a| match &a.cmd {
+                Cmd::Ask(act) => Some((a.label.clone(), act.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_port_page_offers_to_close_it_and_to_stop_the_program() {
+        let m = crate::model::demo();
+        let p = m.open_ports.iter().find(|p| p.program != "system").unwrap();
+        let d = detail(&m, &Target::Port(p.key.clone())).unwrap();
+        let asks = asks(&d);
+        assert!(matches!(&asks[0], (l, Act_::Block { keep: false, targets })
+            if l.starts_with("Close this port") && !targets.is_empty()));
+        assert!(matches!(&asks[1], (_, Act_::StopProgram { name }) if *name == p.program));
+        // Nothing protective runs straight from a row: every one asks first.
+        assert!(
+            !d.actions
+                .iter()
+                .any(|a| matches!(a.cmd, Cmd::Do(Action::Protect(_))))
+        );
+    }
+
+    #[test]
+    fn a_place_page_blocks_its_addresses_and_then_offers_to_unblock() {
+        let mut m = crate::model::demo();
+        let place = m
+            .places
+            .iter()
+            .find(|p| p.addresses.iter().all(|a| Block::address(a).is_ok()))
+            .unwrap()
+            .clone();
+        let d = detail(&m, &Target::Place(place.label.clone())).unwrap();
+        let (_, act) = asks(&d)
+            .into_iter()
+            .find(|(l, _)| l.starts_with("Block"))
+            .unwrap();
+        let Act_::Block {
+            targets,
+            keep: false,
+        } = act
+        else {
+            panic!("not a block")
+        };
+        assert_eq!(targets.len(), place.addresses.len());
+        m.protection.changes = targets
+            .iter()
+            .map(|t| crate::protect::changed(*t, false))
+            .collect();
+        let d = detail(&m, &Target::Place(place.label.clone())).unwrap();
+        assert!(
+            asks(&d)
+                .iter()
+                .any(|(l, a)| l.starts_with("Remove the block") && matches!(a, Act_::Unblock(_)))
+        );
+        // And the overview lists what Foil changed, each with its own Remove.
+        let o = overview(&m, false, false);
+        assert_eq!(o.changes.len(), targets.len());
+        assert!(matches!(&o.changes[0].button.1, Cmd::Ask(Act_::Unblock(t)) if t.len() == 1));
+    }
+
+    #[test]
+    fn without_a_firewall_foil_offers_to_turn_it_on_and_nothing_else() {
+        let mut m = crate::model::demo();
+        m.protection.firewall = Firewall::Off;
+        let o = overview(&m, false, false);
+        assert!(matches!(o.fixed[0].button.1, Cmd::Ask(Act_::FirewallOn)));
+        let p = m.open_ports[0].clone();
+        let d = detail(&m, &Target::Port(p.key)).unwrap();
+        assert!(asks(&d).iter().any(|(_, a)| *a == Act_::FirewallOn));
+        assert!(
+            !asks(&d)
+                .iter()
+                .any(|(_, a)| matches!(a, Act_::Block { .. }))
+        );
+        m.protection.firewall = Firewall::Missing;
+        assert!(overview(&m, false, false).fixed.is_empty());
+    }
+
+    #[test]
+    fn the_confirmation_states_the_consequence_the_rule_and_the_choice() {
+        let act = Act_::Block {
+            targets: vec![Block::address("203.0.113.7").unwrap()],
+            keep: false,
+        };
+        let mut asked = Asked {
+            confirm: Ok(crate::protect::sample(&act)),
+            act,
+            busy: false,
+        };
+        let d = confirmation(&asked);
+        assert_eq!(d.title, "Block 203.0.113.7?");
+        assert!(
+            d.text
+                .contains("No program on this computer can reach 203.0.113.7")
+        );
+        assert!(
+            d.note
+                .as_deref()
+                .unwrap()
+                .contains("ufw prepend deny out to 203.0.113.7")
+        );
+        assert!(d.note.as_deref().unwrap().contains("password"));
+        let cmds: Vec<&Cmd> = d.actions.iter().map(|a| &a.cmd).collect();
+        assert_eq!(cmds, [&Cmd::Confirm, &Cmd::Keep(true), &Cmd::Cancel]);
+        // Once approved, nothing more can be pressed until it is done.
+        asked.busy = true;
+        assert!(confirmation(&asked).actions.is_empty());
+        // A refusal has only a way back.
+        asked.busy = false;
+        asked.confirm = Err("192.168.178.1 is your router.".into());
+        let d = confirmation(&asked);
+        assert_eq!(d.text, "192.168.178.1 is your router.");
+        assert_eq!(
+            d.actions.iter().map(|a| &a.cmd).collect::<Vec<_>>(),
+            [&Cmd::Cancel]
+        );
+    }
+
+    #[test]
+    fn stopping_a_program_is_marked_as_not_undoable() {
+        let act = Act_::StopProgram {
+            name: "lerd".into(),
+        };
+        let asked = Asked {
+            confirm: Ok(crate::protect::sample(&act)),
+            act,
+            busy: false,
+        };
+        let d = confirmation(&asked);
+        assert_eq!((d.kind.as_str(), d.tone), ("Cannot be undone", Tone::Bad));
+        assert_eq!(d.actions[0].tone, Tone::Bad);
+    }
+}
+
+#[cfg(test)]
+mod asker_tests {
+    use super::*;
+
+    #[test]
+    fn the_question_is_named_after_the_agent_in_use() {
+        let mut m = super::super::demo::model("");
+        let a = Asker::of(&m);
+        assert_eq!(a.ask(), "Ask Demo Agent");
+        assert_eq!(a.head(), "Demo Agent");
+        // None set up: neutral.
+        for x in &mut m.agents {
+            x.in_use = false;
+        }
+        let a = Asker::of(&m);
+        assert_eq!(a.ask(), "Get a second opinion");
+        assert_eq!(a.head(), "Second opinion");
+        assert!(!a.off);
+        m.settings.agent = AgentChoice::Off;
+        assert!(Asker::of(&m).off);
+    }
+
+    #[test]
+    fn no_page_names_an_agent_on_its_own() {
+        let m = super::super::demo::model("threat");
+        let o = overview(&m, true, true);
+        let words = format!("{o:?}");
+        assert!(!words.contains("Claude"), "{words}");
+    }
+}

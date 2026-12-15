@@ -1,0 +1,19 @@
+# Runs once at every start of the computer: takes out the blocks that Foil
+# added "until restart". It takes no input and only removes rules that carry
+# Foil's label.
+[Unit]
+Description=Remove Foil's firewall blocks that were meant to last until restart
+After=ufw.service
+ConditionPathExists=/etc/ufw/user.rules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/foil/foil-helper expire
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=/etc/ufw
+
+[Install]
+WantedBy=multi-user.target

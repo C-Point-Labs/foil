@@ -1,0 +1,621 @@
+//! The view model: everything the window draws, as plain data.
+//!
+//! This is the contract between the data layer and the interface. The data
+//! layer builds a `Model` from the live machine (`live`); the interface only
+//! reads a `Model` and never talks to the scanner, the network tables or the
+//! disk itself. `demo` is a fixed model matching the design mock-up, used by
+//! the interface while it is being built, by `FOIL_DEMO=1`, and by tests.
+
+pub use crate::protect::{Confirm, Protection};
+pub use crate::settings::{AgentChoice, Language, Motion, Setting, Settings};
+use crate::status::Level;
+
+/// One sentence for the top of the window, and how serious it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub level: Level,
+    pub text: String,
+}
+
+/// A point on the globe, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoPoint {
+    pub lat: f32,
+    pub lon: f32,
+}
+
+/// A place this machine is talking to: every connection whose remote address
+/// resolves to the same city is folded into one `Place`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    /// "Frankfurt, DE". "Unknown location" when the address cannot be placed.
+    pub label: String,
+    /// `None` when the address cannot be placed; such places are listed
+    /// beside the globe instead of drawn on it.
+    pub at: Option<GeoPoint>,
+    /// Remote addresses, most connections first.
+    pub addresses: Vec<String>,
+    /// Local programs talking to this place, most connections first.
+    pub programs: Vec<String>,
+    /// Connections per program, parallel to `programs`.
+    pub program_connections: Vec<u32>,
+    pub connections: usize,
+}
+
+/// A program with connections to the internet now or on the timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramTotal {
+    pub name: String,
+    /// Connections now (0 for a program only on the timeline).
+    pub connections: usize,
+    /// Its colour slot, 0..`PROGRAM_SLOTS`. Kept for the life of the
+    /// process once given, so colours do not hop when ranks swap; `None`
+    /// when every slot is taken (draw it as "other").
+    pub slot: Option<u8>,
+}
+
+/// Colour slots for programs.
+pub const PROGRAM_SLOTS: u8 = 6;
+
+/// A port other machines on the network can reach.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenPort {
+    /// Stable identity for `Action::SetExpected`, e.g. "tcp/5432/postgres".
+    pub key: String,
+    pub port: u16,
+    /// "tcp" or "udp".
+    pub proto: &'static str,
+    pub program: String,
+    /// The user marked this as expected; it no longer counts against the verdict.
+    pub expected: bool,
+    /// Seconds since Foil first saw it open, within the kept history.
+    pub open_for_secs: u64,
+    /// One plain sentence about what this program usually is, when known.
+    pub hint: Option<String>,
+}
+
+/// A scanned folder and its first level of subfolders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Folder {
+    /// As shown: "~/Documents".
+    pub label: String,
+    /// The real path, for scanning.
+    pub path: String,
+    pub files: u64,
+    /// False while the files are not counted yet (then `files` is 0 and
+    /// `children` is empty): before the first scan, or for a moment after
+    /// start when the last scan report has no counts.
+    pub counted: bool,
+    /// Came with Foil rather than added by the user. False for children.
+    pub default: bool,
+    /// No longer in the folder list, but shown until the next scan because
+    /// the last scan found threats in it. False for children.
+    pub removed: bool,
+    pub threats: Vec<Threat>,
+    /// First-level subfolders, largest first; loose files are one entry
+    /// labelled "other". Their `children` are empty.
+    pub children: Vec<Folder>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Threat {
+    pub path: String,
+    pub signature: String,
+    pub quarantined: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// No scan has ever run.
+    Never,
+    /// The last scan finished `age_secs` ago and took `took_ms`.
+    Done { age_secs: u64, took_ms: u64 },
+    /// A scan is running. `fraction` is 0.0..=1.0 when known.
+    Running {
+        fraction: Option<f32>,
+        current: String,
+    },
+}
+
+/// One finished scan on the timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanEvent {
+    pub ago_secs: u64,
+    pub files: u64,
+    pub took_ms: u64,
+    pub threats: usize,
+}
+
+/// The last 24 hours. Foil only records while it runs, so samples can be missing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timeline {
+    /// Seconds each bucket covers; the mock-up uses 360 (six minutes).
+    pub bucket_secs: u64,
+    /// Connection count per bucket, oldest first, ending now. `None` where
+    /// Foil was not running.
+    pub connections: Vec<Option<u32>>,
+    pub scans: Vec<ScanEvent>,
+    /// The programs named per bucket: at most five, busiest over the 24
+    /// hours first (ties by name), so the set does not change from bucket
+    /// to bucket. Same names as `Place.programs`.
+    pub programs: Vec<String>,
+    /// Per bucket, parallel to `connections`: the count per entry of
+    /// `programs`, then one more for "other" (everything else, and samples
+    /// from before Foil kept the split). Empty where `connections` is `None`.
+    pub by_program: Vec<Vec<u32>>,
+    /// Seconds ago of each signature update Foil noticed.
+    pub signature_updates: Vec<u64>,
+    /// False when the user switched history off (Settings): nothing new is
+    /// recorded, and what is shown is what was kept before.
+    pub recording: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub verdict: Verdict,
+    /// Where this machine is, when known (from the system time zone, without
+    /// any network request). `None` centres the globe on the busiest place.
+    pub home: Option<GeoPoint>,
+    pub places: Vec<Place>,
+    /// Every program in `places` and on the timeline: most connections now
+    /// first, ties by name.
+    pub programs: Vec<ProgramTotal>,
+    pub connections: usize,
+    /// Connections to this machine and the home network, counted only when
+    /// `settings.show_local` is on (`None` otherwise). Never located or listed.
+    pub local_connections: Option<usize>,
+    pub open_ports: Vec<OpenPort>,
+    /// Listeners that only this machine can reach.
+    pub local_listeners: usize,
+    /// The folders "Scan now" covers, in list order (defaults first), then
+    /// removed folders that still hold threats from the last scan.
+    pub folders: Vec<Folder>,
+    /// The user changed the folder list (`Action::ResetFolders` undoes it).
+    pub folders_customised: bool,
+    pub scan: ScanState,
+    /// "clamd" / "clamscan"; `None` when no scanner is installed.
+    pub scanner: Option<String>,
+    pub signature_age_secs: Option<u64>,
+    pub timeline: Timeline,
+    /// Whether the agent in use answers inside Foil, or the question opens
+    /// in a terminal through `omarchy agent`.
+    pub agent_inline: bool,
+    /// The current question to the agent.
+    pub agent: AgentState,
+    /// Every agent Foil knows, the one in use marked, for Settings and for
+    /// naming it ("Ask Codex").
+    pub agents: Vec<AgentInfo>,
+    /// The last answer per subject in this run of Foil, oldest first, so a
+    /// reselected item can show its answer again.
+    pub answers: Vec<(Subject, String)>,
+    /// The preferences in force. `Action::SetSetting` changes one.
+    pub settings: Settings,
+    /// The firewall, and every block Foil added to it.
+    pub protection: Protection,
+}
+
+/// An agent that can give the second opinion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentInfo {
+    /// As in `AgentChoice::Use`: "claude", "anthropic", "endpoint", "codex",
+    /// "opencode", "omarchy".
+    pub id: &'static str,
+    /// For display: "Claude Code", "Codex", "qwen3 at localhost:11434".
+    pub name: String,
+    /// Can be asked now.
+    pub available: bool,
+    /// Answers inside Foil; false: opens in a terminal.
+    pub inline: bool,
+    /// Why it is not available, or for one that is not inline, why not.
+    pub unavailable_reason: Option<String>,
+    /// The one a question goes to now.
+    pub in_use: bool,
+}
+
+/// The current question to the agent and how far it got.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum AgentState {
+    #[default]
+    Idle,
+    /// Claude is writing; `text` is the answer so far (empty at first).
+    Asking {
+        subject: Subject,
+        text: String,
+    },
+    Answered {
+        subject: Subject,
+        text: String,
+    },
+    /// `message` in plain words ("Codex is not installed."); `fix` says what
+    /// to do about it, when there is something to do.
+    Failed {
+        subject: Subject,
+        message: String,
+        fix: Option<String>,
+    },
+}
+
+/// What the interface can ask for. `perform` carries one out (blocking: call
+/// it off the main thread); while it runs, `revision` goes up whenever the
+/// model changed (scan progress), and the interface re-reads it with `live`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Scan these paths; an empty list means the default folders.
+    Scan(Vec<String>),
+    StopScan,
+    /// Mark an open port as expected, or flag it again.
+    SetExpected {
+        key: String,
+        expected: bool,
+    },
+    Quarantine {
+        path: String,
+    },
+    Explain(Subject),
+    /// Stop the question Claude is answering.
+    CancelExplain,
+    /// Add a folder to the scan list. Refused (as a sentence) when it is
+    /// missing, unreadable, a system folder, already listed, inside a listed
+    /// folder or holding one. `perform` returns `Ok(Some(warning))` for the
+    /// whole home folder, which replaces the folders inside it.
+    AddFolder {
+        path: String,
+    },
+    /// Take a folder out of the scan list (its threats stay visible until the
+    /// next scan).
+    RemoveFolder {
+        path: String,
+    },
+    /// Back to Foil's default folders.
+    ResetFolders,
+    /// Change one preference; saved and in force at once. A value outside
+    /// the allowed choices is refused with a sentence.
+    SetSetting(Setting),
+    /// Every preference back to its default.
+    ResetSettings,
+    /// Forget the 24-hour history.
+    ClearHistory,
+    /// Forget every port marked as expected.
+    ResetExpected,
+    /// Block an address, close a port, turn the firewall on, stop a
+    /// program, or take a block out again. Show `confirm` first: the user
+    /// approves the plain-words consequence, and firewall changes then ask
+    /// for the password. Never sent on an agent's say-so.
+    Protect(crate::protect::Act),
+}
+
+/// What a question to Claude is about. Only names and numbers leave the machine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Subject {
+    Overview,
+    Port { key: String },
+    Place { label: String },
+    Threat { path: String },
+}
+
+/// The model of the live machine (`demo` when `FOIL_DEMO=1`). Reads /proc and
+/// a few small files; cheap enough to call every few seconds.
+pub fn live() -> Model {
+    if std::env::var_os("FOIL_DEMO").is_some_and(|v| v == "1") {
+        return demo();
+    }
+    crate::live::get().model()
+}
+
+/// Carry out an action. Blocking (a scan runs to its end; call from a worker
+/// thread). Returns Claude's answer for `Explain` when it answers inline,
+/// `Ok(None)` otherwise (also when the question was handed to `omarchy
+/// agent`), or one sentence saying what went wrong.
+pub fn perform(action: Action) -> Result<Option<String>, String> {
+    crate::live::get().perform(action)
+}
+
+/// What a `Protect` action would do, in plain words with the exact firewall
+/// rule, or the sentence why Foil refuses it. Changes nothing; blocking
+/// (it asks Foil's helper), so call it off the main thread.
+pub fn confirm(act: &crate::protect::Act) -> Result<Confirm, String> {
+    if std::env::var_os("FOIL_DEMO").is_some() {
+        return Ok(crate::protect::sample(act));
+    }
+    crate::protect::confirm(act)
+}
+
+/// Goes up by one whenever the model changed because of an action or scan
+/// progress. Poll it from a main-loop timer.
+pub fn revision() -> u64 {
+    crate::live::get().revision()
+}
+
+/// The fixed model behind the design mock-up (`design/atlas-mockup.dc.html`).
+pub fn demo() -> Model {
+    let place = |label: &str, lat: f32, lon: f32, addr: &str, programs: &[&str], n: usize| Place {
+        label: label.into(),
+        at: Some(GeoPoint { lat, lon }),
+        addresses: vec![addr.into()],
+        programs: programs.iter().map(|s| s.to_string()).collect(),
+        // The first program has most; the others a third each.
+        program_connections: (0..programs.len())
+            .map(|i| match i {
+                0 => (n - n / 3 * (programs.len() - 1)) as u32,
+                _ => (n / 3) as u32,
+            })
+            .collect(),
+        connections: n,
+    };
+    let port =
+        |port: u16, proto: &'static str, program: &str, open_for_secs: u64, hint: &str| OpenPort {
+            key: format!("{proto}/{port}/{program}"),
+            port,
+            proto,
+            program: program.into(),
+            expected: false,
+            open_for_secs,
+            hint: Some(hint.into()),
+        };
+    let folder = |label: &str, files: u64, children: &[(&str, u64)]| Folder {
+        label: label.into(),
+        path: label.replace('~', "/home/demo"),
+        files,
+        counted: true,
+        default: true,
+        removed: false,
+        threats: Vec::new(),
+        children: children
+            .iter()
+            .map(|(name, files)| Folder {
+                label: name.to_string(),
+                path: format!("{}/{name}", label.replace('~', "/home/demo")),
+                files: *files,
+                counted: true,
+                default: false,
+                removed: false,
+                threats: Vec::new(),
+                children: Vec::new(),
+            })
+            .collect(),
+    };
+    let day = 24 * 3600;
+    let connections: Vec<Option<u32>> = (0..240u32)
+        .map(|i| {
+            let hour = i as f32 / 10.0;
+            let busy = if hour < 8.5 {
+                0.12
+            } else {
+                0.5 + 0.5 * ((hour - 8.5) / 15.5 * std::f32::consts::PI).sin()
+            };
+            let noise =
+                0.55 + 0.45 * ((i as f32 * 12.9898).sin() * (i as f32 * 4.1414).cos()).abs();
+            Some(if (212..=215).contains(&i) {
+                71
+            } else {
+                (6.0 + 46.0 * busy * noise) as u32
+            })
+        })
+        .collect();
+    let mut m = Model {
+        verdict: Verdict {
+            level: Level::Warn,
+            text: "Worth a look: 5 ports are open to your own network".into(),
+        },
+        home: Some(GeoPoint {
+            lat: 52.4,
+            lon: 4.9,
+        }),
+        places: vec![
+            place(
+                "London, GB",
+                51.5,
+                -0.1,
+                "cdn.example.org",
+                &["firefox", "node"],
+                18,
+            ),
+            place(
+                "São Paulo, BR",
+                -23.5,
+                -46.6,
+                "203.0.113.9",
+                &["transmission", "syncthing"],
+                16,
+            ),
+            place("Ashburn, US", 39.0, -77.5, "example.org", &["firefox"], 9),
+            place("Dublin, IE", 53.3, -6.3, "registry.example", &["node"], 8),
+            place(
+                "San Francisco, US",
+                37.8,
+                -122.4,
+                "api.example.com",
+                &["firefox"],
+                6,
+            ),
+            place(
+                "Frankfurt, DE",
+                50.1,
+                8.7,
+                "relay.example.net",
+                &["syncthing"],
+                5,
+            ),
+            place("Helsinki, FI", 60.2, 24.9, "192.0.2.14", &["ssh"], 1),
+        ],
+        connections: 63,
+        local_connections: None,
+        open_ports: vec![
+            port(
+                22,
+                "tcp",
+                "sshd",
+                day,
+                "sshd lets you log in to this machine from another one.",
+            ),
+            port(
+                3000,
+                "tcp",
+                "node",
+                41 * 60,
+                "A development server. It is usually meant for this machine only.",
+            ),
+            port(
+                5432,
+                "tcp",
+                "postgres",
+                day,
+                "A database. Other devices on your Wi-Fi can reach its login.",
+            ),
+            port(
+                8384,
+                "tcp",
+                "syncthing",
+                2 * 3600,
+                "The syncthing settings page, reachable from your network.",
+            ),
+            port(
+                51413,
+                "udp",
+                "transmission",
+                2 * 3600,
+                "Used for torrents. It is open on purpose while it runs.",
+            ),
+        ],
+        local_listeners: 50,
+        folders_customised: false,
+        folders: vec![
+            folder(
+                "~/Documents",
+                9880,
+                &[
+                    ("archive", 3293),
+                    ("work", 2635),
+                    ("photos", 1976),
+                    ("notes", 1317),
+                    ("other", 659),
+                ],
+            ),
+            folder(
+                "~/Downloads",
+                1204,
+                &[("installers", 516), ("pdf", 344), ("other", 344)],
+            ),
+            folder("/tmp", 408, &[("build", 272), ("cache", 136)]),
+            folder("~/.local/bin", 112, &[]),
+            folder("~/Desktop", 37, &[]),
+        ],
+        scan: ScanState::Done {
+            age_secs: 21 * 60,
+            took_ms: 89_100,
+        },
+        scanner: Some("clamd".into()),
+        signature_age_secs: Some(77 * 60),
+        timeline: Timeline {
+            bucket_secs: 360,
+            programs: ["firefox", "node", "syncthing", "transmission", "ssh"]
+                .map(String::from)
+                .to_vec(),
+            by_program: connections
+                .iter()
+                .map(|c| match c {
+                    None => Vec::new(),
+                    Some(c) => {
+                        let part = |pct: u32| c * pct / 100;
+                        let named = [part(40), part(20), part(15), part(15), 0];
+                        let mut row = named.to_vec();
+                        row.push(c - named.iter().sum::<u32>());
+                        row
+                    }
+                })
+                .collect(),
+            connections,
+            scans: vec![
+                ScanEvent {
+                    ago_secs: 16 * 3600,
+                    files: 11_602,
+                    took_ms: 94_000,
+                    threats: 0,
+                },
+                ScanEvent {
+                    ago_secs: 8 * 3600,
+                    files: 11_629,
+                    took_ms: 91_000,
+                    threats: 0,
+                },
+                ScanEvent {
+                    ago_secs: 21 * 60,
+                    files: 11_641,
+                    took_ms: 89_100,
+                    threats: 0,
+                },
+            ],
+            signature_updates: (0..24).map(|h| h * 3600 + 17 * 60).collect(),
+            recording: true,
+        },
+        agent_inline: false,
+        agent: AgentState::Idle,
+        agents: Vec::new(),
+        answers: Vec::new(),
+        settings: Settings::default(),
+        protection: Protection::sample(),
+        programs: Vec::new(),
+    };
+    m.programs = program_totals(&m.places, &m.timeline.programs);
+    for (i, p) in m.programs.iter_mut().enumerate() {
+        p.slot = u8::try_from(i).ok().filter(|i| *i < PROGRAM_SLOTS);
+    }
+    m
+}
+
+/// Connections now per program over `places`, plus `also` (the timeline's
+/// programs) at 0 when not connected now: most first, ties by name. Slots
+/// are left empty.
+pub fn program_totals(places: &[Place], also: &[String]) -> Vec<ProgramTotal> {
+    let mut now: std::collections::HashMap<&str, usize> = Default::default();
+    for p in places {
+        for (name, n) in p.programs.iter().zip(&p.program_connections) {
+            *now.entry(name).or_default() += *n as usize;
+        }
+    }
+    for name in also {
+        now.entry(name).or_default();
+    }
+    let mut v: Vec<ProgramTotal> = now
+        .into_iter()
+        .map(|(name, connections)| ProgramTotal {
+            name: name.to_string(),
+            connections,
+            slot: None,
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        b.connections
+            .cmp(&a.connections)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_is_consistent() {
+        let m = demo();
+        assert_eq!(
+            m.places.iter().map(|p| p.connections).sum::<usize>(),
+            m.connections
+        );
+        assert_eq!(
+            m.timeline.connections.len() as u64 * m.timeline.bucket_secs,
+            24 * 3600
+        );
+        for f in &m.folders {
+            if !f.children.is_empty() {
+                assert_eq!(
+                    f.children.iter().map(|c| c.files).sum::<u64>(),
+                    f.files,
+                    "{}",
+                    f.label
+                );
+            }
+        }
+    }
+}

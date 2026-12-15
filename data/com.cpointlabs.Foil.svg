@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<defs>
+<path id="shield" d="M256 84L404 134V258C404 346 338 402 256 430C174 402 108 346 108 258V134Z" stroke-linejoin="round" stroke-width="24"/>
+<clipPath id="inside"><use href="#shield"/></clipPath>
+</defs>
+<rect x="16" y="16" width="480" height="480" rx="112" fill="#171717" stroke="#3a3a3a" stroke-width="8"/>
+<g transform="translate(256 256) scale(.92) translate(-256 -257)">
+<use href="#shield" fill="#CCD0CF" stroke="#CCD0CF"/>
+<g clip-path="url(#inside)" fill="none" stroke="#171717" stroke-width="13" opacity=".3">
+<ellipse cx="256" cy="246" rx="68" ry="200"/>
+<path d="M90 246H422"/>
+</g>
+<path d="M186 318C192 178 290 150 342 200" fill="none" stroke="#171717" stroke-width="24" stroke-linecap="round"/>
+<circle cx="186" cy="318" r="31" fill="#171717"/>
+<circle cx="342" cy="200" r="37" fill="#171717"/>
+<circle cx="342" cy="200" r="22" fill="#E0A85A"/>
+</g>
+</svg>

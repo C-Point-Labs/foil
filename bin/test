@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Everything Foil's checks need, in one command: unit tests, lint, a headless
+# self-check and a smoke run that opens the window and closes it again.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo fmt --check
+cargo clippy --all-targets --quiet -- -D warnings
+cargo test --quiet
+cargo build --release --quiet
+
+# The firewall helper is a package of its own (helper/).
+(cd helper && cargo fmt --check && cargo clippy --all-targets --quiet -- -D warnings \
+  && cargo test --quiet && cargo build --release --quiet)
+
+echo "--- self-check"
+./target/release/foil --self-check || true   # exit 1 just means "not fully protected"
+
+echo "--- smoke run"
+if [[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} ]]; then
+  if command -v xvfb-run >/dev/null; then
+    FOIL_SMOKE_MS=1500 xvfb-run -a ./target/release/foil
+  else
+    echo "no display and no xvfb-run: skipping smoke run"; exit 0
+  fi
+else
+  FOIL_SMOKE_MS=1500 ./target/release/foil
+fi
+echo "smoke run ok"

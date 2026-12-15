@@ -1,0 +1,795 @@
+//! Settings: a centred sheet over the dimmed window, in Foil's own hairline
+//! style. Every change is in force at once; there is no Save button.
+
+use super::{App, inspector};
+use crate::model::{Action, AgentChoice, AgentInfo, Language, Model, Motion, Setting, Settings};
+use crate::settings::{OPACITY_MAX, OPACITY_MIN, REFRESH_CHOICES};
+use gtk::glib;
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+/// A row of choices, one of them on. Left and Right move the choice.
+#[derive(Clone)]
+struct Seg {
+    root: gtk::Box,
+    buttons: Vec<gtk::ToggleButton>,
+}
+
+impl Seg {
+    fn new(name: &str, choices: &[&str], on_pick: impl Fn(usize) + 'static) -> Seg {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.add_css_class("foil-seg");
+        root.set_halign(gtk::Align::Start);
+        root.update_property(&[gtk::accessible::Property::Label(name)]);
+        let on_pick = Rc::new(on_pick);
+        let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
+        for (i, c) in choices.iter().enumerate() {
+            let b = gtk::ToggleButton::with_label(c);
+            b.set_focus_on_click(false);
+            b.set_cursor_from_name(Some("pointer"));
+            if let Some(first) = buttons.first() {
+                b.set_group(Some(first));
+            }
+            let pick = on_pick.clone();
+            // One Tab stop per row: only the choice that is on takes focus;
+            // the arrows move between choices.
+            b.set_focusable(false);
+            b.connect_toggled(move |b| {
+                b.set_focusable(b.is_active());
+                if b.is_active() {
+                    pick(i);
+                }
+            });
+            root.append(&b);
+            buttons.push(b);
+        }
+        let seg = Seg { root, buttons };
+        let keys = gtk::EventControllerKey::new();
+        let s = seg.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            let step: i32 = match key {
+                Key::Left | Key::KP_Left | Key::Up | Key::KP_Up => -1,
+                Key::Right | Key::KP_Right | Key::Down | Key::KP_Down => 1,
+                _ => return glib::Propagation::Proceed,
+            };
+            let now = s.buttons.iter().position(|b| b.is_active()).unwrap_or(0) as i32;
+            let next = (now + step).clamp(0, s.buttons.len() as i32 - 1) as usize;
+            s.buttons[next].set_active(true);
+            s.buttons[next].grab_focus();
+            glib::Propagation::Stop
+        });
+        seg.root.add_controller(keys);
+        seg
+    }
+
+    fn show(&self, i: usize) {
+        if let Some(b) = self.buttons.get(i)
+            && !b.is_active()
+        {
+            b.set_active(true);
+        }
+    }
+}
+
+pub struct Prefs {
+    /// The dimmed layer over the window; the sheet sits in its middle.
+    pub root: gtk::Box,
+    scroll: gtk::ScrolledWindow,
+    opacity: gtk::Scale,
+    opacity_value: gtk::Label,
+    motion: Seg,
+    refresh: Seg,
+    show_local: gtk::Switch,
+    keep_history: gtk::Switch,
+    agents: gtk::ListBox,
+    /// The choice each row of `agents` stands for, in order.
+    agent_rows: RefCell<Vec<AgentChoice>>,
+    /// What the list was last built from, to rebuild only on change.
+    agents_shown: RefCell<Vec<AgentInfo>>,
+    endpoint_url: gtk::Entry,
+    endpoint_model: gtk::Entry,
+    language: Seg,
+    /// Set while the widgets are being brought in line with the model, so
+    /// that does not send the same values back.
+    syncing: Rc<Cell<bool>>,
+}
+
+const MOTIONS: [Motion; 3] = [Motion::System, Motion::On, Motion::Off];
+
+/// Where the endpoint's key is read from, said once; the key itself is never
+/// shown or typed here.
+const KEY_LINE: &str = "Its key, if it needs one, is read from ~/.config/foil/endpoint-key (readable only by you) or FOIL_ENDPOINT_KEY. Foil never shows it.";
+
+/// A text field that applies on Enter and when focus leaves it, so a
+/// half-typed address is never sent.
+fn field(placeholder: &str, send: impl Fn(String) + 'static) -> gtk::Entry {
+    let e = gtk::Entry::new();
+    e.set_placeholder_text(Some(placeholder));
+    e.add_css_class("foil-field");
+    e.set_hexpand(true);
+    let send = Rc::new(send);
+    let last = Rc::new(RefCell::new(None::<String>));
+    let apply = {
+        let send = send.clone();
+        let last = last.clone();
+        move |e: &gtk::Entry| {
+            let t = e.text().trim().to_string();
+            if last.borrow().as_deref() != Some(&t) {
+                last.replace(Some(t.clone()));
+                send(t);
+            }
+        }
+    };
+    {
+        let apply = apply.clone();
+        e.connect_activate(move |e| apply(e));
+    }
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let e = e.clone();
+        focus.connect_leave(move |_| apply(&e));
+    }
+    e.add_controller(focus);
+    e
+}
+
+/// One row of the agent list: the name, how it answers, and why it cannot
+/// when it cannot.
+fn agent_row(name: &str, line: &str, in_use: bool, available: bool) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("foil-agent");
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mark.add_css_class("foil-radio");
+    mark.set_valign(gtk::Align::Start);
+    b.append(&mark);
+    let t = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    t.set_hexpand(true);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let n = text(name, &["foil-strong"]);
+    head.append(&n);
+    if in_use {
+        head.append(&text("in use", &["foil-tag"]));
+    }
+    t.append(&head);
+    t.append(&text(line, &["foil-muted", "foil-small"]));
+    b.append(&t);
+    row.set_child(Some(&b));
+    if !available {
+        row.add_css_class("unavailable");
+    }
+    row.set_tooltip_text(Some(name));
+    row
+}
+
+fn text(s: &str, classes: &[&str]) -> gtk::Label {
+    let l = gtk::Label::new(Some(s));
+    l.set_xalign(0.0);
+    l.set_wrap(true);
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+/// One setting: its name with the control beside it (or under it, for a
+/// wide control), and one plain line about what it does.
+fn setting(title: &str, line: &str, control: &impl IsA<gtk::Widget>, beside: bool) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    b.add_css_class("foil-set");
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let name = text(title, &["foil-strong"]);
+    name.set_hexpand(true);
+    head.append(&name);
+    if beside {
+        control.set_valign(gtk::Align::Center);
+        head.append(control);
+    }
+    b.append(&head);
+    if !beside {
+        b.append(control);
+    }
+    b.append(&text(line, &["foil-muted", "foil-small"]));
+    b
+}
+
+fn section(title: &str) -> gtk::Label {
+    let l = text(title, &["foil-h2", "foil-sec"]);
+    l.set_accessible_role(gtk::AccessibleRole::Heading);
+    l
+}
+
+/// What a confirmed action did, and how to take it back, if it can be.
+type Undo = Option<Box<dyn Fn(&App)>>;
+
+/// An action row that asks once, inline, before it acts.
+fn action_row(
+    app: Weak<App>,
+    title: &str,
+    line: &str,
+    ask: &str,
+    yes: &str,
+    act: impl Fn(&App) -> Undo + 'static,
+) -> gtk::Stack {
+    let stack = gtk::Stack::new();
+    stack.set_vhomogeneous(false);
+    stack.set_hhomogeneous(true);
+    stack.set_transition_type(gtk::StackTransitionType::None);
+    stack.add_css_class("foil-set");
+
+    let row = gtk::Button::new();
+    row.add_css_class("foil-row");
+    row.add_css_class("foil-act");
+    row.set_focus_on_click(false);
+    row.set_cursor_from_name(Some("pointer"));
+    let inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    inner.append(&text(title, &["foil-strong"]));
+    inner.append(&text(line, &["foil-muted", "foil-small"]));
+    row.set_child(Some(&inner));
+    stack.add_named(&row, Some("ask"));
+
+    let confirm = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    confirm.append(&text(ask, &["foil-strong"]));
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let go = inspector::button(yes, None);
+    go.add_css_class("pri");
+    let cancel = inspector::button("Cancel", None);
+    buttons.append(&go);
+    buttons.append(&cancel);
+    confirm.append(&buttons);
+    stack.add_named(&confirm, Some("confirm"));
+
+    let done = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let said = text("Done.", &["foil-muted"]);
+    said.set_hexpand(true);
+    let undo_b = inspector::button("Undo", None);
+    done.append(&said);
+    done.append(&undo_b);
+    stack.add_named(&done, Some("done"));
+
+    let s = stack.clone();
+    let g = go.clone();
+    row.connect_clicked(move |_| {
+        s.set_visible_child_name("confirm");
+        g.grab_focus();
+    });
+    let s = stack.clone();
+    let r = row.clone();
+    cancel.connect_clicked(move |_| {
+        s.set_visible_child_name("ask");
+        r.grab_focus();
+    });
+    let undo: Rc<RefCell<Undo>> = Rc::new(RefCell::new(None));
+    let s = stack.clone();
+    let u = undo.clone();
+    let (ub, sd, r) = (undo_b.clone(), said.clone(), row.clone());
+    let a = app.clone();
+    go.connect_clicked(move |_| {
+        let Some(app) = a.upgrade() else { return };
+        let back = act(&app);
+        sd.set_label(if back.is_some() {
+            "Done."
+        } else {
+            "Done. This cannot be undone."
+        });
+        ub.set_visible(back.is_some());
+        u.replace(back);
+        s.set_visible_child_name("done");
+        if ub.is_visible() {
+            ub.grab_focus();
+        } else {
+            r.grab_focus();
+        }
+        // The row comes back after a while; the undo goes with it.
+        let (s, u) = (s.clone(), u.clone());
+        glib::timeout_add_local_once(Duration::from_secs(10), move || {
+            if s.visible_child_name().as_deref() == Some("done") {
+                s.set_visible_child_name("ask");
+            }
+            u.replace(None);
+        });
+    });
+    let s = stack.clone();
+    undo_b.connect_clicked(move |_| {
+        if let Some(app) = app.upgrade()
+            && let Some(back) = undo.take()
+        {
+            back(&app);
+        }
+        s.set_visible_child_name("ask");
+        row.grab_focus();
+    });
+    stack
+}
+
+impl Prefs {
+    pub fn new(app: &Rc<App>) -> Prefs {
+        let syncing = Rc::new(Cell::new(false));
+        // Every control sends its value at once, unless it is only being
+        // brought in line with the model.
+        let send = {
+            let weak = Rc::downgrade(app);
+            let syncing = syncing.clone();
+            move |s: Setting| {
+                if syncing.get() {
+                    return;
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.act(Action::SetSetting(s));
+                }
+            }
+        };
+        let send = Rc::new(send);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("foil-dim");
+        root.set_visible(false);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+
+        let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sheet.add_css_class("foil-sheet");
+        sheet.set_halign(gtk::Align::Center);
+        sheet.set_valign(gtk::Align::Center);
+        sheet.set_hexpand(true);
+        sheet.set_vexpand(true);
+        sheet.set_size_request(560, -1);
+        sheet.set_accessible_role(gtk::AccessibleRole::Dialog);
+        sheet.update_property(&[gtk::accessible::Property::Label("Settings")]);
+        sheet.set_margin_top(32);
+        sheet.set_margin_bottom(32);
+
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        head.add_css_class("foil-sheet-head");
+        let title = text("Settings", &["foil-title"]);
+        title.set_hexpand(true);
+        head.append(&title);
+        let close = inspector::button("close", Some("Esc"));
+        close.add_css_class("quiet");
+        close.set_valign(gtk::Align::Center);
+        head.append(&close);
+        sheet.append(&head);
+
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.add_css_class("foil-sheet-body");
+
+        // Appearance.
+        body.append(&section("Appearance"));
+        let opacity = gtk::Scale::with_range(
+            gtk::Orientation::Horizontal,
+            OPACITY_MIN as f64,
+            OPACITY_MAX as f64,
+            5.0,
+        );
+        opacity.set_round_digits(0);
+        opacity.set_draw_value(false);
+        opacity.set_hexpand(true);
+        opacity.set_increments(5.0, 5.0);
+        for v in (OPACITY_MIN..=OPACITY_MAX).step_by(5) {
+            opacity.add_mark(v as f64, gtk::PositionType::Bottom, None);
+        }
+        opacity.update_property(&[gtk::accessible::Property::Label("Background opacity")]);
+        let opacity_value = text("100%", &["foil-strong", "foil-tnum"]);
+        opacity_value.set_width_chars(5);
+        opacity_value.set_xalign(1.0);
+        let slider = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        slider.append(&opacity);
+        slider.append(&opacity_value);
+        {
+            let send = send.clone();
+            let v = opacity_value.clone();
+            opacity.connect_value_changed(move |s| {
+                // Stepped: always a multiple of five.
+                let p = ((s.value() / 5.0).round() * 5.0) as u8;
+                if (s.value() - p as f64).abs() > 0.01 {
+                    s.set_value(p as f64);
+                    return;
+                }
+                v.set_label(&format!("{p}%"));
+                send(Setting::BackgroundOpacity(p));
+            });
+        }
+        body.append(&setting(
+            "Background opacity",
+            "How much of the desktop shows through the window. The blur behind it comes from your desktop, not from Foil.",
+            &slider,
+            false,
+        ));
+        let motion = {
+            let send = send.clone();
+            Seg::new("Motion", &["System", "On", "Off"], move |i| {
+                send(Setting::Motion(MOTIONS[i]))
+            })
+        };
+        body.append(&setting(
+            "Motion",
+            "Transitions and the turning globe. System follows your desktop's animation setting.",
+            &motion.root,
+            true,
+        ));
+
+        // Network.
+        body.append(&section("Network"));
+        let refresh = {
+            let send = send.clone();
+            let names: Vec<String> = REFRESH_CHOICES.iter().map(|s| format!("{s} s")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            Seg::new("Refresh", &names, move |i| {
+                send(Setting::RefreshSecs(REFRESH_CHOICES[i]))
+            })
+        };
+        body.append(&setting(
+            "Refresh",
+            "How often Foil reads this machine's connections again.",
+            &refresh.root,
+            true,
+        ));
+        let show_local = gtk::Switch::new();
+        show_local.update_property(&[gtk::accessible::Property::Label("Count local connections")]);
+        {
+            let send = send.clone();
+            show_local.connect_active_notify(move |s| send(Setting::ShowLocal(s.is_active())));
+        }
+        body.append(&setting(
+            "Count local connections",
+            "Also count connections inside this machine and your home network. They are counted, never placed on the globe.",
+            &show_local,
+            true,
+        ));
+
+        // History.
+        body.append(&section("History"));
+        let keep_history = gtk::Switch::new();
+        keep_history.update_property(&[gtk::accessible::Property::Label("Keep history")]);
+        {
+            let send = send.clone();
+            keep_history.connect_active_notify(move |s| send(Setting::KeepHistory(s.is_active())));
+        }
+        body.append(&setting(
+            "Keep history",
+            "Record the last 24 hours on this machine. Off: nothing new is written, and what is there stays.",
+            &keep_history,
+            true,
+        ));
+        body.append(&action_row(
+            Rc::downgrade(app),
+            "Clear history",
+            "Forget the 24-hour timeline: connections, scans and opened ports.",
+            "Clear the 24-hour history? It cannot be brought back.",
+            "Clear history",
+            |app| {
+                app.act(Action::ClearHistory);
+                None
+            },
+        ));
+
+        // Second opinion.
+        body.append(&section("Second opinion"));
+        let promise = text(
+            "Foil only sends the facts you see, never file contents.",
+            &["foil-strong", "foil-promise"],
+        );
+        body.append(&promise);
+        // The agents the data layer knows, with Auto first and Off last;
+        // the arrows move the choice, which applies at once.
+        let agents = gtk::ListBox::new();
+        agents.set_selection_mode(gtk::SelectionMode::Browse);
+        agents.add_css_class("foil-agents");
+        agents.update_property(&[gtk::accessible::Property::Label("Agent")]);
+        let agent_rows: Rc<RefCell<Vec<AgentChoice>>> = Rc::default();
+        {
+            let send = send.clone();
+            let agent_rows = agent_rows.clone();
+            agents.connect_row_selected(move |_, row| {
+                let Some(row) = row else { return };
+                let choice = agent_rows.borrow().get(row.index() as usize).copied();
+                if let Some(c) = choice {
+                    send(Setting::Agent(c));
+                }
+            });
+        }
+        body.append(&setting(
+            "Agent",
+            "Who gives the second opinion. Choosing one applies at once.",
+            &agents,
+            false,
+        ));
+        let endpoint_url = {
+            let send = send.clone();
+            field("http://localhost:11434/v1", move |t| {
+                send(Setting::EndpointUrl(t))
+            })
+        };
+        let endpoint_model = {
+            let send = send.clone();
+            field("model name", move |t| send(Setting::EndpointModel(t)))
+        };
+        let endpoint = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let url_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let url_name = text("Base URL", &["foil-muted", "foil-small", "foil-field-name"]);
+        url_row.append(&url_name);
+        url_row.append(&endpoint_url);
+        let model_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let model_name = text("Model", &["foil-muted", "foil-small", "foil-field-name"]);
+        model_row.append(&model_name);
+        model_row.append(&endpoint_model);
+        endpoint.append(&url_row);
+        endpoint.append(&model_row);
+        endpoint.append(&text(KEY_LINE, &["foil-muted", "foil-small"]));
+        body.append(&setting(
+            "Your own endpoint",
+            "Any OpenAI-compatible server, a local model included.",
+            &endpoint,
+            false,
+        ));
+        let language = {
+            let send = send.clone();
+            let names: Vec<&str> = Language::ALL
+                .iter()
+                .map(|l| l.name().unwrap_or("Auto"))
+                .collect();
+            Seg::new("Answer language", &names, move |i| {
+                send(Setting::AnswerLanguage(Language::ALL[i]))
+            })
+        };
+        body.append(&setting(
+            "Answer language",
+            "The language the agent answers in, from the next question. Auto follows the system language.",
+            &language.root,
+            false,
+        ));
+
+        // Scan.
+        body.append(&section("Scan"));
+        body.append(&action_row(
+            Rc::downgrade(app),
+            "Reset folders to Foil's defaults",
+            "Scan the standard folders again instead of the list you made.",
+            "Go back to the default folders? Folders you added leave the list.",
+            "Reset folders",
+            |app| {
+                app.act(Action::ResetFolders);
+                None
+            },
+        ));
+        body.append(&action_row(
+            Rc::downgrade(app),
+            "Forget all ports marked as expected",
+            "Every open port counts again until you mark it once more.",
+            "Forget every port marked as expected?",
+            "Forget them",
+            |app| {
+                let keys = app.expected_keys();
+                app.act(Action::ResetExpected);
+                (!keys.is_empty()).then(|| {
+                    Box::new(move |app: &App| {
+                        for key in &keys {
+                            app.act(Action::SetExpected {
+                                key: key.clone(),
+                                expected: true,
+                            });
+                        }
+                    }) as Box<dyn Fn(&App)>
+                })
+            },
+        ));
+        body.append(&section("All settings"));
+        body.append(&action_row(
+            Rc::downgrade(app),
+            "Reset all settings",
+            "Everything on this sheet back to how Foil starts.",
+            "Put every setting back to its default?",
+            "Reset settings",
+            |app| {
+                let before = app.model.borrow().settings.clone();
+                app.act(Action::ResetSettings);
+                Some(Box::new(move |app: &App| {
+                    for s in every(&before) {
+                        app.act(Action::SetSetting(s));
+                    }
+                }))
+            },
+        ));
+
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&body));
+        scroll.add_css_class("foil-page");
+        sheet.append(&scroll);
+        root.append(&sheet);
+
+        // A click on the dimmed window, outside the sheet, closes it.
+        let outside = gtk::GestureClick::new();
+        let weak = Rc::downgrade(app);
+        let (r, sh) = (root.clone(), sheet.clone());
+        outside.connect_released(move |_, _, x, y| {
+            let inside = sh
+                .compute_bounds(&r)
+                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
+            if !inside && let Some(app) = weak.upgrade() {
+                app.close_prefs();
+            }
+        });
+        root.add_controller(outside);
+        let weak = Rc::downgrade(app);
+        close.connect_clicked(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.close_prefs();
+            }
+        });
+
+        Prefs {
+            root,
+            scroll,
+            opacity,
+            opacity_value,
+            motion,
+            refresh,
+            show_local,
+            keep_history,
+            agents,
+            agent_rows: RefCell::new(Vec::new()),
+            agents_shown: RefCell::new(Vec::new()),
+            endpoint_url,
+            endpoint_model,
+            language,
+            syncing,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.root.is_visible()
+    }
+
+    /// Bring every control in line with the settings in force.
+    pub fn sync(&self, m: &Model) {
+        let s = &m.settings;
+        self.syncing.set(true);
+        if (self.opacity.value() - s.background_opacity as f64).abs() > 0.01 {
+            self.opacity.set_value(s.background_opacity as f64);
+        }
+        self.opacity_value
+            .set_label(&format!("{}%", s.background_opacity));
+        self.motion
+            .show(MOTIONS.iter().position(|m| *m == s.motion).unwrap_or(0));
+        self.refresh.show(
+            REFRESH_CHOICES
+                .iter()
+                .position(|r| *r == s.refresh_secs)
+                .unwrap_or(0),
+        );
+        if self.show_local.is_active() != s.show_local {
+            self.show_local.set_active(s.show_local);
+        }
+        if self.keep_history.is_active() != s.keep_history {
+            self.keep_history.set_active(s.keep_history);
+        }
+        self.sync_agents(&m.agents, s.agent);
+        for (e, v) in [
+            (&self.endpoint_url, &s.endpoint_url),
+            (&self.endpoint_model, &s.endpoint_model),
+        ] {
+            if !e.has_focus() && e.text().as_str() != v {
+                e.set_text(v);
+            }
+        }
+        self.language.show(
+            Language::ALL
+                .iter()
+                .position(|l| *l == s.answer_language)
+                .unwrap_or(0),
+        );
+        self.syncing.set(false);
+    }
+
+    /// Rebuild the agent list when the agents changed, and select the
+    /// choice in force.
+    fn sync_agents(&self, agents: &[AgentInfo], choice: AgentChoice) {
+        if *self.agents_shown.borrow() != agents || self.agents.first_child().is_none() {
+            self.agents_shown.replace(agents.to_vec());
+            while let Some(c) = self.agents.first_child() {
+                self.agents.remove(&c);
+            }
+            let mut rows = vec![AgentChoice::Auto];
+            let auto = agents.iter().find(|a| a.in_use).map(|a| a.name.as_str());
+            self.agents.append(&agent_row(
+                "Auto",
+                &match (choice, auto) {
+                    (AgentChoice::Auto, Some(n)) => {
+                        format!("Follows the Omarchy default agent; now {n}.")
+                    }
+                    _ => "Follows the Omarchy default agent.".into(),
+                },
+                false,
+                true,
+            ));
+            for a in agents {
+                let how = if a.inline {
+                    "Answers in this window."
+                } else {
+                    "Opens in a terminal."
+                };
+                let line = match (&a.unavailable_reason, a.available) {
+                    (Some(r), false) => r.clone(),
+                    (None, false) => "Not available.".into(),
+                    (Some(r), true) if !a.inline => format!("{how} {r}"),
+                    _ => how.into(),
+                };
+                self.agents
+                    .append(&agent_row(&a.name, &line, a.in_use, a.available));
+                rows.push(AgentChoice::Use(a.id));
+            }
+            self.agents.append(&agent_row(
+                "Off",
+                "No second opinion: the Ask rows disappear.",
+                false,
+                true,
+            ));
+            rows.push(AgentChoice::Off);
+            self.agent_rows.replace(rows);
+        }
+        let i = self
+            .agent_rows
+            .borrow()
+            .iter()
+            .position(|c| *c == choice)
+            .unwrap_or(0);
+        if let Some(r) = self.agents.row_at_index(i as i32)
+            && self.agents.selected_row().as_ref() != Some(&r)
+        {
+            self.agents.select_row(Some(&r));
+        }
+    }
+
+    pub fn open(&self) {
+        self.root.set_visible(true);
+        self.scroll.vadjustment().set_value(0.0);
+        self.opacity.grab_focus();
+    }
+
+    /// Bring the agent list into view, focused on the choice in force.
+    pub fn show_agents(&self) {
+        if let Some(r) = self.agents.selected_row() {
+            r.grab_focus();
+        }
+        // After the sheet is laid out, so the list has a place to scroll to.
+        let (scroll, agents) = (self.scroll.clone(), self.agents.clone());
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            if let Some(child) = scroll.child()
+                && let Some(p) = agents.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
+            {
+                scroll.vadjustment().set_value(p.y() as f64 - 80.0);
+            }
+        });
+    }
+
+    pub fn close(&self) {
+        self.root.set_visible(false);
+    }
+
+    /// The sheet's height: the window's, less a margin.
+    pub fn fit(&self, window_h: i32) {
+        self.scroll
+            .set_max_content_height((window_h - 64 - 80).max(200));
+    }
+}
+
+/// Every known setting of `s`, to put them back one by one.
+fn every(s: &Settings) -> Vec<Setting> {
+    vec![
+        Setting::BackgroundOpacity(s.background_opacity),
+        Setting::Motion(s.motion),
+        Setting::RefreshSecs(s.refresh_secs),
+        Setting::ShowLocal(s.show_local),
+        Setting::KeepHistory(s.keep_history),
+        Setting::Agent(s.agent),
+        Setting::EndpointUrl(s.endpoint_url.clone()),
+        Setting::EndpointModel(s.endpoint_model.clone()),
+        Setting::AnswerLanguage(s.answer_language),
+    ]
+}

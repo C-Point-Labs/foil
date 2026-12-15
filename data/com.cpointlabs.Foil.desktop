@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Foil
+Comment=Security at a glance: virus scan, network monitor and AI second opinion
+Exec=foil
+Icon=com.cpointlabs.Foil
+Terminal=false
+Categories=System;Security;GTK;
+Keywords=antivirus;clamav;security;network;ports;firewall;
+StartupWMClass=com.cpointlabs.Foil

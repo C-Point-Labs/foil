@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# A contact sheet of Foil's window: every width × every state, offscreen.
+#
+#   bin/shots OUTDIR [--live] [--widths "800 1100 …"] [--states "overview …"]
+#                    [--theme DIR] [--extra-at WIDTH]
+#   bin/shots OUTDIR --icons
+#
+# States: overview, selected, review, opinion (a second opinion streaming
+# in; "claude" is the old name), scan, threat, settings (the settings sheet
+# open), protect / confirm / changes (a port's protective rows, the page
+# that asks before a block, the overview listing what Foil changed; not
+# in the default set), agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
+# backdrop), translucent (the window at 80 % over that backdrop). At one
+# width (--extra-at, default 1440) also: keyboard focus stepping through the
+# page and the sheet (f-page-N, f-sheet-N), Alt held (alt), one program
+# picked in the legend (highlight; HL_PROGRAM, default firefox), second
+# opinions off (agent-off: no Ask rows) and an agent that answers in a
+# terminal (agent-terminal).
+# --theme DIR renders with that Omarchy theme (a folder with colors.toml)
+# instead of the one in use. --themes "DIR DIR …" renders the overview once
+# per theme instead of the states, into one grid per width; "current" is
+# the theme in use. --icons draws only the icon sheet: every icon at 1x
+# and 1.6x on dark and on light (icons.png, and icons-3x.png enlarged).
+#
+# Each cell is the real window at its real size, overlays included, taken by
+# Foil itself (the `window:` step of FOIL_DEMO_PICK) while it runs on a
+# private Broadway display that a headless Chromium keeps drawing. Nothing
+# touches a running Foil or ~/.config/foil: config and state go to a
+# temporary folder, and the display listens on 127.0.0.1 only.
+#
+# Default data is the demo model; --live uses this machine's data. With
+# --live, "opinion" is not run (it would send a real question) and "threat"
+# shows whatever this machine has.
+#
+# Needs: gtk4-broadwayd, chromium, ImageMagick (magick).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+out=${1:?usage: bin/shots OUTDIR [--live] [--widths "800 1100"]}
+shift
+live=0
+widths="800 1100 1250 1440 1760 2000"
+states="overview selected review opinion scan threat settings agents opacity translucent"
+extra_at=1440
+extra="highlight agent-off agent-terminal f-page-1 f-page-2 f-page-3 f-sheet-0 f-sheet-2 f-sheet-4 f-sheet-6 f-sheet-9 f-sheet-13 alt"
+theme=""
+themes=""
+icons=0
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --live) live=1 ;;
+    --icons) icons=1 ;;
+    --widths) widths=$2; shift ;;
+    --states) states=$2; extra=""; shift ;;
+    --extra-at) extra_at=$2; shift ;;
+    --themes) themes=$2; shift ;;
+    --theme) theme=$(cd "$2" && pwd); [[ -f $theme/colors.toml ]] || { echo "no colors.toml in $2" >&2; exit 2; }; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [[ $icons == 1 ]]; then
+  mkdir -p "$out"
+  out=$(cd "$out" && pwd)
+  FOIL_ICON_SHEET="$out/icons.png" cargo test --quiet icon_sheet -- --ignored >/dev/null
+  magick "$out/icons.png" -filter point -resize 300% "$out/icons-3x.png"
+  echo "$out/icons.png"
+  exit 0
+fi
+for t in gtk4-broadwayd chromium magick; do
+  command -v "$t" >/dev/null || { echo "bin/shots needs $t" >&2; exit 1; }
+done
+cargo build --quiet
+bin=${FOIL_BIN:-$PWD/target/debug/foil}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+tmp=$(mktemp -d)
+pids=()
+cleanup() {
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# A free Broadway display (its port is 8080 + n).
+disp=""
+for n in $(seq 90 120); do
+  if ! (exec 3<>"/dev/tcp/127.0.0.1/$((8080 + n))") 2>/dev/null; then disp=$n; break; fi
+done
+[[ -n $disp ]] || { echo "no free display" >&2; exit 1; }
+
+height_for() {
+  case $1 in
+    800) echo 900 ;; 1100|1250) echo 800 ;; 1440) echo 900 ;; 1760) echo 1000 ;; *) echo 1100 ;;
+  esac
+}
+
+# The steps for one state; the window is taken, then Foil quits.
+steps_for() {
+  local state=$1 png=$2 settle="wait:2500"
+  case $state in
+    overview|overview@*|threat) echo "$settle;window:$png;quit" ;;
+    selected) echo "$settle;tab;enter;wait:900;window:$png;quit" ;;
+    review) echo "$settle;r;wait:900;window:$png;quit" ;;
+    opinion|claude) echo "$settle;r;wait:600;a;wait:4000;window:$png;quit" ;;
+    agents) echo "$settle;prefs;prefs-agents;wait:600;window:$png;quit" ;;
+    agent-off) echo "$settle;agent:off;r;wait:900;window:$png;quit" ;;
+    agent-terminal) echo "$settle;agent:omarchy;r;wait:600;a;wait:1500;window:$png;quit" ;;
+    # Stop the scan again before quitting.
+    scan) echo "$settle;space;wait:1800;window:$png;space;wait:500;quit" ;;
+    settings) echo "$settle;prefs;wait:600;window:$png;quit" ;;
+    opacity) echo "$settle;opacity:85;prefs;wait:600;window:$png;quit" ;;
+    translucent) echo "$settle;opacity:80;wait:600;window:$png;quit" ;;
+    # Protective actions: a port's page with its rows, the page that asks
+    # before a block, and the overview after a port and a place were blocked.
+    protect) echo "$settle;port:tcp/5432/postgres;wait:900;window:$png;quit" ;;
+    confirm) echo "$settle;port:tcp/5432/postgres;wait:500;c;wait:900;window:$png;quit" ;;
+    changes) echo "$settle;port:tcp/5432/postgres;wait:500;c;wait:600;y;wait:900;place:São Paulo, BR;wait:500;b;wait:600;y;wait:900;verdict;wait:900;window:$png;quit" ;;
+    alt) echo "$settle;alt;wait:600;window:$png;quit" ;;
+    # The busiest program picked in the legend.
+    highlight) echo "$settle;hl:${HL_PROGRAM:-firefox};wait:600;window:$png;quit" ;;
+    f-page-*|f-sheet-*)
+      local n=${state##*-} s="$settle"
+      [[ $state == f-sheet-* ]] && s="$s;prefs;wait:400"
+      for _ in $(seq 1 "$n"); do s="$s;gtab;wait:120"; done
+      echo "$s;wait:400;window:$png;quit" ;;
+  esac
+}
+
+# A grey cell saying why a state was not taken.
+placeholder() {
+  magick -size "$2x$3" xc:'#3a3a3a' -fill '#dddddd' -pointsize 28 -gravity center \
+    -font "$(fc-match -f '%{file}' sans)" \
+    -annotate 0 "$4" "$1"
+}
+
+fails=0
+for w in $widths; do
+  h=$(height_for "$w")
+  # The display, and a browser that keeps it drawing at a size that holds
+  # the whole window (Broadway clamps windows to the browser's viewport).
+  gtk4-broadwayd --address 127.0.0.1 ":$disp" >/dev/null 2>&1 &
+  bpid=$!; pids+=("$bpid")
+  sleep 0.5
+  chromium --headless=new --disable-gpu --hide-scrollbars --no-first-run \
+    --user-data-dir="$tmp/chrome-$w" --window-size=$((w + 60)),$((h + 140)) \
+    "http://127.0.0.1:$((8080 + disp))/" >/dev/null 2>&1 &
+  cpid=$!; pids+=("$cpid")
+  sleep 5
+  cells=()
+  all=$states
+  [[ $w == "$extra_at" ]] && all="$all $extra"
+  if [[ -n $themes ]]; then
+    all=""
+    for d in $themes; do all="$all overview@$(basename "$d")"; done
+  fi
+  for state in $all; do
+    png="$out/w$w-$state.png"
+    cell_theme=$theme
+    if [[ $state == overview@* ]]; then
+      name=${state#overview@}
+      cell_theme=""
+      for d in $themes; do
+        [[ $(basename "$d") == "$name" && $d != current ]] && cell_theme=$(cd "$d" && pwd)
+      done
+    fi
+    rm -f "$png"
+    if [[ $live == 1 && $state =~ ^(opinion|claude|agent-terminal)$ ]]; then
+      placeholder "$png" "$w" "$h" "$state: not run with --live (it would ask a real agent)"
+      cells+=("$png"); continue
+    fi
+    # A blank picture (taken between frames) gets one more try.
+    for attempt in 1 2; do
+      rm -rf "$tmp/cfg" "$tmp/state"; mkdir -p "$tmp/cfg" "$tmp/state"
+      demo=1
+      [[ $state == threat ]] && demo=threat
+      (
+        [[ $live == 1 ]] && unset FOIL_DEMO || export FOIL_DEMO=$demo
+        [[ -n $cell_theme ]] && export FOIL_THEME_DIR=$cell_theme
+        [[ $state == opacity || $state == translucent ]] && export FOIL_SHOT_BACKDROP=1
+        exec env FOIL_STANDALONE=1 GDK_DEBUG=no-portals GDK_BACKEND=broadway \
+          BROADWAY_DISPLAY=":$disp" FOIL_CONFIG_DIR="$tmp/cfg" FOIL_STATE_DIR="$tmp/state" \
+          FOIL_STILL=1 FOIL_WINDOW_SIZE="${w}x${h}" \
+          FOIL_DEMO_PICK="$(steps_for "$state" "$png")" "$bin"
+      ) >"$tmp/foil.log" 2>&1 &
+      fpid=$!
+      for _ in $(seq 1 60); do kill -0 "$fpid" 2>/dev/null || break; sleep 0.5; done
+      kill "$fpid" 2>/dev/null || true
+      wait "$fpid" 2>/dev/null || true
+      [[ -s $png ]] && [[ $(magick "$png" -format '%[fx:standard_deviation>0.01]' info:) == 1 ]] && break
+      if [[ $attempt == 1 ]]; then echo "w$w $state: blank picture, trying again" >&2; fi
+    done
+    if [[ ! -s $png ]]; then
+      echo "w$w $state: no picture (log: $(tail -n 3 "$tmp/foil.log" | tr '\n' ' '))" >&2
+      placeholder "$png" "$w" "$h" "$state: no picture"
+      fails=$((fails + 1))
+    else
+      if [[ $(magick "$png" -format '%[fx:standard_deviation>0.01]' info:) != 1 ]]; then
+        echo "w$w $state: picture still blank" >&2
+        fails=$((fails + 1))
+      fi
+      size=$(magick identify -format '%wx%h' "$png")
+      if [[ $size != "${w}x${h}" ]]; then
+        echo "w$w $state: window was $size, not ${w}x${h}" >&2
+        fails=$((fails + 1))
+      fi
+    fi
+    cells+=("$png")
+  done
+  kill "$cpid" "$bpid" 2>/dev/null || true
+  wait "$cpid" "$bpid" 2>/dev/null || true
+  # One labelled grid per width.
+  labelled=()
+  for c in "${cells[@]}"; do labelled+=(-label "$(basename "$c" .png)" "$c"); done
+  grid="$out/grid-w$w.png"
+  [[ -n $themes ]] && grid="$out/grid-themes-w$w.png"
+  magick montage "${labelled[@]}" -tile 2x -geometry "$((w > 1200 ? 1200 : w))x+12+12" \
+    -pointsize 20 -background '#cccccc' "$grid"
+  echo "$grid"
+done
+exit $((fails > 0))

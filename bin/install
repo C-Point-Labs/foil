@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Install Foil for the current user: binary, launcher, icon, and the small
+# helper that lets Foil block things in the firewall. Foil itself never runs
+# as root; only putting the helper in place asks for your password (sudo),
+# once. Decline it and Foil sets the helper up from its window the first time
+# you block something. --no-helper skips it; --remove-helper takes it away
+# again, with every block Foil added.
+# Safe to run again. --no-build installs only the launcher entry and icon.
+# --geoip also downloads DB-IP's free city database (CC BY 4.0, ~125 MB) so
+# Foil can show where connections go; run it again monthly to refresh.
+# Lookups stay offline: Foil never sends addresses anywhere.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+app=com.cpointlabs.Foil
+bin_dir="$HOME/.local/bin"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+icons="$data_home/icons/hicolor"
+apps="$data_home/applications"
+
+helper_staged="$data_home/foil/foil-helper"
+helper_installed=/usr/local/lib/foil/foil-helper
+
+build=1 geoip=0 helper=1
+for arg in "$@"; do
+  case $arg in
+    --no-build) build=0 ;;
+    --geoip) geoip=1 ;;
+    --no-helper) helper=0 ;;
+    --remove-helper)
+      if [[ -x $helper_installed ]]; then
+        sudo "$helper_installed" uninstall
+        echo "Removed Foil's helper and every block Foil added to the firewall."
+      else
+        echo "Foil's helper is not installed."
+      fi
+      exit 0 ;;
+    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--remove-helper]" >&2; exit 2 ;;
+  esac
+done
+
+# DB-IP "IP to City Lite" in MMDB format. The download page names the current
+# monthly file and its SHA-1 (of the unpacked .mmdb); both are checked.
+install_geoip() {
+  local page url sha1 dir tmp
+  local fetch=(curl --proto '=https' --tlsv1.2 -fsSL)
+  page=$("${fetch[@]}" https://db-ip.com/db/download/ip-to-city-lite)
+  url=$(grep -oE 'https://download\.db-ip\.com/free/dbip-city-lite-[0-9]{4}-[0-9]{2}\.mmdb\.gz' <<<"$page" | head -1)
+  sha1=$(tr -d '\n' <<<"$page" | grep -oE '<dd>MMDB</dd>.*' | grep -oE 'SHA1SUM</dt>[[:space:]]*<dd[^>]*>[0-9a-f]{40}' | grep -oE '[0-9a-f]{40}$' | head -1)
+  if [[ -z $url || -z $sha1 ]]; then
+    echo "Could not find the current DB-IP download on db-ip.com; nothing changed." >&2
+    return 1
+  fi
+  dir="$data_home/foil"
+  install -dm700 "$dir"
+  tmp=$(mktemp -d "$dir/.geoip.XXXXXX")
+  echo "Downloading $url"
+  "${fetch[@]}" -o "$tmp/db.mmdb.gz" "$url"
+  gzip -dc "$tmp/db.mmdb.gz" >"$tmp/db.mmdb"
+  if [[ $(sha1sum "$tmp/db.mmdb" | cut -d' ' -f1) != "$sha1" ]]; then
+    rm -rf "$tmp"
+    echo "Checksum mismatch for $url; nothing changed." >&2
+    return 1
+  fi
+  chmod 644 "$tmp/db.mmdb"
+  # Rename, never overwrite in place: a running Foil maps the old file.
+  mv -f "$tmp/db.mmdb" "$dir/dbip-city-lite.mmdb"
+  rm -rf "$tmp"
+  echo "Installed the DB-IP city database ($(du -h "$dir/dbip-city-lite.mmdb" | cut -f1), checksum verified)."
+  echo "IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0."
+}
+
+if ((geoip)); then
+  install_geoip
+fi
+
+if ((build)); then
+  cargo build --release --quiet
+  install -Dm755 target/release/foil "$bin_dir/foil"
+
+  # The helper: a copy Foil can set up from its window, and (with your
+  # password) the root-owned one the firewall changes go through.
+  (cd helper && cargo build --release --quiet)
+  install -dm700 "$data_home/foil"
+  install -m755 helper/target/release/foil-helper "$helper_staged.new"
+  mv -f "$helper_staged.new" "$helper_staged"
+  if ((helper)) && ! cmp -s "$helper_staged" "$helper_installed"; then
+    echo "Foil's firewall helper needs your password once (it is the only part that runs as root):"
+    if sudo "$helper_staged" install; then
+      echo "Installed Foil's firewall helper."
+    else
+      echo "Skipped. Foil will ask for it in its window the first time you block something."
+    fi
+  fi
+fi
+
+# Icon first: a new desktop entry makes launchers rescan icons.
+icon="$icons/scalable/apps/$app.svg"
+# On Omarchy the Papercraft icon set draws app icons in the theme's colors.
+# Give it Foil's template and step aside, so it links its own drawing here.
+if command -v omarchy-theme-set-icons >/dev/null; then
+  install -Dm644 "data/$app.svg.tpl" "$HOME/.config/omarchy/icons/papercraft/$app.svg.tpl"
+  [[ -L $icon ]] || rm -f "$icon"
+  omarchy-theme-set-icons || true
+fi
+# Anywhere else, or under an icon set that draws nothing: the plain icon.
+[[ -e $icon ]] || install -Dm644 "data/$app.svg" "$icon"
+touch "$icons"
+gtk-update-icon-cache -qtf "$icons" 2>/dev/null || true
+
+# Absolute Exec, so the entry works whatever PATH the launcher has.
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+sed "s|^Exec=foil|Exec=$bin_dir/foil|" "data/$app.desktop" >"$tmp"
+install -Dm644 "$tmp" "$apps/$app.desktop"
+update-desktop-database -q "$apps" 2>/dev/null || true
+
+echo "Installed Foil: launch it from the app launcher ($bin_dir/foil)"
