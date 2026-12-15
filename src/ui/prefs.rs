@@ -86,6 +86,7 @@ pub struct Prefs {
     refresh: Seg,
     show_local: gtk::Switch,
     keep_history: gtk::Switch,
+    notifications: gtk::Switch,
     agents: gtk::ListBox,
     /// The choice each row of `agents` stands for, in order.
     agent_rows: RefCell<Vec<AgentChoice>>,
@@ -203,6 +204,33 @@ fn section(title: &str) -> gtk::Label {
     let l = text(title, &["foil-h2", "foil-sec"]);
     l.set_accessible_role(gtk::AccessibleRole::Heading);
     l
+}
+
+/// "About Foil": the sheet gives way to the About dialog.
+fn about_row(app: Weak<App>) -> gtk::Button {
+    let row = gtk::Button::new();
+    row.add_css_class("foil-row");
+    row.add_css_class("foil-act");
+    row.add_css_class("foil-set");
+    row.set_focus_on_click(false);
+    row.set_cursor_from_name(Some("pointer"));
+    let inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    inner.append(&text("About Foil", &["foil-strong"]));
+    inner.append(&text(
+        &format!(
+            "Version {}, and the data and programs Foil uses.",
+            env!("CARGO_PKG_VERSION")
+        ),
+        &["foil-muted", "foil-small"],
+    ));
+    row.set_child(Some(&inner));
+    row.connect_clicked(move |_| {
+        if let Some(app) = app.upgrade() {
+            app.close_prefs();
+            app.about();
+        }
+    });
+    row
 }
 
 /// What a confirmed action did, and how to take it back, if it can be.
@@ -569,6 +597,22 @@ impl Prefs {
             false,
         ));
 
+        // Notifications.
+        body.append(&section("Notifications"));
+        let notifications = gtk::Switch::new();
+        notifications.update_property(&[gtk::accessible::Property::Label("Notifications")]);
+        {
+            let send = send.clone();
+            notifications
+                .connect_active_notify(move |s| send(Setting::Notifications(s.is_active())));
+        }
+        body.append(&setting(
+            "Notifications",
+            "When a scan ends or finds a threat while Foil's window is not in front, say so on the desktop. Clicking one opens Foil on that page.",
+            &notifications,
+            true,
+        ));
+
         // Scan.
         body.append(&section("Scan"));
         body.append(&action_row(
@@ -618,6 +662,10 @@ impl Prefs {
             },
         ));
 
+        // About, last.
+        body.append(&section("About"));
+        body.append(&about_row(Rc::downgrade(app)));
+
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_propagate_natural_height(true);
@@ -665,6 +713,7 @@ impl Prefs {
             refresh,
             show_local,
             keep_history,
+            notifications,
             agents,
             agent_rows: RefCell::new(Vec::new()),
             agents_shown: RefCell::new(Vec::new()),
@@ -701,6 +750,9 @@ impl Prefs {
         }
         if self.keep_history.is_active() != s.keep_history {
             self.keep_history.set_active(s.keep_history);
+        }
+        if self.notifications.is_active() != s.notifications {
+            self.notifications.set_active(s.notifications);
         }
         self.sync_agents(&m.agents, s.agent);
         for (e, v) in [
@@ -831,5 +883,6 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::EndpointUrl(s.endpoint_url.clone()),
         Setting::EndpointModel(s.endpoint_model.clone()),
         Setting::AnswerLanguage(s.answer_language),
+        Setting::Notifications(s.notifications),
     ]
 }

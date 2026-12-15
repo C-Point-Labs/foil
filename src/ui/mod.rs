@@ -14,6 +14,7 @@ mod globe;
 mod glyph;
 mod inspector;
 mod labels;
+mod notify;
 mod prefs;
 mod search;
 use glyph::Glyph;
@@ -133,6 +134,9 @@ pub struct App {
     layout_key: RefCell<String>,
     /// A scan was running at the last model: its end gets a notice.
     scan_was_running: Cell<bool>,
+    /// The open threats last seen, to tell a new one (`notify::new_threats`);
+    /// `None` until the first model is in.
+    known_threats: RefCell<Option<Vec<String>>>,
     /// The user stopped the scan (its end says so, not "finished").
     scan_stopped: Cell<bool>,
     /// The scan action failed with this sentence.
@@ -224,14 +228,16 @@ struct Widgets {
     tools: gtk::Box,
 }
 
+/// A test window (offscreen, or the smoke run): it must not hand itself to
+/// a Foil the owner has open, nor notify on their desktop.
+fn standalone() -> bool {
+    std::env::var_os("FOIL_SMOKE_MS").is_some() || std::env::var_os("FOIL_STANDALONE").is_some()
+}
+
 pub fn run() -> glib::ExitCode {
-    // A test window (offscreen, or the smoke run) must not hand itself to a
-    // Foil the owner has open.
-    let standalone = std::env::var_os("FOIL_SMOKE_MS").is_some()
-        || std::env::var_os("FOIL_STANDALONE").is_some();
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(if standalone {
+        .flags(if standalone() {
             gio::ApplicationFlags::NON_UNIQUE
         } else {
             gio::ApplicationFlags::empty()
@@ -243,6 +249,7 @@ pub fn run() -> glib::ExitCode {
             return;
         }
         let app = build(gapp);
+        notifications(gapp, &app);
         let w = app.w.borrow().as_ref().map(|w| w.window.clone());
         if let Some(window) = w {
             let keep = RefCell::new(Some(app.clone()));
@@ -255,6 +262,50 @@ pub fn run() -> glib::ExitCode {
         }
     });
     app.run_with_args::<&str>(&[])
+}
+
+/// What Foil is, in one line, for the About dialog.
+const ABOUT: &str = "Security at a glance: a virus scan of your folders, who your computer talks to, and what is open to the network.";
+
+/// The data and programs Foil builds on, with their terms, for the About
+/// dialog. DB-IP's licence requires the attribution.
+const ABOUT_CREDITS: [(&str, &str); 3] = [
+    (
+        "Locations: DB-IP",
+        "Places on the globe come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
+    ),
+    (
+        "Coastlines: Natural Earth",
+        "The globe's land comes from Natural Earth's 1:110m land, in the public domain. <a href=\"https://www.naturalearthdata.com\">naturalearthdata.com</a>",
+    ),
+    (
+        "Virus scanner: ClamAV",
+        "Foil scans with ClamAV, an open source scanner installed on its own, under the GNU General Public License, version 2. <a href=\"https://www.clamav.net\">clamav.net</a>",
+    ),
+];
+
+/// What a notification does when clicked (`app.show`, with the page as a
+/// target string), and its withdrawal once the window is in front again.
+fn notifications(gapp: &adw::Application, app: &Rc<App>) {
+    glib::set_application_name("Foil");
+    let show = gio::SimpleAction::new("show", Some(glib::VariantTy::STRING));
+    let weak = Rc::downgrade(app);
+    show.connect_activate(move |_, v| {
+        if let Some(app) = weak.upgrade() {
+            let uri = v.and_then(|v| v.get::<String>()).unwrap_or_default();
+            app.show_from_notification(&uri);
+        }
+    });
+    gapp.add_action(&show);
+    let Some(window) = app.w.borrow().as_ref().map(|w| w.window.clone()) else {
+        return;
+    };
+    let g = gapp.clone();
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() {
+            g.withdraw_notification(notify::ID);
+        }
+    });
 }
 
 /// Motion follows `gtk-enable-animations`; `FOIL_STILL=1` turns it off too
@@ -1038,6 +1089,7 @@ impl App {
         if let Some(next) = next {
             self.sel.replace(next);
         }
+        self.new_threats();
         self.scan_ended();
         // How many labels there are decides how tall the drawings are:
         // measure again only when that changed.
@@ -1066,7 +1118,8 @@ impl App {
         }
         // Added folders have now been looked at.
         self.unscanned.borrow_mut().clear();
-        let text = if self.scan_stopped.replace(false) {
+        let stopped = self.scan_stopped.replace(false);
+        let text = if stopped {
             "Scan stopped. What was checked so far stays checked.".to_string()
         } else if let Some(e) = self.scan_error.borrow().clone() {
             format!("The scan did not finish: {e}")
@@ -1076,6 +1129,107 @@ impl App {
         let bad = self.scan_error.borrow().is_some()
             || !disc::open_threats(&self.model.borrow()).is_empty();
         self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
+        // A scan stopped on purpose needs no word on the desktop.
+        if !stopped {
+            let note = match self.scan_error.borrow().clone() {
+                Some(e) => notify::scan_failed(&e),
+                None => notify::scan_finished(&self.model.borrow()),
+            };
+            self.notify(note);
+        }
+    }
+
+    /// A threat found during a scan, while the window is not in front: say
+    /// so on the desktop at once rather than when the scan ends.
+    fn new_threats(&self) {
+        let m = self.model.borrow();
+        let now = notify::threat_paths(&m);
+        let before = self.known_threats.replace(Some(now));
+        let running = matches!(m.scan, ScanState::Running { .. });
+        if let Some(before) = before
+            && running
+            && let Some(note) = notify::new_threats(&before, &m)
+        {
+            drop(m);
+            self.notify(note);
+        }
+    }
+
+    /// The person is looking at Foil: its window is in front and drawn.
+    fn looking(&self) -> bool {
+        self.w.borrow().as_ref().is_some_and(|w| {
+            w.window.is_active() && w.window.is_visible() && !w.window.is_suspended()
+        })
+    }
+
+    /// Tell the desktop, when the settings allow it and the person is not
+    /// looking at the window already. Never from the demo or a test window:
+    /// those must not reach the desktop of the person running them.
+    fn notify(&self, note: notify::Note) {
+        let enabled = self.model.borrow().settings.notifications;
+        if self.demo || standalone() || !notify::should_notify(enabled, self.looking()) {
+            return;
+        }
+        let Some(gapp) = self
+            .w
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.window.application())
+        else {
+            return;
+        };
+        let n = gio::Notification::new(&note.title);
+        n.set_body(Some(&note.body));
+        n.set_icon(&gio::ThemedIcon::new(APP_ID));
+        n.set_priority(if note.urgent {
+            gio::NotificationPriority::High
+        } else {
+            gio::NotificationPriority::Normal
+        });
+        let uri = note.target.as_ref().map(target_uri).unwrap_or_default();
+        n.set_default_action_and_target_value("app.show", Some(&uri.to_variant()));
+        gapp.send_notification(Some(notify::ID), &n);
+    }
+
+    /// The About dialog: name, version, what Foil is, and the data and
+    /// programs it builds on, with their terms. No issue link: Foil's
+    /// repository is not public.
+    pub fn about(&self) {
+        let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
+            return;
+        };
+        let d = adw::AboutDialog::new();
+        d.set_application_name("Foil");
+        d.set_application_icon(APP_ID);
+        d.set_version(env!("CARGO_PKG_VERSION"));
+        d.set_developer_name("C-Point Labs");
+        d.set_comments(ABOUT);
+        for (title, text) in ABOUT_CREDITS {
+            d.add_legal_section(title, None, gtk::License::Custom, Some(text));
+        }
+        d.add_link("DB-IP", "https://db-ip.com");
+        d.add_link("Natural Earth", "https://www.naturalearthdata.com");
+        d.add_link("ClamAV", "https://www.clamav.net");
+        d.present(Some(&window));
+    }
+
+    /// A notification was clicked: the window in front, on its page.
+    fn show_from_notification(&self, uri: &str) {
+        let target = (!uri.is_empty())
+            .then(|| parse_target(uri, &self.model.borrow()))
+            .flatten();
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.window.present();
+        }
+        self.asked.replace(None);
+        self.triage.replace(None);
+        match target {
+            Some(t) => {
+                self.picked_at.set(now_us());
+                self.select(Some(t));
+            }
+            None => self.open_overview(),
+        }
     }
 
     /// Re-read the live model off the main thread. One read at a time; a
@@ -2540,6 +2694,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         applied_seq: Cell::new(0),
         layout_key: RefCell::new(String::new()),
         scan_was_running: Cell::new(false),
+        known_threats: RefCell::new(None),
         scan_stopped: Cell::new(false),
         scan_error: RefCell::new(None),
         look: RefCell::new((None, None)),
@@ -3119,9 +3274,21 @@ fn page_shot(app: &App, path: &str) {
 fn window_shot(app: &App, path: &str) {
     let w = app.w.borrow();
     let Some(w) = w.as_ref() else { return };
-    let Some(content) = w.window.content() else {
+    let Some(mut content) = w.window.content() else {
         return;
     };
+    // A dialog over the window (About) is drawn beside the content, not in
+    // it: take what holds both.
+    if let Some(d) = w.window.visible_dialog() {
+        let mut up = d.parent();
+        while let Some(p) = up {
+            if content.is_ancestor(&p) {
+                content = p;
+                break;
+            }
+            up = p.parent();
+        }
+    }
     let (pw, ph) = (content.width() as f32, content.height() as f32);
     let paint = gtk::WidgetPaintable::new(Some(&content));
     let snap = gtk::Snapshot::new();
@@ -3205,6 +3372,7 @@ fn demo_step(app: &Rc<App>, step: &str) {
             "places" => app.run(Cmd::OpenPlaces),
             "quarantine-fold" => app.run(Cmd::ToggleQuarantine),
             "search" => app.open_search(),
+            "about" => app.about(),
             "folders-fold" => app.run(Cmd::ToggleFolders),
             "p" | "Delete" => {
                 app.key_action(step);
@@ -3651,6 +3819,10 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         if state.intersects(gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
         }
+        // A dialog over the window (About) has every key, Esc included.
+        if win.visible_dialog().is_some() {
+            return glib::Propagation::Proceed;
+        }
         let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
         let cmd = key_cmd(key, ctrl, shift);
@@ -3933,6 +4105,7 @@ fn poll(app: &Rc<App>) {
     let weak = Rc::downgrade(app);
     let tick = Rc::new(Cell::new(0u32));
     let seen = Rc::new(Cell::new(model::revision()));
+    let pending = Rc::new(Cell::new(false));
     glib::timeout_add_local(Duration::from_millis(150), move || {
         let Some(app) = weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -3954,6 +4127,16 @@ fn poll(app: &Rc<App>) {
         if shown && (changed || (running || asking) && n.is_multiple_of(2) || n.is_multiple_of(13))
         {
             app.reload();
+            pending.set(false);
+        } else if !shown {
+            // Hidden: still follow the data layer, so a scan that ends or
+            // finds something can be told on the desktop; about once a
+            // second after a change, else every half minute.
+            pending.set(pending.get() || changed);
+            if pending.get() && n.is_multiple_of(7) || n.is_multiple_of(200) {
+                app.reload();
+                pending.set(false);
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -4189,5 +4372,51 @@ mod key_tests {
         let first = timeline::scan_time(m.now, &m.timeline.scans[0]);
         assert_eq!(parse_target("scan:0", &m), Some(Target::Scan(first)));
         assert_eq!(parse_target("scan:99", &m), None);
+    }
+
+    #[test]
+    fn a_notification_opens_the_page_it_names() {
+        let m = demo::model("threat");
+        let id = m.quarantine[0].id.clone();
+        for t in [
+            Target::Folder("/home/demo/Downloads/installers".into()),
+            Target::Quarantined(id),
+            Target::Port("tcp/5432/postgres".into()),
+        ] {
+            assert_eq!(parse_target(&target_uri(&t), &m), Some(t));
+        }
+        let note = notify::scan_finished(&m);
+        let uri = target_uri(note.target.as_ref().unwrap());
+        assert_eq!(parse_target(&uri, &m), note.target);
+    }
+
+    #[test]
+    fn the_about_dialog_credits_what_foil_uses_and_names_db_ip() {
+        let titles: Vec<&str> = ABOUT_CREDITS.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            titles,
+            [
+                "Locations: DB-IP",
+                "Coastlines: Natural Earth",
+                "Virus scanner: ClamAV"
+            ]
+        );
+        assert!(
+            ABOUT_CREDITS[0]
+                .1
+                .contains("Creative Commons Attribution 4.0")
+        );
+        assert!(ABOUT_CREDITS[1].1.contains("public domain"));
+        // Valid markup: the dialog shows it as such (links are a label's
+        // own addition to Pango's markup).
+        for (_, text) in ABOUT_CREDITS {
+            let mut plain = text.replace("</a>", "");
+            while let Some(i) = plain.find("<a ") {
+                let end = i + plain[i..].find('>').unwrap();
+                plain.replace_range(i..=end, "");
+            }
+            assert!(gtk::pango::parse_markup(&plain, '\0').is_ok(), "{text}");
+        }
+        assert!(!ABOUT.contains("daemon") && ABOUT.len() < 140);
     }
 }
