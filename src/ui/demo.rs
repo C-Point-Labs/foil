@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(m.verdict.level, Level::Bad);
         assert_eq!(
             m.verdict.text,
-            "Action needed: No virus scanner is installed"
+            "Action needed: no virus scanner is installed"
         );
         assert!(kinds(&m).contains(&Kind::ScannerMissing));
         assert!(kinds(&model("signatures-old")).contains(&Kind::OldSignatures));

@@ -7,7 +7,7 @@
 use super::Target;
 use super::disc::open_threats;
 use crate::model::Model;
-use crate::status::{Check, Kind, Level};
+use crate::status::{Check, Kind, Level, in_sentence};
 
 /// One program on one port, over one or more protocols.
 #[derive(Debug, Clone, PartialEq)]
@@ -349,9 +349,9 @@ pub fn verdict(m: &Model) -> Vec<Piece> {
             }
         } else if check.kind.fix().is_some() {
             // Its page says what is wrong and offers the fix.
-            out.push(Piece::Link(part.to_string(), Target::Check(check.kind)));
+            out.push(Piece::Link(in_sentence(part), Target::Check(check.kind)));
         } else {
-            out.push(Piece::Text(part.to_string()));
+            out.push(Piece::Text(in_sentence(part)));
         }
     }
     out
@@ -418,9 +418,9 @@ mod tests {
         use crate::status::Kind;
         let m = super::super::demo::model("scanner-missing");
         let p = verdict(&m);
-        assert_eq!(plain(&p), "Action needed: No virus scanner is installed");
+        assert_eq!(plain(&p), "Action needed: no virus scanner is installed");
         assert!(p.contains(&Piece::Link(
-            "No virus scanner is installed".into(),
+            "no virus scanner is installed".into(),
             Target::Check(Kind::ScannerMissing)
         )));
         // It is an item of its own, first in the review.
@@ -429,7 +429,7 @@ mod tests {
         let m = super::super::demo::model("firewall-off");
         let p = verdict(&m);
         assert!(p.contains(&Piece::Link(
-            "The firewall is off".into(),
+            "the firewall is off".into(),
             Target::Check(Kind::FirewallOff)
         )));
         assert!(

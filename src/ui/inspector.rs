@@ -242,8 +242,7 @@ pub struct Asked {
     pub busy: bool,
 }
 
-/// A row that only shows a fact and carries one button: the firewall being
-/// off, a block Foil added.
+/// A row that only shows a fact and carries one button: a block Foil added.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fixed {
     pub glyph: &'static str,
@@ -469,8 +468,6 @@ pub struct Overview {
     pub customised: bool,
     /// A scan runs now (no scan actions are offered then).
     pub scanning: bool,
-    /// Things that need attention and have no page of their own.
-    pub fixed: Vec<Fixed>,
     /// Every block Foil added to the firewall, each with "Remove".
     pub changes: Vec<Fixed>,
     /// Files in quarantine, under a collapsed "Quarantine (n)".
@@ -632,9 +629,6 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         // Its own row says so, with the fix.
         (None, _) => String::new(),
     };
-    // The firewall being off is a check row now (`check_row`), like every
-    // other check that counts against the verdict.
-    let fixed = Vec::new();
     let changes = m
         .protection
         .changes
@@ -649,7 +643,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
             copy: Some(block_words(c.target)),
         })
         .collect();
-    let (title, text) = if rows.is_empty() && fixed.is_empty() {
+    let (title, text) = if rows.is_empty() {
         (
             "Nothing needs you".to_string(),
             if super::text::counting(m) {
@@ -735,7 +729,6 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         places_open: folds.places,
         customised: m.folders_customised,
         scanning: matches!(m.scan, ScanState::Running { .. }),
-        fixed,
         changes,
         quarantine: m.quarantine.iter().map(|q| quarantine_item(m, q)).collect(),
         quarantine_open: folds.quarantine,
@@ -758,15 +751,6 @@ pub fn search_page(m: &Model, query: &str) -> Detail {
         rows,
         ..Default::default()
     }
-}
-
-/// Before the very first scan the overview says so, instead of "the rest
-/// checks out", and asks for it.
-pub fn invite_first_scan(m: &Model, o: &mut Overview) {
-    if !matches!(m.scan, ScanState::Never) || o.rows.is_empty() {
-        return;
-    }
-    o.text = "Your files have not been scanned yet: Scan now (Space) checks them for viruses. The rest is below.".into();
 }
 
 /// A quarantined file as a row: its name, what it was flagged as, when.
@@ -3166,11 +3150,23 @@ impl Inspector {
             }
             page.append(&rows);
         }
-        if !o.fixed.is_empty() {
+        // Optional, so quiet: under its own heading, never "Needs your
+        // attention".
+        if !o.setup.is_empty() {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
             rows.add_css_class("foil-rows");
-            for f in &o.fixed {
-                rows.append(&self.fixed_row(app, f));
+            let head = label("Set up", &["foil-muted", "foil-small"]);
+            head.set_margin_top(6);
+            head.set_margin_bottom(6);
+            head.set_margin_start(12);
+            head.set_tooltip_text(Some(
+                "Optional: Foil works without these. The verdict does not depend on them.",
+            ));
+            rows.append(&head);
+            for r in &o.setup {
+                let w = running_row(self.item_row(app, r, focus), o, &r.target);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
             }
             page.append(&rows);
         }
@@ -3201,26 +3197,6 @@ impl Inspector {
                         cmd: Cmd::Ask(Act_::UnblockAll),
                     },
                 ));
-            }
-            page.append(&rows);
-        }
-        // Optional, so quiet: under its own heading, never "Needs your
-        // attention".
-        if !o.setup.is_empty() {
-            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            rows.add_css_class("foil-rows");
-            let head = label("Set up", &["foil-muted", "foil-small"]);
-            head.set_margin_top(6);
-            head.set_margin_bottom(6);
-            head.set_margin_start(12);
-            head.set_tooltip_text(Some(
-                "Optional: Foil works without these. The verdict does not depend on them.",
-            ));
-            rows.append(&head);
-            for r in &o.setup {
-                let w = running_row(self.item_row(app, r, focus), o, &r.target);
-                rows_out.push((r.target.clone(), w.clone()));
-                rows.append(&w);
             }
             page.append(&rows);
         }
@@ -3297,6 +3273,25 @@ impl Inspector {
             }
         }
         page.append(&rows);
+        if !o.places.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            rows.append(&self.fold(
+                app,
+                &format!("Places ({})", o.places.len()),
+                o.places_open,
+                "Every place this computer is connected to now.",
+                Cmd::TogglePlaces,
+            ));
+            if o.places_open {
+                for r in &o.places {
+                    let w = self.item_row(app, r, focus);
+                    rows_out.push((r.target.clone(), w.clone()));
+                    rows.append(&w);
+                }
+            }
+            page.append(&rows);
+        }
         if !o.quarantine.is_empty() {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
             rows.add_css_class("foil-rows");
@@ -3325,28 +3320,9 @@ impl Inspector {
             }
             page.append(&rows);
         }
-        if !o.places.is_empty() {
-            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            rows.add_css_class("foil-rows");
-            rows.append(&self.fold(
-                app,
-                &format!("Places ({})", o.places.len()),
-                o.places_open,
-                "Every place this computer is connected to now.",
-                Cmd::TogglePlaces,
-            ));
-            if o.places_open {
-                for r in &o.places {
-                    let w = self.item_row(app, r, focus);
-                    rows_out.push((r.target.clone(), w.clone()));
-                    rows.append(&w);
-                }
-            }
-            page.append(&rows);
-        }
         // How to begin, only while there is nothing to pick from the list;
         // otherwise it is in the ? overlay.
-        if o.rows.is_empty() && o.fixed.is_empty() {
+        if o.rows.is_empty() {
             page.append(&para(
                 "Click a place on the globe, a slice of the disc or a moment on the timeline. Press ? for keys.",
                 &["foil-muted", "foil-small"],
@@ -3738,7 +3714,6 @@ mod tests {
         m.protection.firewall = Firewall::Missing;
         m.verdict = crate::model::verdict_of(&m);
         let o = overview(&m, Folds::default());
-        assert!(o.fixed.is_empty());
         assert!(
             o.rows
                 .iter()

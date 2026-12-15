@@ -221,7 +221,10 @@ impl Verdict {
             _ => format!(
                 "{}: {}",
                 self.headline,
-                self.subline().replace("  ·  ", "; ")
+                self.named()
+                    .map(|c| in_sentence(&c.text))
+                    .collect::<Vec<_>>()
+                    .join("; ")
             ),
         }
     }
@@ -238,6 +241,24 @@ impl Verdict {
         };
         texts.join("  ·  ")
     }
+}
+
+/// A check's words inside the verdict sentence, after "Worth a look: " or
+/// "; ": "No scan yet" as "no scan yet". Names keep their capitals
+/// ("ClamAV …", "Foil …").
+pub fn in_sentence(text: &str) -> String {
+    let first = text.split(' ').next().unwrap_or("");
+    let mut c = first.chars();
+    let plain_word = c.next().is_some_and(|f| f.is_uppercase())
+        && c.all(|x| x.is_lowercase())
+        && first != "Foil";
+    if !plain_word {
+        return text.to_string();
+    }
+    let mut c = text.chars();
+    c.next()
+        .map(|f| f.to_lowercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 pub const STALE_SIGNATURES: Duration = Duration::from_secs(3 * 24 * 3600);
@@ -578,6 +599,26 @@ mod tests {
     use super::*;
     use crate::scan::Finding;
 
+    #[test]
+    fn checks_read_as_part_of_one_sentence_and_names_keep_their_capitals() {
+        assert_eq!(in_sentence("No scan yet"), "no scan yet");
+        assert_eq!(in_sentence("The firewall is off"), "the firewall is off");
+        assert_eq!(in_sentence("ClamAV ready"), "ClamAV ready");
+        assert_eq!(
+            in_sentence("Foil cannot read the firewall's settings"),
+            "Foil cannot read the firewall's settings"
+        );
+        assert_eq!(
+            in_sentence("postgres on port 5432"),
+            "postgres on port 5432"
+        );
+        let v = Verdict::of(vec![scan_check(None, 0), firewall_check(Firewall::Off)]);
+        assert_eq!(
+            v.sentence(),
+            "Worth a look: no scan yet; the firewall is off"
+        );
+    }
+
     fn scan(outcome: Outcome, findings: Vec<Finding>, time: u64) -> ScanReport {
         ScanReport {
             time,
@@ -704,7 +745,7 @@ mod tests {
             ]
         );
         assert_eq!(v.level, Level::Bad);
-        assert_eq!(v.sentence(), "Action needed: No virus signatures");
+        assert_eq!(v.sentence(), "Action needed: no virus signatures");
         for c in &v.checks {
             assert!(
                 !c.text.contains("run ") && !c.text.contains("freshclam"),
@@ -904,10 +945,10 @@ mod tests {
         };
         assert_eq!(eval(Firewall::On).headline, "Protected");
         for (fw, says) in [
-            (Firewall::Off, "Worth a look: The firewall is off"),
+            (Firewall::Off, "Worth a look: the firewall is off"),
             (
                 Firewall::Missing,
-                "Worth a look: No firewall is installed, so nothing keeps other computers out",
+                "Worth a look: no firewall is installed, so nothing keeps other computers out",
             ),
             (
                 Firewall::Unreadable,

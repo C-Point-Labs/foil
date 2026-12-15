@@ -2,7 +2,7 @@
 //! the scanned folders, the last 24 hours, and an inspector on the right.
 //!
 //! The interface only reads a `model::Model` and sends `model::Action`s.
-//! `FOIL_DEMO=1` (or `threat`, `scan`, `gaps`, `uncounted`) shows the fixed mock-up model.
+//! `FOIL_DEMO=1` (or a variant: `src/ui/demo.rs`) shows the fixed mock-up model.
 
 mod answer;
 mod attention;
@@ -1504,11 +1504,9 @@ impl App {
     }
 
     /// The overview as the side panel shows it: with the folds as they
-    /// are, and before the first scan, an invitation to make it.
+    /// are. Before the first scan its "No scan yet" row asks for one.
     fn overview(&self, m: &Model) -> inspector::Overview {
-        let mut o = inspector::overview(m, self.folds());
-        inspector::invite_first_scan(m, &mut o);
-        o
+        inspector::overview(m, self.folds())
     }
 
     /// The overview's folds as they are now.
