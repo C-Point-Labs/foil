@@ -564,7 +564,7 @@ impl App {
                     );
                     app.reload();
                     app.tell(
-                        warning.map_or(done, |w| w),
+                        warning.unwrap_or(done),
                         Tone::Plain,
                         Some(Cmd::RemoveFolder(path.clone())),
                     );
