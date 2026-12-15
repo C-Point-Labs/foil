@@ -140,7 +140,7 @@ fn wait_scanner(limit: Duration) -> Result<(), String> {
         }
         if Instant::now() >= until {
             say(
-                "The fast scanner is still loading its signatures. Foil uses it as soon as it is ready.",
+                "note The fast scanner is still loading its signatures. Foil uses it as soon as it is ready.",
             );
             return Ok(());
         }
