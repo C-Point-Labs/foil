@@ -149,11 +149,12 @@ pub enum ScanState {
     },
 }
 
-/// What a scan is doing and how far it got, as far as Foil knows. While a
-/// scan runs it is that scan's; after it ends it keeps the last scan's
-/// totals (for the summary) until the next one starts. Every count may be
-/// unknown (`None`): the window then leaves it out rather than guess, and
-/// shows no time estimate.
+/// What a scan is doing and how far it got, as the scanner reports it
+/// (`live::scan_progress`). While a scan runs it is that scan's; after it
+/// ends it keeps the last scan's totals until the next one starts. A count
+/// is unknown (`None`) where the scanner cannot say, e.g. files done while
+/// it walks folders itself: the window then leaves it out rather than
+/// guess, and shows no time estimate.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScanProgress {
     pub phase: ScanPhase,
@@ -297,6 +298,9 @@ pub struct Model {
     pub scan: ScanState,
     /// How far the running scan got (or the last one's totals).
     pub scan_progress: ScanProgress,
+    /// What the last finished scan left out or could not do (unchanged,
+    /// too large or unreadable files, folders that were gone).
+    pub scan_warnings: crate::scan::Warnings,
     /// "clamd" / "clamscan"; `None` when no scanner is installed.
     pub scanner: Option<String>,
     pub signature_age_secs: Option<u64>,
@@ -716,6 +720,7 @@ pub fn demo() -> Model {
             took_ms: 89_100,
         },
         scan_progress: ScanProgress::default(),
+        scan_warnings: Default::default(),
         scanner: Some("clamd".into()),
         signature_age_secs: Some(77 * 60),
         timeline: Timeline {

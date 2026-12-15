@@ -162,39 +162,74 @@ const DEMO_FILES: &[&str] = &[
 ];
 
 /// The demo scan `f` of the way through, on `file` within the folder that
-/// far along, worked out the way the live window does it (about three
-/// minutes for the whole scan).
+/// far along, as the scanner would report it (about three minutes for the
+/// whole scan, folders in list order) and mapped the way the live window
+/// does it.
 fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
+    use crate::scan::{FolderProgress, Phase, Progress};
     let total = super::text::total_files(m);
-    let mut at = 0u64;
-    let mut folder = None;
-    for x in m.folders.iter().filter(|x| !x.removed) {
-        at += x.files;
-        folder = Some(x.path.clone());
-        if at as f64 >= f as f64 * total as f64 {
-            break;
-        }
-    }
-    let current = match (folder, file) {
-        (Some(dir), Some(file)) => format!("{dir}/{file}"),
-        _ => "Starting".into(),
-    };
-    let p = crate::scan::Progress {
-        phase: crate::scan::Phase::Scanning,
+    let done = (f as f64 * total as f64).round() as u64;
+    let mut left = done;
+    let mut root = None;
+    let folders: Vec<FolderProgress> = m
+        .folders
+        .iter()
+        .filter(|x| !x.removed)
+        .map(|x| {
+            let d = left.min(x.files);
+            left -= d;
+            if root.is_none() && (d < x.files || left == 0) {
+                root = Some(x.path.clone());
+            }
+            FolderProgress {
+                path: x.path.clone(),
+                done: d,
+                total: x.files,
+            }
+        })
+        .collect();
+    let path = root.as_ref().zip(file).map(|(r, f)| format!("{r}/{f}"));
+    let rate = total as f32 / 180.0;
+    let p = Progress {
+        phase: Phase::Scanning,
         fraction: Some(f),
-        current: current.clone(),
-        ..crate::scan::Progress::starting()
+        current: file.map_or("Starting the scanner".into(), |f| {
+            f.rsplit('/').next().unwrap_or(f).to_string()
+        }),
+        file: path,
+        root,
+        engine: Some(crate::scan::Engine::Daemon.label()),
+        files_done: done,
+        files_total: Some(total),
+        bytes_done: done * 420_000,
+        bytes_total: Some(total * 420_000),
+        files_per_sec: (f > 0.0).then_some(rate),
+        eta_secs: (f > 0.02).then(|| (total.saturating_sub(done) as f32 / rate) as u64),
+        // Most files are unchanged since the last scan.
+        unchanged: done * 7 / 10,
+        folders,
+        ..Progress::starting()
     };
     m.scan = ScanState::Running {
-        fraction: Some(f),
-        current,
+        fraction: p.fraction,
+        current: p.current.clone(),
     };
     m.scan_progress = crate::live::scan_progress(
         Some(&p),
         &m.folders,
         Some(crate::scan::Engine::Daemon),
-        Some(Duration::from_secs_f32(f * 180.0)),
+        None,
     );
+}
+
+/// The demo scan has ended: the totals, and what it left out.
+fn scan_done(m: &mut Model) {
+    m.scan_progress =
+        crate::live::scan_progress(None, &m.folders, Some(crate::scan::Engine::Daemon), None);
+    m.scan_warnings = crate::scan::Warnings {
+        unchanged: super::text::total_files(m) * 7 / 10,
+        ..Default::default()
+    };
 }
 
 /// What the live window shows before the first model arrives.
@@ -214,6 +249,7 @@ pub fn empty() -> Model {
         folders: Vec::new(),
         scan: ScanState::Never,
         scan_progress: Default::default(),
+        scan_warnings: Default::default(),
         scanner: None,
         signature_age_secs: None,
         timeline: Timeline {
@@ -542,12 +578,7 @@ pub fn run_scan(weak: Weak<App>) {
                 took_ms: 10_000,
                 threats,
             });
-            m.scan_progress = crate::live::scan_progress(
-                None,
-                &m.folders,
-                Some(crate::scan::Engine::Daemon),
-                None,
-            );
+            scan_done(&mut m);
         } else {
             let i = (f * 100.0) as usize % DEMO_FILES.len();
             scan_at(&mut m, f, Some(DEMO_FILES[i]));

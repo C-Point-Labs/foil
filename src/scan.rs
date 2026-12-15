@@ -540,6 +540,12 @@ pub struct Progress {
     pub current: String,
     /// The folder of that file, shortened in the middle.
     pub folder: Option<String>,
+    /// The whole path of the file last scanned, control characters made
+    /// visible; for a window that shortens it itself.
+    pub file: Option<String>,
+    /// The scanned folder that file (or, while counting, the folder being
+    /// counted) is in, as in `folders`.
+    pub root: Option<String>,
     /// "clamd" or "clamscan", once known.
     pub engine: Option<&'static str>,
     /// The standalone scanner is in use: it loads every signature first and
@@ -578,6 +584,8 @@ impl Progress {
             fraction: None,
             current: "Starting".into(),
             folder: None,
+            file: None,
+            root: None,
             engine: None,
             slow_scanner: false,
             counted: 0,
@@ -772,9 +780,14 @@ impl Meter {
             let (dir, name) = shown.rsplit_once('/').unwrap_or(("", &shown));
             self.p.current = shorten_middle(name, 60);
             self.p.folder = (!dir.is_empty()).then(|| shorten_middle(dir, 60));
+            self.p.file = Some(shorten_middle(&shown, usize::MAX));
         }
-        if let Some(i) = self.folder_of(path) {
+        let root = self.folder_of(path);
+        if let Some(i) = root {
             self.p.folders[i].done += 1;
+        }
+        if matches!(how, Done::Clean | Done::Found | Done::Unreadable) {
+            self.p.root = root.map(|i| self.p.folders[i].path.clone());
         }
     }
 
@@ -1006,6 +1019,11 @@ fn run_in(
             p.current = "Counting files".into();
             p.counted = crate::folders::MAX_FILES - left;
             p.folder = Some(shorten_middle(&dir.to_string_lossy(), 60));
+            p.root = present
+                .iter()
+                .filter(|t| dir.starts_with(t))
+                .max_by_key(|t| t.as_os_str().len())
+                .map(|t| t.display().to_string());
             progress(p);
         }
     };
@@ -1853,6 +1871,8 @@ mod tests {
         assert!((p.fraction.unwrap() - 82.0 / 150.0).abs() < 1e-6);
         assert_eq!(p.current, "f79");
         assert_eq!(p.folder.as_deref(), Some("/home/me/Downloads/sub"));
+        assert_eq!(p.file.as_deref(), Some("/home/me/Downloads/sub/f79"));
+        assert_eq!(p.root.as_deref(), Some("/home/me/Downloads"));
         assert!(
             p.line().contains("Scanning 82 of 150 files (55%)"),
             "{}",
