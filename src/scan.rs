@@ -66,7 +66,8 @@ pub enum Outcome {
     Failed,
 }
 
-/// What did not go perfectly in a scan that still finished.
+/// What else a scan's result should say: files it could not read, folders
+/// that were gone, and files it did not need to send to the scanner.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Warnings {
     /// Files the scanner could not read (removed while scanning, still
@@ -79,16 +80,38 @@ pub struct Warnings {
     /// Folders in the list that no longer exist, so were not scanned.
     #[serde(default)]
     pub missing: Vec<String>,
+    /// Files skipped because they were found clean before and have not
+    /// changed since (same size, time and inode, same signatures).
+    #[serde(default)]
+    pub unchanged: u64,
+    /// Files skipped because they are over the scanner's size limit.
+    #[serde(default)]
+    pub too_large: u64,
+    /// Sockets, pipes and device files, which hold nothing to scan.
+    #[serde(default)]
+    pub special: u64,
 }
 
 impl Warnings {
     pub fn is_empty(&self) -> bool {
-        self.unreadable_count == 0 && self.missing.is_empty()
+        *self == Warnings::default()
     }
 
     /// Plain sentences for the window, one per kind of warning.
     pub fn sentences(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.unchanged > 0 {
+            out.push(format!(
+                "{} unchanged since they were last found clean, so not scanned again.",
+                files(self.unchanged)
+            ));
+        }
+        if self.too_large > 0 {
+            out.push(format!(
+                "{} over the scanner's size limit, so skipped.",
+                files(self.too_large)
+            ));
+        }
         match self.unreadable_count {
             0 => {}
             1 => out.push(format!(
@@ -109,6 +132,28 @@ impl Warnings {
         }
         out
     }
+}
+
+/// "1 file" / "11,641 files".
+pub fn files(n: u64) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{} files", thousands(n))
+    }
+}
+
+/// 11641 as "11,641".
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -338,27 +383,42 @@ pub struct Tally {
 impl Tally {
     /// Take in one line; returns the file it was about when it is a
     /// per-file result (for progress).
+    #[cfg(test)]
     pub fn add(&mut self, line: &[u8]) -> Option<String> {
-        match classify(line) {
-            Line::Ok(path) => {
+        let l = classify(line);
+        self.take(&l);
+        match l {
+            Line::Ok(p) | Line::Found(p, _) | Line::Unreadable(p) => {
+                Some(String::from_utf8_lossy(p).into_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// Take in one classified line; true when it is a new result for a
+    /// file (clean, found or unreadable).
+    pub fn take(&mut self, line: &Line) -> bool {
+        match line {
+            Line::Ok(_) => {
                 self.done += 1;
-                Some(String::from_utf8_lossy(path).into_owned())
+                true
             }
             Line::Found(path, sig) => {
-                let f = Finding::new(path, &sig);
-                if !self
+                let f = Finding::new(path, sig);
+                let new = !self
                     .findings
                     .iter()
-                    .any(|x| x.fs_path() == f.fs_path() && x.signature == f.signature)
-                {
+                    .any(|x| x.fs_path() == f.fs_path() && x.signature == f.signature);
+                if new {
                     self.done += 1;
                     self.findings.push(f);
                 }
-                Some(String::from_utf8_lossy(path).into_owned())
+                new
             }
             Line::Unreadable(path) => {
                 // clamscan reports a vanished file twice.
-                if self.seen_unreadable.insert(path.to_vec()) {
+                let new = self.seen_unreadable.insert(path.to_vec());
+                if new {
                     self.done += 1;
                     self.unreadable_count += 1;
                     if self.unreadable.len() < MAX_LISTED {
@@ -366,15 +426,15 @@ impl Tally {
                             .push(String::from_utf8_lossy(path).into_owned());
                     }
                 }
-                Some(String::from_utf8_lossy(path).into_owned())
+                new
             }
             Line::Error(e) => {
-                if self.errors.len() < MAX_ERRORS && !self.errors.contains(&e) {
-                    self.errors.push(e);
+                if self.errors.len() < MAX_ERRORS && !self.errors.contains(e) {
+                    self.errors.push(e.clone());
                 }
-                None
+                false
             }
-            Line::Other => None,
+            Line::Other => false,
         }
     }
 
@@ -439,32 +499,434 @@ pub fn conclude(
     }
 }
 
-/// Run a scan synchronously (call from a worker thread).
-pub fn run(targets: &[PathBuf]) -> ScanReport {
-    run_with(targets, &|_| {}, &AtomicBool::new(false))
+/// Run a scan synchronously (call from a worker thread). `full` ignores
+/// the record of unchanged files and scans everything.
+pub fn run(targets: &[PathBuf], full: bool, progress: &dyn Fn(Progress)) -> ScanReport {
+    run_with(targets, full, progress, &AtomicBool::new(false))
 }
 
-/// Progress of a running scan.
+// ---------------------------------------------------------------- progress
+
+/// What a running scan is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Walking the folders to see what there is to scan.
+    Counting,
+    /// The scanner is at work.
+    Scanning,
+    /// Hashing findings and saving the result.
+    Finishing,
+}
+
+/// One scanned folder's share of the work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderProgress {
+    /// The folder as in the folder list (`Folder.path` in the model).
+    pub path: String,
+    /// Files with a result, skipped ones included.
+    pub done: u64,
+    pub total: u64,
+}
+
+/// Progress of a running scan. Sent at most about ten times a second.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
-    /// 0.0..=1.0 once the files are counted and the scanner reports per file.
+    pub phase: Phase,
+    /// `files_done / files_total`, 0.0..=1.0, once the files are counted
+    /// and the scanner reports per file.
     pub fraction: Option<f32>,
-    /// The file just scanned, or what Foil is doing.
+    /// The file being scanned (its name, shortened in the middle), or what
+    /// Foil is doing.
     pub current: String,
+    /// The folder of that file, shortened in the middle.
+    pub folder: Option<String>,
+    /// "clamd" or "clamscan", once known.
+    pub engine: Option<&'static str>,
+    /// The standalone scanner is in use: it loads every signature first and
+    /// scans one file at a time, so it is many times slower than clamd.
+    pub slow_scanner: bool,
+    /// While counting: files found so far.
+    pub counted: u64,
+    /// Files with a result so far, including those skipped as unchanged,
+    /// too large or unreadable.
+    pub files_done: u64,
+    /// Every file in the scanned folders, once counted.
+    pub files_total: Option<u64>,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    /// Files actually scanned per second, over the last few seconds.
+    pub files_per_sec: Option<f32>,
+    /// Seconds left, once enough has been scanned to say.
+    pub eta_secs: Option<u64>,
+    /// Threats found so far.
+    pub threats: u64,
+    /// Files skipped because they are unchanged since they were found clean.
+    pub unchanged: u64,
+    /// Files skipped as too large, and sockets, pipes and devices.
+    pub skipped: u64,
+    /// Files the scanner could not read.
+    pub unreadable: u64,
+    /// Per scanned folder, in the order of the folder list.
+    pub folders: Vec<FolderProgress>,
 }
 
+impl Progress {
+    /// Before anything is known.
+    pub fn starting() -> Progress {
+        Progress {
+            phase: Phase::Counting,
+            fraction: None,
+            current: "Starting".into(),
+            folder: None,
+            engine: None,
+            slow_scanner: false,
+            counted: 0,
+            files_done: 0,
+            files_total: None,
+            bytes_done: 0,
+            bytes_total: None,
+            files_per_sec: None,
+            eta_secs: None,
+            threats: 0,
+            unchanged: 0,
+            skipped: 0,
+            unreadable: 0,
+            folders: Vec::new(),
+        }
+    }
+
+    /// One line for a terminal: "Scanning 3,200 of 11,641 files (27%),
+    /// 480 files/s, about 18 s left".
+    pub fn line(&self) -> String {
+        let mut s = match self.phase {
+            Phase::Counting => format!("Counting files: {} so far", thousands(self.counted)),
+            Phase::Finishing => "Finishing".to_string(),
+            Phase::Scanning => match self.files_total {
+                Some(t) => format!("Scanning {} of {}", thousands(self.files_done), files(t)),
+                None => format!("Scanning: {} so far", files(self.files_done)),
+            },
+        };
+        if self.phase == Phase::Scanning {
+            if let Some(f) = self.fraction {
+                s.push_str(&format!(" ({:.0}%)", f * 100.0));
+            }
+            if let Some(r) = self.files_per_sec {
+                s.push_str(&format!(", {r:.0} files/s"));
+            }
+            if let Some(e) = self.eta_secs {
+                s.push_str(&format!(", about {} left", short_duration(e)));
+            }
+            if self.threats > 0 {
+                s.push_str(&format!(
+                    ", {} found",
+                    if self.threats == 1 {
+                        "1 threat".to_string()
+                    } else {
+                        format!("{} threats", self.threats)
+                    }
+                ));
+            }
+        }
+        if self.slow_scanner {
+            s.push_str(" [slow scanner: clamd is not running]");
+        }
+        s
+    }
+}
+
+/// 75 → "1 min 15 s".
+fn short_duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// `s` with control characters made visible and at most `max` characters,
+/// cut in the middle: "/home/me/Docu…/report.pdf".
+pub fn shorten_middle(s: &str, max: usize) -> String {
+    let clean: Vec<char> = s
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if clean.len() <= max || max < 3 {
+        return clean.into_iter().collect();
+    }
+    let keep = max - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = clean[..head].iter().collect();
+    out.push('…');
+    out.extend(&clean[clean.len() - tail..]);
+    out
+}
+
+/// Files per second over the last few seconds.
+#[derive(Debug, Default)]
+struct Rate {
+    samples: std::collections::VecDeque<(f64, u64)>,
+}
+
+impl Rate {
+    const WINDOW: f64 = 5.0;
+
+    fn push(&mut self, t: f64, n: u64) {
+        self.samples.push_back((t, n));
+        while self.samples.len() > 2 && self.samples[1].0 <= t - Self::WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    fn per_sec(&self) -> Option<f32> {
+        let (t0, n0) = *self.samples.front()?;
+        let (t1, n1) = *self.samples.back()?;
+        let dt = t1 - t0;
+        (dt >= 1.0).then(|| (n1.saturating_sub(n0)) as f32 / dt as f32)
+    }
+}
+
+/// How a file came to have a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    Clean,
+    Found,
+    Unreadable,
+    Unchanged,
+    Skipped,
+}
+
+/// Keeps the numbers for `Progress` while a scan runs.
+struct Meter {
+    p: Progress,
+    /// Each scanned folder's path bytes, for finding a file's folder.
+    roots: Vec<Vec<u8>>,
+    /// Files the scanner itself gave a result for (for the rate).
+    scanned: u64,
+    rate: Rate,
+    per_file: bool,
+}
+
+impl Meter {
+    fn new(folders: &[(PathBuf, u64)], bytes_total: u64, engine: Engine) -> Meter {
+        use std::os::unix::ffi::OsStrExt;
+        let mut p = Progress::starting();
+        p.phase = Phase::Scanning;
+        p.current = "Starting the scanner".into();
+        p.engine = Some(engine.label());
+        p.slow_scanner = engine == Engine::Standalone;
+        p.files_total = Some(folders.iter().map(|f| f.1).sum());
+        p.bytes_total = Some(bytes_total);
+        p.folders = folders
+            .iter()
+            .map(|(path, total)| FolderProgress {
+                path: path.display().to_string(),
+                done: 0,
+                total: *total,
+            })
+            .collect();
+        Meter {
+            p,
+            roots: folders
+                .iter()
+                .map(|(path, _)| path.as_os_str().as_bytes().to_vec())
+                .collect(),
+            scanned: 0,
+            rate: Rate::default(),
+            per_file: true,
+        }
+    }
+
+    fn set_engine(&mut self, engine: Engine) {
+        self.p.engine = Some(engine.label());
+        self.p.slow_scanner = engine == Engine::Standalone;
+    }
+
+    /// The scanned folder `path` lies in: the longest root it starts with.
+    fn folder_of(&self, path: &[u8]) -> Option<usize> {
+        self.roots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                path.starts_with(r)
+                    && (path.len() == r.len() || r.ends_with(b"/") || path[r.len()] == b'/')
+            })
+            .max_by_key(|(_, r)| r.len())
+            .map(|(i, _)| i)
+    }
+
+    /// A result for the file at `path` of `size` bytes.
+    fn done(&mut self, path: &[u8], size: u64, how: Done) {
+        self.p.files_done += 1;
+        self.p.bytes_done += size;
+        match how {
+            Done::Clean => {}
+            Done::Found => self.p.threats += 1,
+            Done::Unreadable => self.p.unreadable += 1,
+            Done::Unchanged => self.p.unchanged += 1,
+            Done::Skipped => self.p.skipped += 1,
+        }
+        if matches!(how, Done::Clean | Done::Found | Done::Unreadable) {
+            self.scanned += 1;
+            let shown = String::from_utf8_lossy(path);
+            let (dir, name) = shown.rsplit_once('/').unwrap_or(("", &shown));
+            self.p.current = shorten_middle(name, 60);
+            self.p.folder = (!dir.is_empty()).then(|| shorten_middle(dir, 60));
+        }
+        if let Some(i) = self.folder_of(path) {
+            self.p.folders[i].done += 1;
+        }
+    }
+
+    /// The progress at `t` seconds into the scan.
+    fn snapshot(&mut self, t: f64) -> Progress {
+        self.rate.push(t, self.scanned);
+        let mut p = self.p.clone();
+        let total = p.files_total.unwrap_or(0);
+        p.fraction =
+            (self.per_file && total > 0).then(|| (p.files_done as f32 / total as f32).min(1.0));
+        p.files_per_sec = self.rate.per_sec();
+        p.eta_secs = match p.files_per_sec {
+            Some(r) if self.per_file && r > 0.0 && self.scanned >= 20 => {
+                Some((total.saturating_sub(p.files_done) as f32 / r).ceil() as u64)
+            }
+            _ => None,
+        };
+        p
+    }
+}
+
+// ---------------------------------------------------------------- clamd
+
+/// What clamd's configuration says about how it scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClamdLimits {
+    /// Scans clamd runs at once.
+    pub max_threads: usize,
+    /// Files larger than this are not scanned (`None`: no limit).
+    pub max_file_size: Option<u64>,
+}
+
+impl Default for ClamdLimits {
+    fn default() -> ClamdLimits {
+        // clamd's own defaults.
+        ClamdLimits {
+            max_threads: 10,
+            max_file_size: Some(100 * 1024 * 1024),
+        }
+    }
+}
+
+/// `MaxThreads` and `MaxFileSize` from `clamd.conf` text; clamd's defaults
+/// for what it does not set. With `--fdpass` the stream limit does not
+/// apply.
+pub fn parse_limits(conf: &str) -> ClamdLimits {
+    let mut l = ClamdLimits::default();
+    for line in conf.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("MaxThreads"), Some(v)) => {
+                if let Ok(n) = v.parse::<usize>() {
+                    l.max_threads = n.max(1);
+                }
+            }
+            (Some("MaxFileSize"), Some(v)) => {
+                if let Some(n) = parse_size(v) {
+                    l.max_file_size = (n > 0).then_some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    l
+}
+
+/// "100M", "25m", "2K", "1G" or plain bytes.
+fn parse_size(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let (num, unit) = match v.char_indices().last()? {
+        (i, c) if c.is_ascii_alphabetic() => (&v[..i], c.to_ascii_uppercase()),
+        _ => (v, 'B'),
+    };
+    let n: u64 = num.parse().ok()?;
+    let mul = match unit {
+        'B' => 1,
+        'K' => 1024,
+        'M' => 1024 * 1024,
+        'G' => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    n.checked_mul(mul)
+}
+
+fn clamd_limits() -> ClamdLimits {
+    let conf = std::env::var("FOIL_CLAMD_CONF").unwrap_or_else(|_| "/etc/clamav/clamd.conf".into());
+    std::fs::read_to_string(conf)
+        .map(|t| parse_limits(&t))
+        .unwrap_or_default()
+}
+
+/// At least this many files per clamdscan process.
+const MIN_PER_WORKER: usize = 64;
+
+/// How many clamdscan processes to run side by side: one per processor,
+/// at most clamd's `MaxThreads`, and no more than the files call for.
+pub fn workers(cpus: usize, max_threads: usize, files: usize) -> usize {
+    cpus.min(max_threads)
+        .min(files.div_ceil(MIN_PER_WORKER))
+        .max(1)
+}
+
+/// `items` in `n` contiguous parts whose sizes differ by at most one.
+pub fn split_chunks<T>(items: &[T], n: usize) -> Vec<&[T]> {
+    let n = n.clamp(1, items.len().max(1));
+    let base = items.len() / n;
+    let extra = items.len() % n;
+    let mut out = Vec::with_capacity(n);
+    let mut at = 0;
+    for i in 0..n {
+        let len = base + usize::from(i < extra);
+        out.push(&items[at..at + len]);
+        at += len;
+    }
+    out
+}
+
+/// One exit code for several scanner processes: a signal or an unknown
+/// code wins, then the highest of 0 (clean), 1 (found), 2 (error).
+pub fn merge_codes(codes: &[Option<i32>]) -> Option<i32> {
+    if codes.iter().any(Option::is_none) {
+        return None;
+    }
+    let codes: Vec<i32> = codes.iter().flatten().copied().collect();
+    if let Some(odd) = codes.iter().find(|c| !(0..=2).contains(*c)) {
+        return Some(*odd);
+    }
+    Some(codes.into_iter().max().unwrap_or(0))
+}
+
+// ---------------------------------------------------------------- the scan
+
 /// Run a scan, reporting progress and stopping early when `stop` is set.
-/// Counts the files per target first (kept in the report), then scans. A
-/// stopped scan returns `Outcome::Failed` with the error "Stopped". Targets
-/// that no longer exist are left out and named in `warnings.missing`;
-/// without any target left the scan fails without running a scanner. The
-/// caller records the report in the history (`History::record_report`).
-/// Call from a worker thread.
-pub fn run_with(targets: &[PathBuf], progress: &dyn Fn(Progress), stop: &AtomicBool) -> ScanReport {
+/// Counts the files per target first (kept in the report), then scans
+/// what changed since the last clean result (everything when `full`). A
+/// stopped scan ends with the error "Stopped after N of M files." and keeps
+/// what it found. Targets that no longer exist are left out and named in
+/// `warnings.missing`; without any target left the scan fails without
+/// running a scanner. The caller records the report in the history
+/// (`History::record_report`). Call from a worker thread.
+pub fn run_with(
+    targets: &[PathBuf],
+    full: bool,
+    progress: &dyn Fn(Progress),
+    stop: &AtomicBool,
+) -> ScanReport {
     run_in(
         targets,
         &Quarantine::default(),
         detect_engine,
+        full,
+        &crate::scan_cache::path(),
         progress,
         stop,
     )
@@ -474,9 +936,13 @@ fn run_in(
     targets: &[PathBuf],
     quarantine: &Quarantine,
     detect: impl FnOnce() -> Option<Engine>,
+    full: bool,
+    cache_path: &Path,
     progress: &dyn Fn(Progress),
     stop: &AtomicBool,
 ) -> ScanReport {
+    use crate::folders::{FileStamp, Listing};
+    use std::os::unix::ffi::OsStrExt;
     let started = std::time::Instant::now();
     let mut warnings = Warnings::default();
     let mut present = Vec::new();
@@ -519,64 +985,169 @@ fn run_in(
             warnings,
         );
     };
-    progress(Progress {
-        fraction: None,
-        current: "Counting files".into(),
-    });
+
+    // Counting: never a long silent phase.
+    let throttle = std::cell::Cell::new(None::<std::time::Instant>);
+    let due = || {
+        let now = std::time::Instant::now();
+        let ok = throttle
+            .get()
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100));
+        if ok {
+            throttle.set(Some(now));
+        }
+        ok
+    };
+    let tick = |left: u64, dir: &Path| {
+        if due() {
+            let mut p = Progress::starting();
+            p.engine = Some(engine.label());
+            p.slow_scanner = engine == Engine::Standalone;
+            p.current = "Counting files".into();
+            p.counted = crate::folders::MAX_FILES - left;
+            p.folder = Some(shorten_middle(&dir.to_string_lossy(), 60));
+            progress(p);
+        }
+    };
+    tick(crate::folders::MAX_FILES, &present[0]);
     let skip = quarantine.skip_paths();
     let mut budget = crate::folders::MAX_FILES;
-    let mut list = Vec::new();
+    let mut listing = Listing::default();
     let folders: Vec<_> = present
         .iter()
-        .map(|t| crate::folders::count_except(t, &mut budget, Some(&mut list), &skip))
+        .map(|t| crate::folders::count_except(t, &mut budget, Some(&mut listing), &skip, &tick))
         .collect();
-    let total: u64 = folders.iter().map(|f| f.files).sum();
     let complete = !folders.iter().any(|f| f.capped);
+    if stop.load(Ordering::Relaxed) {
+        return failed(
+            engine.label(),
+            vec!["Stopped while counting files.".into()],
+            folders,
+            warnings,
+        );
+    }
 
-    let (tally, code) = loop {
-        // clamd reports per file only for a file list; use one when the
-        // walk saw everything and every name fits on a line.
-        let list_file = (engine == Engine::Daemon
-            && complete
-            && !list.is_empty()
-            && list
-                .iter()
-                .all(|p| !p.as_os_str().as_encoded_bytes().contains(&b'\n')))
-        .then(|| write_file_list(&list).ok())
+    // What needs the scanner: not unchanged files, not oversized ones.
+    let limits = match engine {
+        Engine::Daemon => clamd_limits(),
+        Engine::Standalone => ClamdLimits::default(),
+    };
+    let version = complete
+        .then(|| crate::scan_cache::signature_version(engine))
         .flatten();
-        let cmd = match &list_file {
-            Some(f) => {
-                let mut c = Command::new("clamdscan");
-                c.args(["--fdpass", "--multiscan", "--no-summary"])
-                    .arg(format!("--file-list={}", f.display()));
-                Some(c)
+    let cache = match (&version, full) {
+        (Some(v), false) => crate::scan_cache::ScanCache::load(cache_path, v),
+        _ => Default::default(),
+    };
+    let bytes_total = listing.files.iter().map(|(_, s)| s.size).sum();
+    let mut meter = Meter::new(
+        &present
+            .iter()
+            .cloned()
+            .zip(folders.iter().map(|f| f.files))
+            .collect::<Vec<_>>(),
+        bytes_total,
+        engine,
+    );
+    meter.per_file = complete || engine == Engine::Standalone;
+    let mut clean: Vec<(Vec<u8>, FileStamp)> = Vec::new();
+    let mut to_scan: Vec<PathBuf> = Vec::new();
+    let mut pending: std::collections::HashMap<Vec<u8>, FileStamp> = Default::default();
+    for (p, s) in listing.files {
+        let bytes = p.as_os_str().as_bytes();
+        if cache.unchanged(&p, &s) {
+            meter.done(bytes, s.size, Done::Unchanged);
+            clean.push((bytes.to_vec(), s));
+        } else if limits.max_file_size.is_some_and(|m| s.size > m) {
+            meter.done(bytes, s.size, Done::Skipped);
+            warnings.too_large += 1;
+        } else {
+            pending.insert(bytes.to_vec(), s);
+            to_scan.push(p);
+        }
+    }
+    drop(cache);
+    warnings.unchanged = meter.p.unchanged;
+    warnings.special = listing.special;
+    meter.p.skipped += listing.special;
+    progress(meter.snapshot(started.elapsed().as_secs_f64()));
+
+    let (tally, code, stopped) = loop {
+        // A file list lets the scanner report per file and leaves out what
+        // needs no scan; without one (the walk was capped) the scanner
+        // walks the folders itself.
+        let mut lists = Vec::new();
+        let cmds: Vec<Command> = if complete {
+            let parts = match engine {
+                Engine::Daemon => {
+                    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    split_chunks(&to_scan, workers(cpus, limits.max_threads, to_scan.len()))
+                }
+                Engine::Standalone => vec![&to_scan[..]],
+            };
+            let mut cmds = Vec::new();
+            for (i, part) in parts.into_iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+                let list = match write_file_list(part, i) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        for l in &lists {
+                            let _ = std::fs::remove_file(l);
+                        }
+                        return failed(
+                            engine.label(),
+                            vec![format!("Could not write the list of files to scan: {e}")],
+                            folders,
+                            warnings,
+                        );
+                    }
+                };
+                let mut c = match engine {
+                    Engine::Daemon => {
+                        let mut c = Command::new("clamdscan");
+                        c.args(["--fdpass", "--no-summary"]);
+                        c
+                    }
+                    Engine::Standalone => {
+                        let mut c = Command::new("clamscan");
+                        c.args(["--no-summary", "--max-filesize=100M", "--max-scansize=400M"]);
+                        c
+                    }
+                };
+                c.arg(format!("--file-list={}", list.display()));
+                lists.push(list);
+                cmds.push(c);
             }
-            None => command_for(engine, &present, &skip),
+            cmds
+        } else {
+            command_for(engine, &present, &skip).into_iter().collect()
         };
-        let Some(mut cmd) = cmd else {
-            return failed(
-                engine.label(),
-                vec!["There are no folders to scan.".into()],
-                folders,
-                warnings,
-            );
-        };
-        let per_file = list_file.is_some() || engine == Engine::Standalone;
         let mut tally = Tally::default();
-        let result = stream(&mut cmd, stop, |line| {
-            if let Some(current) = tally.add(line) {
-                progress(Progress {
-                    fraction: (per_file && total > 0)
-                        .then(|| (tally.done as f32 / total as f32).min(1.0)),
-                    current,
-                });
+        let result = stream_all(cmds, stop, |line| {
+            let l = classify(line);
+            if tally.take(&l) {
+                let (path, how) = match &l {
+                    Line::Ok(p) => (*p, Done::Clean),
+                    Line::Found(p, _) => (*p, Done::Found),
+                    Line::Unreadable(p) => (*p, Done::Unreadable),
+                    _ => unreachable!("only per-file lines count"),
+                };
+                let stamp = pending.remove(path);
+                if how == Done::Clean
+                    && let Some(s) = stamp
+                {
+                    clean.push((path.to_vec(), s));
+                }
+                meter.done(path, stamp.map_or(0, |s| s.size), how);
+            }
+            if due() {
+                progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
         });
-        if let Some(f) = list_file {
-            let _ = std::fs::remove_file(f);
+        for l in &lists {
+            let _ = std::fs::remove_file(l);
         }
         match result {
-            Ok(None) => return failed(engine.label(), vec!["Stopped".into()], folders, warnings),
+            Ok(None) => break (tally, None, true),
             Ok(Some(_))
                 if engine == Engine::Daemon
                     && tally.daemon_unreachable()
@@ -585,12 +1156,11 @@ fn run_in(
                 // The socket is there but clamd does not answer (stopped,
                 // or still loading its signatures): scan without it.
                 engine = Engine::Standalone;
-                progress(Progress {
-                    fraction: None,
-                    current: "Starting the scanner".into(),
-                });
+                meter.set_engine(engine);
+                meter.p.current = "Starting the slow scanner: clamd does not answer".into();
+                progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
-            Ok(Some(code)) => break (tally, code),
+            Ok(Some(codes)) => break (tally, merge_codes(&codes), false),
             Err(e) => {
                 return failed(
                     engine.label(),
@@ -601,6 +1171,14 @@ fn run_in(
             }
         }
     };
+    meter.p.phase = Phase::Finishing;
+    meter.p.current = "Finishing".into();
+    progress(meter.snapshot(started.elapsed().as_secs_f64()));
+
+    // Clean files are remembered, also from a stopped scan; never findings.
+    if let Some(v) = &version {
+        let _ = crate::scan_cache::save(cache_path, v, clean.iter().map(|(p, s)| (&p[..], *s)));
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     let Tally {
         mut findings,
@@ -619,14 +1197,31 @@ fn run_in(
         }
         f.sha256 = sha256_file(&p);
     }
-    let (outcome, extra) = conclude(
-        code,
-        findings.len(),
-        &errors,
-        unreadable_count,
-        engine.label(),
-    );
-    errors.extend(extra);
+    let outcome = if stopped {
+        errors.insert(
+            0,
+            format!(
+                "Stopped after {} of {}.",
+                thousands(meter.p.files_done),
+                files(meter.p.files_total.unwrap_or(0))
+            ),
+        );
+        if findings.is_empty() {
+            Outcome::Failed
+        } else {
+            Outcome::Infected
+        }
+    } else {
+        let (outcome, extra) = conclude(
+            code,
+            findings.len(),
+            &errors,
+            unreadable_count,
+            engine.label(),
+        );
+        errors.extend(extra);
+        outcome
+    };
     warnings.unreadable = unreadable;
     warnings.unreadable_count = unreadable_count;
     ScanReport {
@@ -642,66 +1237,91 @@ fn run_in(
     }
 }
 
-/// The list of files for clamdscan, private to the user, in the state dir.
-fn write_file_list(list: &[PathBuf]) -> std::io::Result<PathBuf> {
+/// A list of files for the scanner, private to the user, in the state dir.
+fn write_file_list(list: &[PathBuf], part: usize) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut bytes = Vec::new();
     for p in list {
         bytes.extend_from_slice(p.as_os_str().as_bytes());
         bytes.push(b'\n');
     }
-    let path = state_dir().join(format!("scan-list.{}", std::process::id()));
+    let path = state_dir().join(format!("scan-list.{}.{part}", std::process::id()));
     crate::expected::write_private(&path, &bytes)?;
     Ok(path)
 }
 
-/// Run `cmd`, calling `line` for every line it prints on stdout or stderr,
-/// as raw bytes. Returns its exit code (`None` when killed by a signal), or
-/// `Ok(None)` when stopped (the child is killed).
-fn stream(
-    cmd: &mut Command,
+/// Run `cmds` side by side, calling `line` for every line any of them
+/// prints on stdout or stderr, as raw bytes. Returns their exit codes
+/// (`None` for one killed by a signal), or `Ok(None)` when stopped: then
+/// every process is killed at once.
+fn stream_all(
+    cmds: Vec<Command>,
     stop: &AtomicBool,
     mut line: impl FnMut(&[u8]),
-) -> std::io::Result<Option<Option<i32>>> {
+) -> std::io::Result<Option<Vec<Option<i32>>>> {
     use std::io::BufRead;
     use std::process::Stdio;
     use std::sync::mpsc;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let out = child.stdout.take().expect("piped");
-    let err = child.stderr.take().expect("piped");
-    let pump = |r: Box<dyn std::io::Read + Send>, tx: mpsc::Sender<Vec<u8>>| {
-        std::thread::spawn(move || {
-            for l in std::io::BufReader::new(r)
-                .split(b'\n')
-                .map_while(Result::ok)
-            {
-                if tx.send(l).is_err() {
-                    break;
-                }
-            }
-        })
+    let mut children = Vec::new();
+    let kill_all = |children: &mut Vec<std::process::Child>| {
+        for c in children.iter_mut() {
+            let _ = c.kill();
+        }
+        for c in children.iter_mut() {
+            let _ = c.wait();
+        }
     };
-    pump(Box::new(out), tx.clone());
-    pump(Box::new(err), tx);
+    for mut cmd in cmds {
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                kill_all(&mut children);
+                return Err(e);
+            }
+        };
+        let out = child.stdout.take().expect("piped");
+        let err = child.stderr.take().expect("piped");
+        for r in [
+            Box::new(out) as Box<dyn std::io::Read + Send>,
+            Box::new(err),
+        ] {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for l in std::io::BufReader::new(r)
+                    .split(b'\n')
+                    .map_while(Result::ok)
+                {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        children.push(child);
+    }
+    drop(tx);
     loop {
         if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_all(&mut children);
             return Ok(None);
         }
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(l) => line(&l),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait()?;
-    Ok(Some(status.code()))
+    let mut codes = Vec::new();
+    for mut c in children {
+        codes.push(c.wait()?.code());
+    }
+    Ok(Some(codes))
 }
 
 /// SHA-256 via coreutils, so Foil needs no crypto dependency.
@@ -962,6 +1582,16 @@ mod tests {
         assert!(!t.daemon_unreachable(), "it did scan something");
     }
 
+    /// One command through `stream_all`.
+    fn stream(
+        cmd: &mut Command,
+        stop: &AtomicBool,
+        line: impl FnMut(&[u8]),
+    ) -> std::io::Result<Option<Option<i32>>> {
+        let cmd = std::mem::replace(cmd, Command::new("true"));
+        Ok(stream_all(vec![cmd], stop, line)?.map(|c| c[0]))
+    }
+
     fn sh(script: &str) -> Command {
         let mut c = Command::new("sh");
         c.args(["-c", script]);
@@ -1064,14 +1694,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let q = Quarantine::at(tmp.path().join("q"));
         let never = || -> Option<Engine> { panic!("no scanner may run") };
+        let cache = tmp.path().join("scan-cache");
         let stop = AtomicBool::new(false);
-        let r = run_in(&[], &q, never, &|_| {}, &stop);
+        let r = run_in(&[], &q, never, false, &cache, &|_| {}, &stop);
         assert_eq!(r.outcome, Outcome::Failed);
         assert_eq!(r.errors, ["There are no folders to scan."]);
         assert!(r.paths.is_empty());
 
         let gone = tmp.path().join("Downloads");
-        let r = run_in(std::slice::from_ref(&gone), &q, never, &|_| {}, &stop);
+        let r = run_in(
+            std::slice::from_ref(&gone),
+            &q,
+            never,
+            false,
+            &cache,
+            &|_| {},
+            &stop,
+        );
         assert_eq!(r.outcome, Outcome::Failed);
         assert!(r.errors[0].contains("no longer exists"), "{:?}", r.errors);
         assert_eq!(r.warnings.missing, [gone.display().to_string()]);
@@ -1080,6 +1719,8 @@ mod tests {
             &[tmp.path().to_path_buf(), gone],
             &q,
             || None,
+            false,
+            &cache,
             &|_| {},
             &stop,
         );
@@ -1098,6 +1739,7 @@ mod tests {
             unreadable: vec!["/d/a.part".into()],
             unreadable_count: 1,
             missing: vec![],
+            ..Default::default()
         };
         assert_eq!(w.sentences().len(), 1);
         assert!(w.sentences()[0].contains("/d/a.part"));
@@ -1105,12 +1747,285 @@ mod tests {
             unreadable: vec!["/a".into(), "/b".into()],
             unreadable_count: 900,
             missing: vec!["~/Old".into(), "~/Gone".into()],
+            unchanged: 10_900,
+            ..Default::default()
         };
         let s = w.sentences();
-        assert!(s[0].starts_with("900 files could not be read"));
-        assert!(s[1].contains("no longer exist"));
+        assert!(s[0].starts_with("10,900 files unchanged"), "{s:?}");
+        assert!(s[1].starts_with("900 files could not be read"));
+        assert!(s[2].contains("no longer exist"));
         assert!(Warnings::default().is_empty());
+        assert!(
+            !Warnings {
+                unchanged: 1,
+                ..Default::default()
+            }
+            .is_empty(),
+            "skipped files are always written down"
+        );
+        assert_eq!(thousands(11_641), "11,641");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(files(1), "1 file");
     }
+
+    #[test]
+    fn work_is_split_into_even_chunks_one_per_processor_within_clamds_threads() {
+        assert_eq!(workers(32, 10, 18_356), 10, "capped by MaxThreads");
+        assert_eq!(workers(4, 10, 18_356), 4, "one per processor");
+        assert_eq!(workers(32, 10, 100), 2, "no more than the files call for");
+        assert_eq!(workers(32, 10, 1), 1);
+        assert_eq!(workers(32, 10, 0), 1);
+        let items: Vec<u32> = (0..23).collect();
+        let parts = split_chunks(&items, 5);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [5, 5, 5, 4, 4]
+        );
+        assert_eq!(parts.concat(), items, "every file once, in order");
+        assert_eq!(split_chunks(&items[..2], 10).len(), 2, "never empty parts");
+        assert_eq!(split_chunks::<u32>(&[], 4), vec![&[] as &[u32]]);
+    }
+
+    #[test]
+    fn exit_codes_of_parallel_scanners_merge() {
+        assert_eq!(merge_codes(&[Some(0), Some(0)]), Some(0));
+        assert_eq!(merge_codes(&[Some(0), Some(1), Some(0)]), Some(1));
+        assert_eq!(merge_codes(&[Some(1), Some(2)]), Some(2));
+        assert_eq!(merge_codes(&[Some(2), Some(40)]), Some(40), "odd codes win");
+        assert_eq!(merge_codes(&[Some(0), None]), None, "a signal wins");
+        assert_eq!(merge_codes(&[]), Some(0));
+    }
+
+    #[test]
+    fn reads_clamds_thread_and_size_limits() {
+        let l =
+            parse_limits("# MaxThreads 99\nMaxThreads 6\nMaxFileSize 25M\nStreamMaxLength 10M\n");
+        assert_eq!(l.max_threads, 6);
+        assert_eq!(l.max_file_size, Some(25 * 1024 * 1024));
+        assert_eq!(parse_limits(""), ClamdLimits::default());
+        assert_eq!(
+            parse_limits("MaxFileSize 0\n").max_file_size,
+            None,
+            "no limit"
+        );
+        assert_eq!(parse_size("4096"), Some(4096));
+        assert_eq!(parse_size("2k"), Some(2048));
+        assert_eq!(parse_size("1G"), Some(1 << 30));
+        assert_eq!(parse_size("lots"), None);
+    }
+
+    #[test]
+    fn progress_counts_files_bytes_folders_rate_and_time_left() {
+        let folders = [
+            (PathBuf::from("/home/me/Downloads"), 100),
+            (PathBuf::from("/home/me/Downloads2"), 50),
+        ];
+        let mut m = Meter::new(&folders, 1_500, Engine::Daemon);
+        m.done(b"/home/me/Downloads/a", 10, Done::Unchanged);
+        m.done(b"/home/me/Downloads2/b", 10, Done::Skipped);
+        let p = m.snapshot(0.0);
+        assert_eq!((p.files_done, p.files_total), (2, Some(150)));
+        assert_eq!((p.unchanged, p.skipped), (1, 1));
+        assert_eq!(p.folders[0].done, 1, "Downloads2 is not inside Downloads");
+        assert_eq!(p.folders[1].done, 1);
+        assert_eq!(p.files_per_sec, None, "not yet");
+        assert_eq!(p.eta_secs, None);
+        // 40 files a second for two seconds.
+        for i in 0..80 {
+            let how = match i {
+                0 => Done::Found,
+                1 => Done::Unreadable,
+                _ => Done::Clean,
+            };
+            m.done(format!("/home/me/Downloads/sub/f{i}").as_bytes(), 10, how);
+            if i == 39 {
+                m.snapshot(1.0);
+            }
+        }
+        let p = m.snapshot(2.0);
+        assert_eq!(p.files_done, 82);
+        assert_eq!(p.bytes_done, 820);
+        assert_eq!((p.threats, p.unreadable), (1, 1));
+        assert_eq!(p.folders[0].done, 81);
+        assert_eq!(p.files_per_sec, Some(40.0));
+        assert_eq!(p.eta_secs, Some(2), "68 files left at 40 a second");
+        assert!((p.fraction.unwrap() - 82.0 / 150.0).abs() < 1e-6);
+        assert_eq!(p.current, "f79");
+        assert_eq!(p.folder.as_deref(), Some("/home/me/Downloads/sub"));
+        assert!(
+            p.line().contains("Scanning 82 of 150 files (55%)"),
+            "{}",
+            p.line()
+        );
+        assert!(p.line().contains("1 threat found"));
+        // The rate looks at the last few seconds only.
+        m.snapshot(10.0);
+        assert_eq!(m.snapshot(12.0).files_per_sec, Some(0.0));
+    }
+
+    #[test]
+    fn the_slow_scanner_says_so() {
+        let mut m = Meter::new(&[(PathBuf::from("/x"), 1)], 1, Engine::Daemon);
+        assert!(!m.snapshot(0.0).slow_scanner);
+        m.set_engine(Engine::Standalone);
+        let p = m.snapshot(0.1);
+        assert!(p.slow_scanner && p.engine == Some("clamscan"));
+        assert!(p.line().contains("slow scanner"));
+    }
+
+    #[test]
+    fn long_names_are_shortened_in_the_middle_and_made_safe() {
+        assert_eq!(shorten_middle("short.pdf", 60), "short.pdf");
+        let s = shorten_middle("/home/me/Documents/a/very/long/folder/name/report.pdf", 20);
+        assert_eq!(s.chars().count(), 20);
+        assert!(
+            s == "/home/me/…report.pdf",
+            "{s}"
+        );
+        assert_eq!(shorten_middle("evil\nname\u{1b}[2J", 60), "evil?name?[2J");
+        assert_eq!(short_duration(75), "1 min 15 s");
+        assert_eq!(short_duration(3700), "1 h 1 min");
+    }
+
+    #[test]
+    fn stopping_kills_every_scanner_at_once() {
+        let stop = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let mut seen = 0;
+        let r = stream_all(
+            vec![
+                sh("echo one; sleep 30"),
+                sh("echo two; sleep 30"),
+                sh("sleep 30"),
+            ],
+            &stop,
+            |_| {
+                seen += 1;
+                if seen == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(r, None);
+        assert!(started.elapsed() < Duration::from_secs(5), "promptly");
+    }
+
+    #[test]
+    fn parallel_streams_deliver_every_line_and_every_code() {
+        let mut lines = Vec::new();
+        let codes = stream_all(
+            vec![
+                sh("for i in 1 2 3; do echo /a/$i: OK; done"),
+                sh("echo /b/x: Eicar FOUND; exit 1"),
+            ],
+            &AtomicBool::new(false),
+            |l| lines.push(l.to_vec()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(codes, [Some(0), Some(1)]);
+        assert_eq!(merge_codes(&codes), Some(1));
+    }
+
+    #[test]
+    fn stopping_while_counting_scans_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = Quarantine::at(tmp.path().join("q"));
+        let r = run_in(
+            &[tmp.path().to_path_buf()],
+            &q,
+            || Some(Engine::Daemon),
+            false,
+            &tmp.path().join("cache"),
+            &|_| {},
+            &AtomicBool::new(true),
+        );
+        assert_eq!(r.outcome, Outcome::Failed);
+        assert!(r.errors[0].starts_with("Stopped"), "{:?}", r.errors);
+    }
+
+    /// With a running clamd: the real thing, end to end. Skipped elsewhere
+    /// (CI has no ClamAV).
+    #[test]
+    fn with_clamd_unchanged_files_are_skipped_findings_never_and_a_stop_is_truthful() {
+        if detect_engine() != Some(Engine::Daemon)
+            || crate::scan_cache::signature_version(Engine::Daemon).is_none()
+        {
+            eprintln!("no clamd running; skipped");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scan");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("sub/f{i}.txt")), format!("file {i}")).unwrap();
+        }
+        std::fs::write(
+            dir.join("eicar.com"),
+            concat!(
+                r"X5O!P%@AP[4\PZX54(P^)7CC)7}$",
+                "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+            ),
+        )
+        .unwrap();
+        let q = Quarantine::at(tmp.path().join("q"));
+        let cache = tmp.path().join("scan-cache");
+        let run = |full: bool, stop: &AtomicBool, progress: &dyn Fn(Progress)| {
+            run_in(
+                std::slice::from_ref(&dir),
+                &q,
+                detect_engine,
+                full,
+                &cache,
+                progress,
+                stop,
+            )
+        };
+        let no = AtomicBool::new(false);
+        let last = Mutex::new(None::<Progress>);
+        let first = run(false, &no, &|p| *last.lock().unwrap() = Some(p));
+        assert_eq!(first.outcome, Outcome::Infected, "{first:?}");
+        assert_eq!(first.warnings.unchanged, 0);
+        let p = last.lock().unwrap().clone().unwrap();
+        assert_eq!(p.phase, Phase::Finishing);
+        assert_eq!(p.files_done, 301);
+        assert_eq!(p.folders[0].done, 301);
+
+        let second = run(false, &no, &|_| {});
+        assert_eq!(second.warnings.unchanged, 300, "the clean files only");
+        assert_eq!(
+            second.outcome,
+            Outcome::Infected,
+            "the finding is scanned again"
+        );
+
+        std::fs::write(dir.join("sub/f7.txt"), "changed, and longer").unwrap();
+        let third = run(false, &no, &|_| {});
+        assert_eq!(third.warnings.unchanged, 299);
+
+        let full = run(true, &no, &|_| {});
+        assert_eq!(full.warnings.unchanged, 0, "a full scan ignores the record");
+
+        let stop = AtomicBool::new(false);
+        std::fs::remove_file(&cache).unwrap();
+        let stopped = run(false, &stop, &|p| {
+            // As the scanner starts.
+            if p.phase == Phase::Scanning {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(
+            stopped.errors[0].starts_with("Stopped after ")
+                && stopped.errors[0].ends_with("of 301 files."),
+            "{:?}",
+            stopped.errors
+        );
+    }
+
+    use std::sync::Mutex;
 
     #[test]
     fn default_targets_only_existing() {

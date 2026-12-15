@@ -173,6 +173,10 @@ pub struct Model {
     /// The user changed the folder list (`Action::ResetFolders` undoes it).
     pub folders_customised: bool,
     pub scan: ScanState,
+    /// While a scan runs: everything about how far it is (phase, files and
+    /// bytes done of total, speed, time left, per-folder progress, the
+    /// scanner in use). `None` otherwise.
+    pub scan_progress: Option<crate::scan::Progress>,
     /// "clamd" / "clamscan"; `None` when no scanner is installed.
     pub scanner: Option<String>,
     pub signature_age_secs: Option<u64>,
@@ -242,6 +246,9 @@ pub enum AgentState {
 pub enum Action {
     /// Scan these paths; an empty list means the default folders.
     Scan(Vec<String>),
+    /// As `Scan`, but every file again, also those unchanged since they
+    /// were last found clean.
+    FullScan(Vec<String>),
     StopScan,
     /// Mark an open port as expected, or flag it again.
     SetExpected {
@@ -504,6 +511,7 @@ pub fn demo() -> Model {
             age_secs: 21 * 60,
             took_ms: 89_100,
         },
+        scan_progress: None,
         scanner: Some("clamd".into()),
         signature_age_secs: Some(77 * 60),
         timeline: Timeline {

@@ -14,6 +14,7 @@ mod net;
 mod protect;
 mod quarantine;
 mod scan;
+mod scan_cache;
 mod settings;
 mod status;
 mod theme;
@@ -24,8 +25,11 @@ const HELP: &str = "Foil: security at a glance for Omarchy
 Usage:
   foil                 Open the dashboard
   foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
-  foil --scan [PATH…]  Scan PATHs (default: the folders in Foil's list, as \"Scan now\")
-                       and save the result for the dashboard (exit 1 if infected)
+  foil --scan [--full] [PATH…]
+                       Scan PATHs (default: the folders in Foil's list, as \"Scan now\")
+                       and save the result for the dashboard (exit 1 if infected).
+                       Files found clean before and unchanged since are skipped;
+                       --full scans everything again
   foil --geoip         Download or refresh the DB-IP city database for the map
   foil --firewall      Show what the firewall does and what Foil changed in it
   foil --block [--keep] ADDRESS|PORT/PROTO…
@@ -155,7 +159,10 @@ fn geoip_cli() -> std::process::ExitCode {
     }
 }
 
-fn scan_cli(paths: &[String]) -> std::process::ExitCode {
+fn scan_cli(args: &[String]) -> std::process::ExitCode {
+    use std::io::{IsTerminal, Write};
+    let full = args.iter().any(|a| a == "--full");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--full").collect();
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let targets: Vec<std::path::PathBuf> = if paths.is_empty() {
         // The same folders as "Scan now" in the window.
@@ -167,7 +174,17 @@ fn scan_cli(paths: &[String]) -> std::process::ExitCode {
     } else {
         paths.iter().map(std::path::PathBuf::from).collect()
     };
-    let report = scan::run(&targets);
+    // One line that updates itself, only on a terminal.
+    let tty = std::io::stdout().is_terminal();
+    let report = scan::run(&targets, full, &|p| {
+        if tty {
+            print!("\r\x1b[2K{}", p.line());
+            let _ = std::io::stdout().flush();
+        }
+    });
+    if tty {
+        print!("\r\x1b[2K");
+    }
     if let Err(e) = scan::save_report(&report) {
         eprintln!("foil: could not save the result: {e}");
     }
@@ -184,11 +201,17 @@ fn scan_cli(paths: &[String]) -> std::process::ExitCode {
     for w in report.warnings.sentences() {
         eprintln!("note   {w}");
     }
+    let total: u64 = report.folders.iter().map(|f| f.files).sum();
     println!(
-        "{:?} with {} in {:.1} s: {} finding(s)",
+        "{:?} with {} in {:.1} s: {}{}, {} finding(s)",
         report.outcome,
         report.engine,
         report.duration_ms as f64 / 1000.0,
+        scan::files(total),
+        match report.warnings.unchanged {
+            0 => String::new(),
+            n => format!(", {} unchanged since the last scan", scan::thousands(n)),
+        },
         report.findings.len()
     );
     match report.outcome {

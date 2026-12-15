@@ -28,30 +28,73 @@ pub struct FolderCount {
     pub capped: bool,
 }
 
+/// What identifies one state of a file: size, modification time, inode.
+/// Taken during the walk; the scan cache compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: u64,
+    pub mtime: i64,
+    pub nsec: i64,
+    pub ino: u64,
+}
+
+impl FileStamp {
+    pub fn of(m: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
+            size: m.len(),
+            mtime: m.mtime(),
+            nsec: m.mtime_nsec(),
+            ino: m.ino(),
+        }
+    }
+}
+
+/// The files a walk found, for a scan.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Regular files, with their stamp.
+    pub files: Vec<(PathBuf, FileStamp)>,
+    /// Sockets, pipes and device files: never sent to the scanner.
+    pub special: u64,
+}
+
+impl Listing {
+    fn push(&mut self, path: PathBuf, meta: Option<std::fs::Metadata>) {
+        if let Some(m) = meta {
+            self.files.push((path, FileStamp::of(&m)));
+        }
+    }
+}
+
 /// Count regular files under `target`, listing them into `list` when given.
 /// `budget` is shared across targets and decremented per file. Foil's
 /// quarantine folder is never counted.
-pub fn count(target: &Path, budget: &mut u64, list: Option<&mut Vec<PathBuf>>) -> FolderCount {
+pub fn count(target: &Path, budget: &mut u64, list: Option<&mut Listing>) -> FolderCount {
     count_except(
         target,
         budget,
         list,
         &crate::quarantine::Quarantine::default().skip_paths(),
+        &|_, _| {},
     )
 }
 
-/// `count`, never entering the folders in `skip`.
+/// `count`, never entering the folders in `skip`, calling `tick(budget
+/// left, folder)` for every folder it enters so a long walk can show
+/// progress.
 pub fn count_except(
     target: &Path,
     budget: &mut u64,
-    list: Option<&mut Vec<PathBuf>>,
+    list: Option<&mut Listing>,
     skip: &[PathBuf],
+    tick: &dyn Fn(u64, &Path),
 ) -> FolderCount {
     let walker = Walker {
         skip: skip.to_vec(),
         mounts: std::fs::read_to_string("/proc/self/mountinfo")
             .map(|t| parse_mountinfo(&t))
             .unwrap_or_default(),
+        tick,
     };
     walker.count(target, budget, list)
 }
@@ -96,14 +139,20 @@ pub fn may_cross(fstype: Option<&str>) -> bool {
     fstype.is_none_or(|t| DATA_FILESYSTEMS.contains(&t))
 }
 
-struct Walker {
+struct Walker<'a> {
     /// Folders never entered (the quarantine).
     skip: Vec<PathBuf>,
     /// Filesystem type per mounted device.
     mounts: HashMap<(u64, u64), String>,
+    tick: &'a dyn Fn(u64, &Path),
 }
 
-impl Walker {
+fn is_special(ft: &std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device()
+}
+
+impl Walker<'_> {
     fn skipped(&self, p: &Path) -> bool {
         self.skip.iter().any(|s| s == p)
     }
@@ -112,7 +161,7 @@ impl Walker {
         &self,
         target: &Path,
         budget: &mut u64,
-        mut list: Option<&mut Vec<PathBuf>>,
+        mut list: Option<&mut Listing>,
     ) -> FolderCount {
         let mut out = FolderCount {
             path: target.display().to_string(),
@@ -126,13 +175,14 @@ impl Walker {
         if meta.is_file() {
             out.files = 1;
             if let Some(l) = list {
-                l.push(target.to_path_buf());
+                l.push(target.to_path_buf(), Some(meta));
             }
             return out;
         }
         if !meta.is_dir() || self.skipped(target) {
             return out;
         }
+        (self.tick)(*budget, target);
         let dev = meta.dev();
         let mut loose = 0;
         let mut subdirs = Vec::new();
@@ -146,10 +196,14 @@ impl Walker {
                 *budget -= 1;
                 loose += 1;
                 if let Some(l) = list.as_deref_mut() {
-                    l.push(entry.path());
+                    l.push(entry.path(), entry.metadata().ok());
                 }
             } else if ft.is_dir() && !self.skipped(&entry.path()) {
                 subdirs.push(entry);
+            } else if is_special(&ft)
+                && let Some(l) = list.as_deref_mut()
+            {
+                l.special += 1;
             }
         }
         let mut children: Vec<(String, u64)> = Vec::new();
@@ -177,7 +231,7 @@ impl Walker {
         parent_dev: u64,
         budget: &mut u64,
         n: &mut u64,
-        mut list: Option<&mut Vec<PathBuf>>,
+        mut list: Option<&mut Listing>,
     ) -> bool {
         let mut stack = vec![(dir.to_path_buf(), parent_dev)];
         while let Some((d, parent_dev)) = stack.pop() {
@@ -190,6 +244,7 @@ impl Walker {
             {
                 continue;
             }
+            (self.tick)(*budget, &d);
             for entry in read_sorted(&d) {
                 // DirEntry::file_type does not follow symlinks.
                 let Ok(ft) = entry.file_type() else { continue };
@@ -200,13 +255,17 @@ impl Walker {
                     *budget -= 1;
                     *n += 1;
                     if let Some(l) = list.as_deref_mut() {
-                        l.push(entry.path());
+                        l.push(entry.path(), entry.metadata().ok());
                     }
                 } else if ft.is_dir() {
                     let p = entry.path();
                     if !self.skipped(&p) {
                         stack.push((p, dev));
                     }
+                } else if is_special(&ft)
+                    && let Some(l) = list.as_deref_mut()
+                {
+                    l.special += 1;
                 }
             }
         }
@@ -423,9 +482,17 @@ mod tests {
         }
         std::os::unix::fs::symlink("/usr", t.join("link")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", t.join("a/passwd")).unwrap();
+        std::os::unix::net::UnixListener::bind(t.join("b/socket")).unwrap();
         let mut budget = MAX_FILES;
-        let mut list = Vec::new();
-        let c = count(t, &mut budget, Some(&mut list));
+        let mut list = Listing::default();
+        let dirs = std::cell::Cell::new(0);
+        let c = count_except(t, &mut budget, Some(&mut list), &[], &|_, _| {
+            dirs.set(dirs.get() + 1)
+        });
+        assert_eq!(dirs.get(), 4, "a tick per folder");
+        assert_eq!(list.special, 1, "the socket is seen, not listed");
+        assert_eq!(list.files[0].1.size, 1, "with its stamp");
+        let list = list.files;
         assert_eq!(c.files, 5, "symlinks are not followed or counted");
         assert_eq!(
             c.children,
@@ -573,14 +640,16 @@ mod tests {
         let w = Walker {
             skip: vec![t.join("foil/quarantine")],
             mounts: HashMap::new(),
+            tick: &|_, _| {},
         };
         let mut budget = MAX_FILES;
-        let mut list = Vec::new();
+        let mut list = Listing::default();
         let c = w.count(t, &mut budget, Some(&mut list));
         assert_eq!(c.files, 2);
         assert!(
-            list.iter()
-                .all(|p| !p.starts_with(t.join("foil/quarantine")))
+            list.files
+                .iter()
+                .all(|(p, _)| !p.starts_with(t.join("foil/quarantine")))
         );
         let mut budget = MAX_FILES;
         assert_eq!(
@@ -623,6 +692,7 @@ mod tests {
             mounts: std::fs::read_to_string("/proc/self/mountinfo")
                 .map(|t| parse_mountinfo(&t))
                 .unwrap_or_default(),
+            tick: &|_, _| {},
         };
         let mut n = 0;
         let mut budget = 10;

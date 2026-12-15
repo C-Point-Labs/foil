@@ -122,6 +122,7 @@ pub fn empty() -> Model {
         local_listeners: 0,
         folders: Vec::new(),
         scan: ScanState::Never,
+        scan_progress: None,
         scanner: None,
         signature_age_secs: None,
         timeline: Timeline {
@@ -188,7 +189,7 @@ fn verdict(m: &Model) -> Verdict {
 pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
     let mut answer = Ok(None);
     match action {
-        Action::Scan(_) => {
+        Action::Scan(_) | Action::FullScan(_) => {
             m.scan = ScanState::Running {
                 fraction: Some(0.0),
                 current: m

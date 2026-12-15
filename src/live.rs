@@ -264,7 +264,8 @@ impl Live {
     /// Carry out an action, blocking. See `model::perform`.
     pub fn perform(&self, action: Action) -> Result<Option<String>, String> {
         let result = match action {
-            Action::Scan(paths) => self.scan(paths).map(|()| None),
+            Action::Scan(paths) => self.scan(paths, false).map(|()| None),
+            Action::FullScan(paths) => self.scan(paths, true).map(|()| None),
             Action::StopScan => {
                 lock(&self.shared).stop.store(true, Ordering::Relaxed);
                 Ok(None)
@@ -321,16 +322,13 @@ impl Live {
         result
     }
 
-    fn scan(&self, paths: Vec<String>) -> Result<(), String> {
+    fn scan(&self, paths: Vec<String>, full: bool) -> Result<(), String> {
         let stop = {
             let mut s = lock(&self.shared);
             if s.scan.is_some() {
                 return Err("A scan is already running.".into());
             }
-            s.scan = Some(Progress {
-                fraction: None,
-                current: "Starting".into(),
-            });
+            s.scan = Some(Progress::starting());
             s.stop = Arc::new(AtomicBool::new(false));
             s.stop.clone()
         };
@@ -355,10 +353,11 @@ impl Live {
         let last = Mutex::new(Instant::now() - Duration::from_secs(1));
         let report = scan::run_with(
             &targets,
+            full,
             &|p| {
                 lock(&self.shared).scan = Some(p);
                 let mut l = lock(&last);
-                if l.elapsed() >= Duration::from_millis(150) {
+                if l.elapsed() >= Duration::from_millis(100) {
                     *l = Instant::now();
                     drop(l);
                     self.changed();
@@ -368,6 +367,12 @@ impl Live {
         );
         drop(running);
         if stop.load(Ordering::Relaxed) {
+            // A stopped scan replaces the last result only when it found
+            // something; what it found must show.
+            if !report.findings.is_empty() {
+                scan::save_report(&report)
+                    .map_err(|e| format!("Could not save the scan result: {e}"))?;
+            }
             return Ok(());
         }
         if crate::settings::current().keep_history {
@@ -653,6 +658,7 @@ pub fn assemble(i: Inputs) -> Model {
         local_listeners: i.snap.listening().filter(|s| !s.is_exposed()).count(),
         folders,
         scan,
+        scan_progress: i.running.clone(),
         scanner: i.engine.map(|e| e.label().to_string()),
         signature_age_secs: i.sig_age.map(|d| d.as_secs()),
         timeline: i.timeline,
