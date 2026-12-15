@@ -759,6 +759,70 @@ impl Painter for Globe {
             let tw = pen::size(&l).0;
             out.text(&l, if flush_right { x - tw } else { x }, y, t.muted);
         }
+        // Where each number goes: up and to the right of its dot, unless
+        // places crowd; then away from its neighbours (and from home), and
+        // pushed clear of the other numbers.
+        let mut marks: Vec<Option<(f64, f64)>> = vec![None; placed.len()];
+        {
+            const REACH: f64 = 30.0;
+            const OUT: f64 = 13.0;
+            const CLEAR: f64 = 13.0;
+            let mut pts: Vec<(f64, f64)> = (0..placed.len())
+                .filter(|i| shown[*i] > 0.5)
+                .map(|i| spots[i])
+                .collect();
+            if let Some(hv) = home
+                && hv[2] > 0.0
+            {
+                pts.push(pr.scr(hv, 1.0));
+            }
+            for i in 0..placed.len() {
+                if nums[i].is_none() || shown[i] <= 0.5 {
+                    continue;
+                }
+                let (x, y) = spots[i];
+                let (mut ax, mut ay) = (0.0, 0.0);
+                for &(qx, qy) in &pts {
+                    let (dx, dy) = (x - qx, y - qy);
+                    let d = dx.hypot(dy);
+                    if d > 0.5 && d < REACH {
+                        let k = (1.0 - d / REACH) / d;
+                        ax += dx * k;
+                        ay += dy * k;
+                    }
+                }
+                let a = ax.hypot(ay);
+                let (ux, uy) = if a > 0.05 {
+                    (ax / a, ay / a)
+                } else {
+                    (0.74, -0.67)
+                };
+                marks[i] = Some((x + ux * OUT, y + uy * OUT));
+            }
+            for _ in 0..6 {
+                for i in 0..marks.len() {
+                    for j in (i + 1)..marks.len() {
+                        let (Some(a), Some(b)) = (marks[i], marks[j]) else {
+                            continue;
+                        };
+                        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                        let d = dx.hypot(dy);
+                        if d >= CLEAR {
+                            continue;
+                        }
+                        // Stacked exactly: part them along a fixed line.
+                        let (ux, uy) = if d > 0.01 {
+                            (dx / d, dy / d)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        let push = (CLEAR - d) / 2.0;
+                        marks[i] = Some((a.0 - ux * push, a.1 - uy * push));
+                        marks[j] = Some((b.0 + ux * push, b.1 + uy * push));
+                    }
+                }
+            }
+        }
         // A dot for each place on the near side; nothing on the rim.
         for (i, p) in placed.iter().enumerate() {
             let near = shown[i];
@@ -768,14 +832,8 @@ impl Painter for Globe {
             let target = Target::Place(p.label.clone());
             let (x, y) = spots[i];
             let lit = app.is_sel(&target) || app.is_hover(&target);
-            if let Some(n) = nums[i].filter(|_| near > 0.5) {
-                labels::legend_mark(
-                    out,
-                    x + 10.0,
-                    y - 9.0,
-                    n,
-                    if lit { t.strong } else { t.muted },
-                );
+            if let (Some(n), Some((mx, my))) = (nums[i], marks[i]) {
+                labels::legend_mark(out, mx, my, n, if lit { t.strong } else { t.muted });
             }
             let _ = lit;
             pen::set_a(cr, place_colour(app, &m, p, &target, &t), near);

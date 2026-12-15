@@ -777,6 +777,8 @@ impl App {
                     app.toggle_hl(&name);
                 }
             });
+            // Flush left in its (equal) column, so the squares line up.
+            b.set_halign(gtk::Align::Start);
             w.legend.append(&b);
         }
         if let Some(b) = w.legend.parent() {
@@ -1854,15 +1856,20 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     legend.set_selection_mode(gtk::SelectionMode::None);
     legend.set_column_spacing(4);
     legend.set_row_spacing(2);
-    legend.set_max_children_per_line(8);
-    legend.set_homogeneous(false);
-    legend.set_halign(gtk::Align::Start);
+    // Equal columns, so the squares line up from row to row.
+    legend.set_homogeneous(true);
+    legend.set_halign(gtk::Align::Fill);
+    legend.set_min_children_per_line(2);
+    legend.set_max_children_per_line(3);
     let legend_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     legend_box.add_css_class("foil-legend");
-    legend_box.append(&label(
-        "Programs on the globe and the timeline",
-        &["foil-muted", "foil-small"],
+    // Short, and free to wrap: this line must never set the column's width.
+    let legend_title = label("Programs", &["foil-muted", "foil-small"]);
+    legend_title.set_wrap(true);
+    legend_title.set_tooltip_text(Some(
+        "Each program's colour on the globe and the timeline. Click one to follow it.",
     ));
+    legend_box.append(&legend_title);
     legend_box.append(&legend);
     inspector.set_legend(&legend_box);
     list.set_legend(&legend_box);

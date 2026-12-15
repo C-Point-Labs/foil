@@ -775,6 +775,8 @@ scrolledwindow.foil-page > viewport, scrolledwindow.foil-page { background: none
 .foil-pair { border-bottom: 1px solid @foil_hair; }
 .foil-pair > button.foil-row { border-bottom: none; }
 .foil-drawer { background-color: @window_bg_color; border-left: 1px solid @foil_border; }
+/* Room for two lines always, so a longer verdict does not move the page. */
+.foil-verdict { min-height: 39px; }
 .foil-verdict link { color: @foil_strong; text-decoration-line: underline; }
 .foil-verdict link:hover { color: @foil_accent; }
 "#;
