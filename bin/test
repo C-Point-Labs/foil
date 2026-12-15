@@ -3,6 +3,10 @@
 # self-check and a smoke run that opens the window and closes it again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The helper first: Foil is built with its SHA-256, as bin/install does.
+(cd helper && cargo build --release --quiet)
+FOIL_HELPER_SHA256=$(sha256sum helper/target/release/foil-helper | cut -d' ' -f1)
+export FOIL_HELPER_SHA256
 
 cargo fmt --check
 cargo clippy --all-targets --quiet -- -D warnings

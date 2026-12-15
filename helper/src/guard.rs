@@ -160,22 +160,47 @@ fn name_servers(resolv: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-/// 22 unless the configuration names other ports.
+/// 22 unless the configuration names other ports, and every port a
+/// `ListenAddress host:port` line names.
 fn ssh_ports(config: &str) -> Vec<u16> {
-    let mut ports: Vec<u16> = config
-        .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            if !words.next()?.eq_ignore_ascii_case("port") {
-                return None;
-            }
-            words.next()?.parse().ok()
-        })
-        .collect();
+    let mut ports = Vec::new();
+    let mut listen = Vec::new();
+    for line in config.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(key), Some(value)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("port") {
+            ports.extend(value.parse::<u16>().ok());
+        } else if key.eq_ignore_ascii_case("listenaddress") {
+            listen.extend(listen_port(value));
+        }
+    }
     if ports.is_empty() {
         ports.push(22);
     }
+    for p in listen {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
     ports
+}
+
+/// The port of a `ListenAddress` value: "host:port", "[v6]:port". A bare
+/// address (also a bare IPv6 address, full of colons) names no port.
+fn listen_port(value: &str) -> Option<u16> {
+    let port = match value.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:")?.1,
+        None => {
+            let (host, port) = value.split_once(':')?;
+            if port.contains(':') || host.is_empty() {
+                return None;
+            }
+            port
+        }
+    };
+    port.parse().ok()
 }
 
 /// The remote ends of established connections to one of `ports` here, from
@@ -322,6 +347,20 @@ mod tests {
     fn reads_the_ssh_ports() {
         assert_eq!(ssh_ports("#Port 22\nPasswordAuthentication no\n"), [22]);
         assert_eq!(ssh_ports("Port 2222\n  port 22\n"), [2222, 22]);
+    }
+
+    #[test]
+    fn a_port_named_with_the_listen_address_counts_too() {
+        let config = "ListenAddress 192.168.178.15:2222\n\
+                      ListenAddress [2001:db8::1]:2200\n\
+                      ListenAddress ::\n\
+                      ListenAddress 0.0.0.0\n\
+                      listenaddress host.lan:2201 rdomain x\n";
+        assert_eq!(ssh_ports(config), [22, 2222, 2200, 2201]);
+        assert_eq!(
+            ssh_ports("Port 2022\nListenAddress 10.0.0.1:2022\n"),
+            [2022]
+        );
     }
 
     #[test]

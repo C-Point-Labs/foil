@@ -205,11 +205,27 @@ pub fn anywhere(net: &str) -> bool {
 }
 
 impl Tuple {
+    /// What the rule does, without ufw's logging mark: a rule added with
+    /// "log" or "log-all" is written "allow_log", "deny_log-all", and so on.
+    pub fn verb(&self) -> &str {
+        self.action.split('_').next().unwrap_or("")
+    }
+
     /// The target this rule blocks, when it has exactly the shape Foil
     /// writes: deny everything out to one address, or deny everything in to
     /// one port. Any other rule is not a block of a target.
     pub fn target(&self) -> Option<Target> {
-        if self.action != "deny" || self.app || self.sport != "any" || !anywhere(&self.src) {
+        if self.action != "deny" {
+            return None;
+        }
+        self.blocks()
+    }
+
+    /// The target this rule blocks in Foil's shape, also when it logs what
+    /// it blocks ("deny_log"): such a rule is never Foil's own, but it
+    /// blocks the target all the same.
+    fn blocks(&self) -> Option<Target> {
+        if self.verb() != "deny" || self.app || self.sport != "any" || !anywhere(&self.src) {
             return None;
         }
         match self.direction.as_str() {
@@ -280,8 +296,31 @@ impl Files {
     /// Foil leaves such a rule alone: adding its own would relabel it.
     pub fn foreign(&self, target: Target) -> bool {
         self.all()
-            .any(|t| t.target() == Some(target) && t.life().is_none())
+            .any(|t| t.blocks() == Some(target) && (t.target().is_none() || t.life().is_none()))
     }
+}
+
+/// A setting in ufw's `ufw.conf` or `/etc/default/ufw`, as ufw itself reads
+/// it: `KEY=value` at the start of a line, quotes taken off, lower case; a
+/// later line wins over an earlier one.
+pub fn setting(text: &str, key: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let (k, value) = line.split_once('=')?;
+        if !k.eq_ignore_ascii_case(key) {
+            return None;
+        }
+        let value = value.trim_end().trim_matches(|c| c == '"' || c == '\'');
+        let word = !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        word.then(|| value.to_ascii_lowercase())
+    })
+}
+
+/// ufw is set to be on, read from the text of `/etc/ufw/ufw.conf`.
+pub fn enabled(conf: &str) -> bool {
+    setting(conf, "ENABLED").as_deref() == Some("yes")
 }
 
 /// The arguments for `ufw` that add a block. Foil's rules go first so a
@@ -507,6 +546,73 @@ mod tests {
             v6: String::new(),
         };
         assert_eq!(files.changes(), []);
+    }
+
+    #[test]
+    fn a_logged_rule_does_the_same_as_an_unlogged_one() {
+        let t = tuples(
+            &[
+                rule("allow_log tcp 22 0.0.0.0/0 any 0.0.0.0/0 in", None),
+                rule("deny_log-all tcp 80 0.0.0.0/0 any 0.0.0.0/0 in", None),
+                rule("limit tcp 2222 0.0.0.0/0 any 0.0.0.0/0 in", None),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            t.iter().map(Tuple::verb).collect::<Vec<_>>(),
+            ["allow", "deny", "limit"]
+        );
+    }
+
+    #[test]
+    fn a_logged_block_is_someone_elses_never_foils() {
+        let files = Files {
+            v4: [
+                rule("deny_log any any 203.0.113.7 any 0.0.0.0/0 out", None),
+                rule(
+                    "deny_log tcp 7073 0.0.0.0/0 any 0.0.0.0/0 in",
+                    Some("foil:keep"),
+                ),
+            ]
+            .concat(),
+            v6: String::new(),
+        };
+        // Foil never writes a logged rule, so never lists or removes one...
+        assert_eq!(files.changes(), []);
+        // ...but knows it already blocks the target, and leaves it be.
+        assert!(files.foreign(Target::address("203.0.113.7").unwrap()));
+        assert!(files.foreign(Target::Port(7073, Proto::Tcp)));
+        assert!(!files.foreign(Target::Port(7073, Proto::Udp)));
+    }
+
+    #[test]
+    fn ufw_conf_is_read_the_way_ufw_reads_it() {
+        for on in [
+            "ENABLED=yes\n",
+            "ENABLED=\"yes\"\n",
+            "ENABLED='yes'\n",
+            "# ENABLED=no\nENABLED=YES\n",
+            "ENABLED=no\nENABLED=yes\n",
+            "LOGLEVEL=low\nenabled=yes  \n",
+        ] {
+            assert!(enabled(on), "{on:?}");
+        }
+        for off in [
+            "",
+            "ENABLED=no\n",
+            "ENABLED=yes\nENABLED=no\n",
+            "#ENABLED=yes\n",
+            " ENABLED=yes\n",
+            "ENABLED = yes\n",
+            "ENABLED=\n",
+            "NOT_ENABLED=yes\n",
+        ] {
+            assert!(!enabled(off), "{off:?}");
+        }
+        assert_eq!(
+            setting("DEFAULT_INPUT_POLICY=\"DROP\"\n", "DEFAULT_INPUT_POLICY").as_deref(),
+            Some("drop")
+        );
     }
 
     #[test]

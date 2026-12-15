@@ -169,6 +169,7 @@ impl Live {
         }
         let customised = self.with_saved(|s| s.0.is_customised());
         let running = shared.scan.clone();
+        let fw = crate::firewall::read();
         let mut m = assemble(Inputs {
             now,
             snap: &snap,
@@ -189,16 +190,10 @@ impl Live {
             folders_customised: customised,
             home_dir: &home,
             settings,
+            firewall: fw.status,
         });
         drop(shared);
-        let fw = crate::firewall::read();
         m.protection = crate::protect::protection(&fw);
-        if fw.status == crate::firewall::Status::Off && m.verdict.level == status::Level::Ok {
-            m.verdict = crate::model::Verdict {
-                level: status::Level::Warn,
-                text: "Worth a look: the firewall is off".into(),
-            };
-        }
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_some();
         enrich(&mut m, now, &mut lock(&self.seen));
@@ -591,6 +586,8 @@ pub struct Inputs<'a> {
     pub folders_customised: bool,
     pub home_dir: &'a Path,
     pub settings: crate::settings::Settings,
+    /// The firewall's state: part of the verdict.
+    pub firewall: crate::firewall::Status,
 }
 
 /// The scan as the window shows it (`ScanProgress`), from what the scanner
@@ -723,7 +720,9 @@ pub fn stale(age: Duration, refresh_secs: u64) -> bool {
 
 /// Build the model from what was read. Pure, for tests.
 pub fn assemble(i: Inputs) -> Model {
-    let v = status::evaluate_with(i.engine, i.sig_age, i.report, i.snap, i.now, i.expected);
+    let v = status::evaluate_with(
+        i.engine, i.sig_age, i.report, i.snap, i.firewall, i.now, i.expected,
+    );
     let mut open_ports: Vec<OpenPort> = unique_exposed(i.snap)
         .iter()
         .zip(i.open_for.iter().copied().chain(std::iter::repeat(0)))
@@ -1109,6 +1108,7 @@ mod tests {
             process: Some(process.into()),
             pid: Some(1),
             shielded: false,
+            server: false,
         }
     }
 
@@ -1125,6 +1125,7 @@ mod tests {
             process: Some("firefox".into()),
             pid: Some(2),
             shielded: false,
+            server: false,
         }
     }
 
@@ -1288,6 +1289,7 @@ mod tests {
                 folders_customised: targets.iter().any(|t| !t.default),
                 home_dir: home,
                 settings,
+                firewall: crate::firewall::Status::On,
             })
         };
         let build = |targets: &[Target], counts: &HashMap<String, FolderCount>| {

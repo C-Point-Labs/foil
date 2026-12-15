@@ -435,7 +435,7 @@ pub enum Subject {
 /// The model of the live machine (`demo` when `FOIL_DEMO=1`). Reads /proc and
 /// a few small files; cheap enough to call every few seconds.
 pub fn live() -> Model {
-    if std::env::var_os("FOIL_DEMO").is_some_and(|v| v == "1") {
+    if is_demo() {
         return demo();
     }
     crate::live::get().model()
@@ -453,10 +453,22 @@ pub fn perform(action: Action) -> Result<Option<String>, String> {
 /// rule, or the sentence why Foil refuses it. Changes nothing; blocking
 /// (it asks Foil's helper), so call it off the main thread.
 pub fn confirm(act: &crate::protect::Act) -> Result<Confirm, String> {
-    if std::env::var_os("FOIL_DEMO").is_some() {
+    if is_demo() {
         return Ok(crate::protect::sample(act));
     }
     crate::protect::confirm(act)
+}
+
+/// `FOIL_DEMO` is set to a variant ("1", "threat", …): the window shows the
+/// fixed demo and plays actions out on it. Empty or "0" is the real
+/// machine, also for what a confirmation shows, so what is confirmed is
+/// what runs.
+pub fn is_demo() -> bool {
+    demo_value(std::env::var("FOIL_DEMO").ok().as_deref())
+}
+
+fn demo_value(v: Option<&str>) -> bool {
+    v.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Goes up by one whenever the model changed because of an action or scan
@@ -839,6 +851,18 @@ pub fn program_totals(places: &[Place], also: &[String]) -> Vec<ProgramTotal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foil_demo_means_the_same_to_the_window_and_to_a_confirmation() {
+        for on in ["1", "threat", "scan"] {
+            assert!(demo_value(Some(on)), "{on}");
+        }
+        // "0" and empty are the real machine: no sample commands shown for
+        // an action that then runs for real.
+        for off in [None, Some(""), Some("0")] {
+            assert!(!demo_value(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn demo_is_consistent() {

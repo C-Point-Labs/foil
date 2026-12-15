@@ -90,8 +90,8 @@ foil --unblock ADDRESS|PORT/PROTO... | --all  # remove blocks Foil added
 
 Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the firewall already keeps other computers out of does not count as open. What is left can be acted on from the inspector:
 
-- A place on the globe: **Block this address** (nothing on this computer can reach it any more; open connections are closed).
-- An open port: **Close this port** (other computers can no longer connect; the program keeps working here).
+- A place on the globe: **Block this address** (nothing on this computer can reach it any more; open TCP connections are closed, and with `conntrack` installed all other open traffic too).
+- An open port: **Close this port** (other computers can no longer connect; the program keeps working here). A port that may belong to a Docker container is never called closed: Docker lets other computers reach it past the firewall's rules.
 - A program behind a port or a place: **Stop** it (your own programs only; this is the one action Foil cannot undo).
 - The firewall being off: **Turn on**. Foil never turns it off.
 
@@ -103,6 +103,7 @@ Every action first shows what will happen in plain words, with the exact firewal
 - The helper accepts six fixed requests (block an address, close a port, remove a block, remove all, firewall on, expire) and nothing else. Arguments are parsed into typed values and passed to `/usr/bin/ufw` as a fixed list of words: no shell, no rule text from outside. It refuses anything that would cut you off: this computer's own addresses, the router, the name servers, and a remote login in use.
 - Foil's rules carry a label (`foil:…`) in ufw's own files. Foil lists and removes only rules with that label and of the exact shape it writes; your rules and Omarchy's are never touched.
 - Blocks "until restart" are taken out at start-up by `foil-expire.service`, which runs the helper with no input.
+- `foil` carries the SHA-256 of the helper it was built with (`bin/install` sets it). It only ever offers to set up a helper copy with exactly that digest, checked again right before the password prompt; a plain `cargo build` never offers to set one up.
 - Scans use `clamdscan --fdpass`, so the daemon only sees files you can read.
 - Quarantine moves a file to `~/.local/share/foil/quarantine` (directory `0700`), read-only and non-executable. Symlinks are refused.
 - The network view reads `/proc/net`. Processes of other users (system services) show as "system", because Foil does not ask for privileges to inspect them.

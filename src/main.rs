@@ -69,11 +69,13 @@ fn self_check() -> std::process::ExitCode {
     let engine = scan::detect_engine();
     let snap = net::snapshot();
     let report = scan::load_report();
+    // The same verdict as the window's, the firewall included.
     let verdict = status::evaluate(
         engine,
         scan::signature_age(),
         report.as_ref(),
         &snap,
+        firewall::read().status,
         scan::now(),
     );
     println!("verdict:  {} ({:?})", verdict.headline, verdict.level);

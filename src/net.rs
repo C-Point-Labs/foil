@@ -36,9 +36,15 @@ pub struct Socket {
     pub inode: u64,
     pub process: Option<String>,
     pub pid: Option<u32>,
-    /// The firewall keeps other computers out of this listener, so it does
-    /// not count as open to the network (`firewall::shield` sets this).
+    /// Other computers cannot reach this listener, so it does not count as
+    /// open to the network: the firewall keeps them out (`firewall::shield`
+    /// sets this), or it listens only on a network for containers here.
     pub shielded: bool,
+    /// An unconnected UDP socket on a client port that is known to be a
+    /// server all the same: it belongs to the system, has stayed open
+    /// across readings, or a firewall rule lets others in to its port
+    /// (`snapshot` sets this).
+    pub server: bool,
 }
 
 impl Socket {
@@ -46,29 +52,34 @@ impl Socket {
         match self.proto {
             Proto::Tcp => self.state == 0x0A,
             // UDP has no listen state. An unconnected socket on a port below
-            // the ephemeral range is a server; above it, usually a client.
+            // the ephemeral range is a server; above it, usually a client,
+            // unless Foil found out it is a server (`server`).
             Proto::Udp => {
-                self.remote_port == 0
-                    && self.remote.is_unspecified()
-                    && self.local_port < ephemeral_low()
+                self.unconnected_udp() && (self.local_port < ephemeral_low() || self.server)
             }
         }
+    }
+
+    fn unconnected_udp(&self) -> bool {
+        self.proto == Proto::Udp && self.remote_port == 0 && self.remote.is_unspecified()
     }
 
     pub fn is_established(&self) -> bool {
         self.proto == Proto::Tcp && self.state == 0x01
     }
 
-    /// Listening on every interface (0.0.0.0 or ::), so reachable from the
-    /// network unless a firewall blocks it. Binds to one specific address
-    /// (loopback, a container bridge) are not counted.
+    /// Listening where other computers can reach it, unless the firewall
+    /// keeps them out.
     pub fn is_exposed(&self) -> bool {
-        self.is_listening() && self.local.is_unspecified() && !self.shielded
+        self.listens_to_network() && !self.shielded
     }
 
-    /// Listening on every interface, whatever the firewall does with it.
-    pub fn is_bound_to_all(&self) -> bool {
-        self.is_listening() && self.local.is_unspecified()
+    /// Listening on an address other computers can send to: every
+    /// interface (0.0.0.0 or ::), or one address on the local network or the
+    /// internet. Not this computer's own (loopback) or link-local ones.
+    /// Whatever the firewall does with it.
+    pub fn listens_to_network(&self) -> bool {
+        self.is_listening() && reachable_bind(self.local)
     }
 
     pub fn process_label(&self) -> String {
@@ -78,6 +89,17 @@ impl Socket {
             _ if self.uid == 0 => "system (root)".into(),
             _ => "system".into(),
         }
+    }
+}
+
+/// An address a listener can be bound to that other computers can reach.
+fn reachable_bind(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => reachable_bind(IpAddr::V4(v4)),
+            None => !v6.is_loopback() && !v6.is_unicast_link_local(),
+        },
     }
 }
 
@@ -147,6 +169,7 @@ pub fn parse_proc_net(text: &str, proto: Proto) -> Vec<Socket> {
                 process: None,
                 pid: None,
                 shielded: false,
+                server: false,
             })
         })
         .collect()
@@ -242,9 +265,118 @@ impl Snapshot {
 
 /// Take a snapshot of all sockets on this machine.
 pub fn snapshot() -> Snapshot {
+    let fw = crate::firewall::read();
     let mut snap = snapshot_from(Path::new("/proc"));
-    crate::firewall::read().shield(&mut snap);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let next = mark_servers(
+            &mut snap.sockets,
+            seen.as_ref().unwrap_or(&HashMap::new()),
+            std::time::Instant::now(),
+            |port| fw.names_port(port, crate::firewall::Proto::Udp),
+        );
+        *seen = Some(next);
+    }
+    fw.shield(&mut snap);
+    snap.order();
     snap
+}
+
+/// When each unconnected UDP socket on a client port was first seen, by
+/// inode: one that stays is a server.
+static SEEN: std::sync::Mutex<Option<HashMap<u64, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// How long an unconnected UDP socket must stay open to count as a server.
+/// A client's lasts a moment (one name lookup); a server's, as long as it
+/// runs.
+const STAYS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Mark unconnected UDP sockets on client ports, bound where the network
+/// can reach them, as servers when a firewall rule lets others in to their
+/// port or they were already there in an earlier reading at least `STAYS`
+/// ago. Returns the first sightings to keep for the next reading.
+fn mark_servers(
+    sockets: &mut [Socket],
+    seen: &HashMap<u64, std::time::Instant>,
+    now: std::time::Instant,
+    named: impl Fn(u16) -> bool,
+) -> HashMap<u64, std::time::Instant> {
+    let mut next = HashMap::new();
+    for s in sockets
+        .iter_mut()
+        .filter(|s| s.unconnected_udp() && reachable_bind(s.local))
+    {
+        // Kernel sockets (WireGuard) have no inode to follow, and belong
+        // to the system, which `snapshot_from` already counts.
+        let first = (s.inode != 0).then(|| {
+            *next
+                .entry(s.inode)
+                .or_insert(*seen.get(&s.inode).unwrap_or(&now))
+        });
+        let stayed = first.is_some_and(|f| now.saturating_duration_since(f) >= STAYS);
+        if stayed || named(s.local_port) {
+            s.server = true;
+        }
+    }
+    next
+}
+
+/// Interfaces for containers and virtual machines on this computer.
+fn bridge(iface: &str) -> bool {
+    // Docker names a network of its own "br-" and twelve hex digits.
+    let docker_net = iface
+        .strip_prefix("br-")
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    docker_net
+        || [
+            "docker", "virbr", "podman", "cni", "lxcbr", "lxdbr", "incusbr",
+        ]
+        .iter()
+        .any(|p| iface.starts_with(p))
+}
+
+/// This computer's own addresses, from `/proc/net/fib_trie` (IPv4) and
+/// `/proc/net/if_inet6`. `None` when they cannot be read.
+fn own_addresses(proc_root: &Path) -> Option<Vec<IpAddr>> {
+    let trie = std::fs::read_to_string(proc_root.join("net/fib_trie")).ok()?;
+    let mut out = Vec::new();
+    let mut last = None;
+    for line in trie.lines() {
+        let line = line.trim_start();
+        if let Some(addr) = line.strip_prefix("|-- ") {
+            last = addr.trim().parse::<Ipv4Addr>().ok();
+        } else if line.starts_with("/32 host LOCAL")
+            && let Some(ip) = last
+        {
+            out.push(IpAddr::V4(ip));
+        }
+    }
+    let v6 = std::fs::read_to_string(proc_root.join("net/if_inet6")).unwrap_or_default();
+    out.extend(v6.lines().filter_map(|l| {
+        let hex = l.split_whitespace().next()?;
+        Some(IpAddr::V6(Ipv6Addr::from(
+            u128::from_str_radix(hex, 16).ok()?,
+        )))
+    }));
+    (!out.is_empty()).then_some(out)
+}
+
+/// The IPv4 networks of container and VM bridges, from `/proc/net/route`.
+fn bridge_nets(route: &str) -> Vec<(u32, u32)> {
+    route
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if !bridge(f.first()?) {
+                return None;
+            }
+            let hex = |s: &str| u32::from_str_radix(s, 16).ok().map(u32::swap_bytes);
+            let (net, mask) = (hex(f.get(1)?)?, hex(f.get(7)?)?);
+            (mask != 0).then_some((net, mask))
+        })
+        .collect()
 }
 
 pub fn snapshot_from(proc_root: &Path) -> Snapshot {
@@ -260,20 +392,56 @@ pub fn snapshot_from(proc_root: &Path) -> Snapshot {
         }
     }
     let owners = socket_owners(proc_root);
+    let bridges =
+        bridge_nets(&std::fs::read_to_string(proc_root.join("net/route")).unwrap_or_default());
+    let own = own_addresses(proc_root);
     for s in &mut sockets {
         if let Some((pid, name)) = owners.get(&s.inode) {
             s.pid = Some(*pid);
             s.process = Some(name.clone());
         }
+        // Another user's (a system service's) unconnected UDP socket is a
+        // server: the system does not make passing client sockets bound to
+        // the network.
+        if s.unconnected_udp() && s.process.is_none() && reachable_bind(s.local) {
+            s.server = true;
+        }
+        // Bound to this computer's address on a container network: only
+        // those containers can reach it.
+        if let IpAddr::V4(v4) = s.local {
+            let ip = u32::from(v4);
+            if bridges.iter().any(|(net, mask)| ip & mask == *net) {
+                s.shielded = true;
+            }
+        }
+        // Bound to an address no network card here has (a service set to
+        // listen on a container network that is not up): nobody can reach
+        // it.
+        let local = match s.local {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(s.local, IpAddr::V4),
+            v4 => v4,
+        };
+        if !local.is_unspecified() && own.as_ref().is_some_and(|own| !own.contains(&local)) {
+            s.shielded = true;
+        }
     }
-    // Stable order: exposed listeners first, then by port.
-    sockets.sort_by_key(|s| (!s.is_exposed(), !s.is_listening(), s.local_port));
-    Snapshot { sockets }
+    let mut snap = Snapshot { sockets };
+    snap.order();
+    snap
+}
+
+impl Snapshot {
+    /// Stable order: exposed listeners first, then by port.
+    fn order(&mut self) {
+        self.sockets
+            .sort_by_key(|s| (!s.is_exposed(), !s.is_listening(), s.local_port));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22345 1 0000000000000000 100 0 0 10 0\n\
@@ -311,26 +479,152 @@ mod tests {
         assert!(s[1].is_exposed());
     }
 
-    #[test]
-    fn udp_servers_vs_clients_and_reuseport() {
-        let udp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+    const UDP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
    1: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 100 2 0000000000000000 0\n\
    2: 00000000:A2A9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 101 2 0000000000000000 0\n\
    3: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 102 2 0000000000000000 0\n\
-   4: 010011AC:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 103 2 0000000000000000 0\n";
-        let snap = Snapshot {
-            sockets: parse_proc_net(udp, Proto::Udp),
-        };
+   4: 010011AC:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 103 2 0000000000000000 0\n\
+   5: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 0 2 0000000000000000 0\n\
+   6: 00000000:D045 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 105 2 0000000000000000 0\n\
+   7: 0100007F:D046 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 106 2 0000000000000000 0\n";
+
+    const ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+wlp194s0\t00000000\t01B2A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+wlp194s0\t00B2A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n\
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+
+    /// A fake /proc with these UDP sockets and routes, where the user owns
+    /// inodes 101 (port 41641) and 105 (localsend on 53317).
+    fn udp_proc() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("net")).unwrap();
+        std::fs::write(root.path().join("net/udp"), UDP).unwrap();
+        std::fs::write(root.path().join("net/route"), ROUTE).unwrap();
+        for (pid, name, inode) in [("4242", "tailscaled", 101), ("4300", "localsend", 105)] {
+            let p = root.path().join(pid);
+            std::fs::create_dir_all(p.join("fd")).unwrap();
+            std::fs::write(p.join("comm"), format!("{name}\n")).unwrap();
+            std::os::unix::fs::symlink(format!("socket:[{inode}]"), p.join("fd/3")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn udp_servers_vs_clients_and_reuseport() {
+        let root = udp_proc();
+        let snap = snapshot_from(root.path());
+        let port = |p: u16| snap.sockets.iter().find(|s| s.local_port == p).unwrap();
         assert!(
-            !snap.sockets[1].is_listening(),
-            "ephemeral port is a client"
+            !port(41641).is_listening(),
+            "a user's high port is a client"
         );
-        assert_eq!(snap.listening().count(), 2, "reuseport duplicates collapse");
+        assert!(
+            !port(53317).is_listening(),
+            "until it stays or a rule names it"
+        );
         assert_eq!(
-            snap.exposed().count(),
-            1,
-            "172.17.0.1 bridge bind is not exposed"
+            snap.exposed().map(|s| s.local_port).collect::<Vec<_>>(),
+            [53, 51820],
+            "reuseport duplicates collapse; 172.17.0.1 is on Docker's bridge"
         );
+        assert!(
+            port(51820).is_listening(),
+            "a kernel (WireGuard) socket is a server"
+        );
+        assert!(
+            !port(53318).listens_to_network(),
+            "loopback is this computer only"
+        );
+    }
+
+    #[test]
+    fn a_high_port_udp_server_counts_once_it_stays_or_a_rule_names_it() {
+        let root = udp_proc();
+        let t0 = std::time::Instant::now();
+        let mut first = snapshot_from(root.path());
+        let seen = mark_servers(&mut first.sockets, &HashMap::new(), t0, |_| false);
+        assert_eq!(first.exposed().count(), 2, "nothing new on the first look");
+        // A moment later, the same sockets: not long enough to tell.
+        let mut soon = snapshot_from(root.path());
+        let seen = mark_servers(
+            &mut soon.sockets,
+            &seen,
+            t0 + Duration::from_secs(2),
+            |_| false,
+        );
+        assert_eq!(soon.exposed().count(), 2);
+        // Still there five seconds on: servers.
+        let mut later = snapshot_from(root.path());
+        let seen = mark_servers(&mut later.sockets, &seen, t0 + STAYS, |_| false);
+        later.order();
+        assert_eq!(
+            later.exposed().map(|s| s.local_port).collect::<Vec<_>>(),
+            [53, 41641, 51820, 53317]
+        );
+        // A socket that went is forgotten; a new one starts over.
+        assert!(seen.contains_key(&105) && !seen.contains_key(&106));
+        // A firewall rule for the port says so at once.
+        let mut named = snapshot_from(root.path());
+        mark_servers(&mut named.sockets, &HashMap::new(), t0, |p| p == 53317);
+        assert!(
+            named
+                .sockets
+                .iter()
+                .any(|s| s.local_port == 53317 && s.is_listening())
+        );
+        assert!(
+            !named
+                .sockets
+                .iter()
+                .any(|s| s.local_port == 41641 && s.is_listening())
+        );
+    }
+
+    #[test]
+    fn a_listener_on_an_address_no_card_here_has_is_unreachable() {
+        let root = udp_proc();
+        let trie = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     \
+                    |-- 127.0.0.1\n        /32 host LOCAL\n     |-- 192.168.178.15\n        /32 host LOCAL\n";
+        std::fs::write(root.path().join("net/fib_trie"), trie).unwrap();
+        // No route for Docker's bridge either: it is not up.
+        std::fs::write(root.path().join("net/route"), "Iface\n").unwrap();
+        assert_eq!(
+            own_addresses(root.path()),
+            Some(vec![
+                "127.0.0.1".parse().unwrap(),
+                "192.168.178.15".parse().unwrap()
+            ])
+        );
+        let snap = snapshot_from(root.path());
+        // 172.17.0.1:53 is a name server for containers that are not running.
+        assert_eq!(
+            snap.exposed().map(|s| s.local_port).collect::<Vec<_>>(),
+            [53, 51820]
+        );
+        assert!(
+            snap.sockets
+                .iter()
+                .any(|s| s.local_port == 53 && s.shielded)
+        );
+    }
+
+    #[test]
+    fn a_listener_on_one_network_address_is_reachable() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0FB2A8C0:1BA1 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0\n\
+   1: 0100FEA9:1BA2 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2 1 0\n";
+        let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: B80D0120000000000000000015000000:1BA3 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3 1 0\n\
+   1: 000080FE000000000000000001000000:1BA4 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4 1 0\n";
+        let mut s = parse_proc_net(tcp, Proto::Tcp);
+        s.extend(parse_proc_net(tcp6, Proto::Tcp));
+        let shown: Vec<String> = s
+            .iter()
+            .filter(|s| s.is_exposed())
+            .map(|s| fmt_addr(&s.local, s.local_port))
+            .collect();
+        // The LAN and a global IPv6 address; not link-local ones.
+        assert_eq!(shown, ["192.168.178.15:7073", "[2001:db8::15]:7075"]);
     }
 
     #[test]

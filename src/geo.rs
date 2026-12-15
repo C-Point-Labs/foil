@@ -250,6 +250,7 @@ mod tests {
             process: Some(process.into()),
             pid: Some(1),
             shielded: false,
+            server: false,
         }
     }
 
