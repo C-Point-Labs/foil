@@ -186,6 +186,37 @@ fn socket_owners(proc_root: &Path) -> HashMap<u64, (u32, String)> {
     owners
 }
 
+/// The executable of a process, when this user may read it (own processes).
+pub fn exe_of(pid: u32) -> Option<String> {
+    exe_in(Path::new("/proc"), pid)
+}
+
+fn exe_in(proc_root: &Path, pid: u32) -> Option<String> {
+    let p = std::fs::read_link(proc_root.join(pid.to_string()).join("exe")).ok()?;
+    let s = p.to_string_lossy();
+    // A program replaced while it runs (an update) reads "… (deleted)".
+    Some(s.trim_end_matches(" (deleted)").to_string())
+}
+
+/// The name of the user with this id, from /etc/passwd; the number when
+/// the user is not listed there.
+pub fn user_name(uid: u32) -> String {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    user_in(&passwd, uid)
+}
+
+fn user_in(passwd: &str, uid: u32) -> String {
+    passwd
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            let id: u32 = f.nth(1)?.parse().ok()?;
+            (id == uid && !name.is_empty()).then(|| name.to_string())
+        })
+        .unwrap_or_else(|| uid.to_string())
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub sockets: Vec<Socket>,
@@ -324,6 +355,24 @@ mod tests {
         assert_eq!(snap.exposed().count(), 1);
         assert_eq!(snap.listening().count(), 2);
         assert_eq!(snap.established().count(), 1);
+    }
+
+    #[test]
+    fn a_user_is_named_from_passwd_or_by_number() {
+        let passwd =
+            "root:x:0:0::/root:/bin/bash\npostgres:x:971:971::/var/lib/postgres:/usr/bin/nologin\n";
+        assert_eq!(user_in(passwd, 0), "root");
+        assert_eq!(user_in(passwd, 971), "postgres");
+        assert_eq!(user_in(passwd, 1234), "1234");
+    }
+
+    #[test]
+    fn an_executable_is_read_from_proc_without_the_deleted_mark() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("77")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/node (deleted)", root.path().join("77/exe")).unwrap();
+        assert_eq!(exe_in(root.path(), 77).as_deref(), Some("/usr/bin/node"));
+        assert_eq!(exe_in(root.path(), 78), None);
     }
 
     #[test]

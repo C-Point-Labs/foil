@@ -4,6 +4,7 @@
 //! cairo, and turns pointer motion and clicks into `Target`s using the hit
 //! regions the painter recorded while drawing.
 
+use super::inspector::Cmd;
 use super::{App, Target};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -42,11 +43,17 @@ pub struct Out {
     pub pc: pango::Context,
     pub hits: Vec<(Target, Shape)>,
     pub texts: Vec<(pango::Layout, f64, f64, crate::theme::Rgb, f64)>,
+    /// Clickable words that are not things ("+3 more"), and what they do.
+    pub links: Vec<(Shape, Cmd)>,
 }
 
 impl Out {
     pub fn hit(&mut self, t: Target, s: Shape) {
         self.hits.push((t, s));
+    }
+    /// Clickable words at `s` that run `cmd`.
+    pub fn link(&mut self, s: Shape, cmd: Cmd) {
+        self.links.push((s, cmd));
     }
     /// Text with its top-left at (x, y).
     pub fn text(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb) {
@@ -96,6 +103,7 @@ mod imp {
         pub painter: RefCell<Option<Rc<dyn Painter>>>,
         pub app: RefCell<Weak<App>>,
         pub hits: RefCell<Vec<(Target, Shape)>>,
+        pub links: RefCell<Vec<(Shape, Cmd)>>,
         /// The height last asked for, to notice when the content needs another.
         pub asked: std::cell::Cell<(i32, i32)>,
         /// Fill the room the window gives, instead of asking for a height
@@ -156,6 +164,7 @@ mod imp {
                 pc: obj.pango_context(),
                 hits: Vec::new(),
                 texts: Vec::new(),
+                links: Vec::new(),
             };
             {
                 let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
@@ -177,6 +186,7 @@ mod imp {
             }
             snapshot.pop();
             *self.hits.borrow_mut() = out.hits;
+            *self.links.borrow_mut() = out.links;
             // Label sizes or counts changed what this view needs: measure again.
             let (fw, fh) = self.asked.get();
             if !self.fit.get() && fw > 0 && painter.height_for(fw) != fh {
@@ -270,6 +280,9 @@ impl Canvas {
             let (x, y) = g.start_point().unwrap_or((0.0, 0.0));
             if let (Some(t), Some(app)) = (c.target_at(x, y), c.imp().app.borrow().upgrade()) {
                 app.pick(t);
+            } else if let (Some(cmd), Some(app)) = (c.link_at(x, y), c.imp().app.borrow().upgrade())
+            {
+                app.run(cmd);
             } else if let Some(p) = c.imp().painter.borrow().as_ref()
                 && p.press(x, y)
             {
@@ -307,6 +320,19 @@ impl Canvas {
         });
         c.add_controller(scroll);
 
+        // A secondary click on a thing: its menu (copy, block, stop…).
+        let menu = gtk::GestureClick::new();
+        menu.set_button(gtk::gdk::BUTTON_SECONDARY);
+        let weak = c.downgrade();
+        menu.connect_pressed(move |g, _, x, y| {
+            let Some(c) = weak.upgrade() else { return };
+            if let (Some(t), Some(app)) = (c.target_at(x, y), c.imp().app.borrow().upgrade()) {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                app.menu_at(c.upcast_ref(), x, y, &t);
+            }
+        });
+        c.add_controller(menu);
+
         c.connect_query_tooltip(|c, x, y, _, tip| {
             let app = c.imp().app.borrow().upgrade();
             match (c.target_at(x as f64, y as f64), app) {
@@ -329,14 +355,43 @@ impl Canvas {
             .map(|(t, _)| t.clone())
     }
 
+    /// What clickable words at (x, y) do.
+    pub fn link_at(&self, x: f64, y: f64) -> Option<Cmd> {
+        self.imp()
+            .links
+            .borrow()
+            .iter()
+            .find(|(s, _)| s.contains(x, y))
+            .map(|(_, c)| c.clone())
+    }
+
+    /// Where a thing is drawn: the middle of its hit region.
+    pub fn spot_of(&self, t: &Target) -> Option<(f64, f64)> {
+        self.imp()
+            .hits
+            .borrow()
+            .iter()
+            .find(|(x, _)| x == t)
+            .map(|(_, s)| match *s {
+                Shape::Rect(x, y, w, h) => (x + w / 2.0, y + h / 2.0),
+                Shape::Circle(x, y, _) => (x, y),
+                Shape::Sector(cx, cy, r0, r1, a0, a1) => {
+                    let (r, a) = ((r0 + r1) / 2.0, (a0 + a1) / 2.0);
+                    (cx + r * a.sin(), cy - r * a.cos())
+                }
+            })
+    }
+
     fn hover_at(&self, at: Option<(f64, f64)>) {
         let t = at.and_then(|(x, y)| self.target_at(x, y));
         let own = at.is_some_and(|(x, y)| {
-            self.imp()
-                .painter
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.hot(x, y))
+            self.link_at(x, y).is_some()
+                || self
+                    .imp()
+                    .painter
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.hot(x, y))
         });
         self.set_cursor_from_name(Some(if t.is_some() || own {
             "pointer"

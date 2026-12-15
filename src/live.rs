@@ -48,6 +48,9 @@ pub struct Live {
     /// older than the refresh interval in Settings.
     net: Mutex<Option<(Instant, Snapshot, Vec<Place>)>>,
     slots: Mutex<Slots>,
+    /// When Foil, in this run, first saw a connection to each address that
+    /// is still connected (seconds since 1970).
+    seen: Mutex<HashMap<String, u64>>,
 }
 
 /// Colour slots per program, for the life of the process; nothing saved.
@@ -89,6 +92,7 @@ pub fn get() -> &'static Live {
         revision: AtomicU64::new(0),
         net: Mutex::default(),
         slots: Mutex::default(),
+        seen: Mutex::default(),
     })
 }
 
@@ -192,6 +196,8 @@ impl Live {
             };
         }
         lock(&self.slots).assign(&mut m.programs);
+        m.geo_db = self.geo.is_some();
+        enrich(&mut m, now, &mut lock(&self.seen));
         m
     }
 
@@ -303,6 +309,10 @@ impl Live {
                     None
                 })
                 .map_err(|e| format!("Could not forget the expected ports: {e}")),
+            Action::Refresh => {
+                *lock(&self.net) = None;
+                Ok(None)
+            }
             Action::Protect(act) => {
                 let done = crate::protect::perform(&act);
                 // Read the network and the firewall again at once.
@@ -468,6 +478,14 @@ impl Live {
                     .ok_or("There are no connections to that place anymore.")?;
                 f(&ai::Topic::Place { place })
             }
+            Subject::Address { address } => {
+                let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+                let place = places
+                    .iter()
+                    .find_map(|p| only_address(p, address))
+                    .ok_or("There are no connections to that address anymore.")?;
+                f(&ai::Topic::Place { place: &place })
+            }
             Subject::Threat { path } => {
                 let r = report.ok_or("There is no scan result.")?;
                 let finding = r
@@ -478,6 +496,52 @@ impl Live {
                 f(&ai::Topic::Finding { finding })
             }
         })
+    }
+}
+
+/// A place narrowed to one of its addresses: what a question about that
+/// address sends. `None` when the place has no connection to it.
+pub fn only_address(p: &Place, address: &str) -> Option<Place> {
+    let peers: Vec<_> = p
+        .peers
+        .iter()
+        .filter(|x| x.address == address)
+        .cloned()
+        .collect();
+    (!peers.is_empty()).then(|| crate::model::place_of(&p.label, p.at, peers))
+}
+
+/// What the window shows beyond the reading itself, which needs /proc and
+/// the clock: each program's executable, and how long Foil has seen each
+/// address (`seen` keeps first sightings; addresses that went are forgotten).
+fn enrich(m: &mut Model, now: u64, seen: &mut HashMap<String, u64>) {
+    let mut exes: HashMap<u32, Option<String>> = HashMap::new();
+    let mut exe = |pid: Option<u32>| {
+        pid.and_then(|p| {
+            exes.entry(p)
+                .or_insert_with(|| crate::net::exe_of(p))
+                .clone()
+        })
+    };
+    let live: HashSet<&str> = m
+        .places
+        .iter()
+        .flat_map(|p| p.peers.iter().map(|x| x.address.as_str()))
+        .collect();
+    seen.retain(|a, _| live.contains(a.as_str()));
+    for place in &mut m.places {
+        for peer in &mut place.peers {
+            let first = *seen.entry(peer.address.clone()).or_insert(now);
+            peer.seen_secs = now.saturating_sub(first);
+            if peer.exe.is_none() {
+                peer.exe = exe(peer.pid);
+            }
+        }
+    }
+    for port in &mut m.open_ports {
+        if port.exe.is_none() {
+            port.exe = exe(port.pid);
+        }
     }
 }
 
@@ -556,6 +620,11 @@ pub fn assemble(i: Inputs) -> Model {
             OpenPort {
                 expected: i.expected.contains(&key),
                 hint: expected::hint(&program, s.local_port),
+                pid: s.pid,
+                // `enrich` reads it from /proc.
+                exe: None,
+                bound: crate::geo::fmt_ip(s.local),
+                user: crate::net::user_name(s.uid),
                 key,
                 port: s.local_port,
                 proto: match s.proto {
@@ -619,6 +688,9 @@ pub fn assemble(i: Inputs) -> Model {
         (None, None) => ScanState::Never,
     };
     Model {
+        now: i.now,
+        // `Live::model` says whether the city database is there.
+        geo_db: true,
         verdict: Verdict {
             level: v.level,
             text: v.sentence(),
@@ -673,6 +745,8 @@ fn threats_in(findings: &[Finding], dir: &Path, direct_only: bool) -> Vec<Threat
             path: f.path.clone(),
             signature: f.signature.clone(),
             quarantined: f.quarantined,
+            size: f.size,
+            sha256: f.sha256.clone(),
         })
         .collect()
 }

@@ -12,6 +12,34 @@ use std::f64::consts::TAU;
 const DAY: f64 = 24.0 * 3600.0;
 const BARS: f64 = 60.0;
 
+/// The time bucket `i` stands for: its middle, in seconds since 1970.
+pub fn bucket_time(tl: &crate::model::Timeline, now: u64, i: usize) -> u64 {
+    let ago = (tl.connections.len().saturating_sub(1 + i)) as u64 * tl.bucket_secs;
+    now.saturating_sub(ago + tl.bucket_secs / 2)
+}
+
+/// The bucket that holds time `t`, while it is within the timeline.
+pub fn bucket_at(tl: &crate::model::Timeline, now: u64, t: u64) -> Option<usize> {
+    if t > now || tl.bucket_secs == 0 {
+        return None;
+    }
+    let back = ((now - t) / tl.bucket_secs) as usize;
+    tl.connections.len().checked_sub(1 + back)
+}
+
+/// When a scan ran, in seconds since 1970: its key on the timeline.
+pub fn scan_time(now: u64, s: &crate::model::ScanEvent) -> u64 {
+    now.saturating_sub(s.ago_secs)
+}
+
+/// The scan that ran at `t`.
+pub fn scan_at(m: &crate::model::Model, t: u64) -> Option<usize> {
+    m.timeline
+        .scans
+        .iter()
+        .position(|s| scan_time(m.now, s) == t)
+}
+
 /// The busiest bucket (first of the busiest run).
 pub fn peak(c: &[Option<u32>]) -> Option<usize> {
     let max = c.iter().flatten().max()?;
@@ -152,7 +180,7 @@ impl Painter for Timeline {
             let ago = (n - 1 - i) as f64 * tl.bucket_secs as f64;
             at(ago) - step / 2.0
         };
-        let peak_t = run.map(|(p, _)| Target::Bucket(p));
+        let peak_t = run.map(|(p, _)| app.bucket_target(p));
         let mut present_runs: Vec<(f64, f64, bool)> = Vec::new();
         let mut i = 0;
         while i < n {
@@ -170,9 +198,9 @@ impl Painter for Timeline {
                 let in_peak = run.is_some_and(|(a, b)| i <= b && end > a);
                 let idx = i + slice.iter().position(|x| *x == Some(v)).unwrap_or(0);
                 let tg = if in_peak {
-                    peak_t.clone().unwrap_or(Target::Bucket(idx))
+                    peak_t.clone().unwrap_or_else(|| app.bucket_target(idx))
                 } else {
-                    Target::Bucket(idx)
+                    app.bucket_target(idx)
                 };
                 let sel = app.is_sel(&tg);
                 // Brighter when selected or hovered; the colours stay.
@@ -346,9 +374,9 @@ impl Painter for Timeline {
             let k = members
                 .iter()
                 .copied()
-                .find(|k| app.is_sel(&Target::Scan(*k)))
+                .find(|k| app.is_sel(&Target::Scan(scan_time(m.now, &tl.scans[*k]))))
                 .unwrap_or(*members.last().unwrap_or(&0));
-            let tg = Target::Scan(k);
+            let tg = Target::Scan(scan_time(m.now, &tl.scans[k]));
             let bad = members.iter().any(|k| tl.scans[*k].threats > 0);
             let fill = if bad {
                 t.bad

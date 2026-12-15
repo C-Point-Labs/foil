@@ -830,7 +830,7 @@ fn is_hex_color(s: &str) -> bool {
     matches!(h.len(), 3 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn is_safe_font_name(s: &str) -> bool {
+pub fn is_safe_font_name(s: &str) -> bool {
     !s.is_empty() && s.len() < 100 && s.chars().all(|c| c.is_alphanumeric() || " -_.".contains(c))
 }
 
@@ -898,14 +898,8 @@ pub fn load_active() -> (Palette, Option<PathBuf>) {
     (Palette::default(), None)
 }
 
-/// The Omarchy UI font, if Omarchy can tell us.
-pub fn omarchy_font() -> Option<String> {
-    let out = std::process::Command::new("omarchy-font-current")
-        .output()
-        .ok()?;
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && is_safe_font_name(&name)).then_some(name)
-}
+// The Omarchy UI font is read by the window (`ui::omarchy_font`), off its
+// main thread and with a time limit, and checked with `is_safe_font_name`.
 
 /// The directories to watch for theme switches and edits.
 pub fn watch_dirs() -> Vec<PathBuf> {

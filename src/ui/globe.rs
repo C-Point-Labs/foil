@@ -754,10 +754,16 @@ impl Painter for Globe {
                 );
             }
         }
+        // "+N more" opens the list of every place.
         for (n, x, y, flush_right) in mores {
             let l = pen::text(&out.pc, &format!("+{n} more"), 0.6, false);
-            let tw = pen::size(&l).0;
-            out.text(&l, if flush_right { x - tw } else { x }, y, t.muted);
+            let (tw, th) = pen::size(&l);
+            let lx = if flush_right { x - tw } else { x };
+            out.text(&l, lx, y, t.muted);
+            out.link(
+                Shape::Rect(lx - 4.0, y - 2.0, tw + 8.0, th + 4.0),
+                super::inspector::Cmd::OpenPlaces,
+            );
         }
         // Where each number goes: up and to the right of its dot, unless
         // places crowd; then away from its neighbours (and from home), and

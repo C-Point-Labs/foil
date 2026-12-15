@@ -30,11 +30,55 @@ pub fn model(variant: &str) -> Model {
                     path: format!("{}/invoice.pdf.exe", f.path),
                     signature: "Eicar-Test".into(),
                     quarantined: false,
+                    size: Some(68),
+                    sha256: Some(
+                        "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".into(),
+                    ),
                 });
             }
             if let Some(last) = m.timeline.scans.last_mut() {
                 last.threats = 1;
             }
+        }
+        "threats" => {
+            // Two threats in one folder and one elsewhere.
+            let mut put = |folder: &str, child: &str, name: &str, sig: &str, size: Option<u64>| {
+                if let Some(f) = m
+                    .folders
+                    .iter_mut()
+                    .find(|f| f.label == folder)
+                    .and_then(|f| f.children.iter_mut().find(|c| c.label == child))
+                {
+                    f.threats.push(Threat {
+                        path: format!("{}/{name}", f.path),
+                        signature: sig.into(),
+                        quarantined: false,
+                        size,
+                        sha256: None,
+                    });
+                }
+            };
+            put(
+                "~/Downloads",
+                "installers",
+                "invoice.pdf.exe",
+                "Eicar-Test",
+                Some(68),
+            );
+            put(
+                "~/Downloads",
+                "installers",
+                "setup-crack.exe",
+                "Win.Trojan.Agent-1234",
+                Some(482_304),
+            );
+            put(
+                "~/Documents",
+                "work",
+                "macro.docm",
+                "Doc.Downloader.Generic",
+                None,
+            );
         }
         "uncounted" => {
             // Right after start, before the background count is in.
@@ -111,6 +155,8 @@ fn agents(m: &mut Model) {
 /// What the live window shows before the first model arrives.
 pub fn empty() -> Model {
     Model {
+        now: 0,
+        geo_db: true,
         verdict: Verdict {
             level: Level::Ok,
             text: "Looking at this computer…".into(),
@@ -223,6 +269,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             }
         }
         Action::CancelExplain => m.agent = AgentState::Idle,
+        Action::Refresh => {}
         Action::Explain(subject) if m.settings.agent == crate::model::AgentChoice::Off => {
             m.agent = AgentState::Failed {
                 subject: subject.clone(),

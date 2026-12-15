@@ -480,8 +480,8 @@ impl Painter for Disc {
         out.text(&lb, cx - bw / 2.0, top, big_ink);
         out.text(&l1, cx - w1 / 2.0, top + bhh, t.muted);
         out.text(&l2, cx - w2 / 2.0, top + bhh + h1, t.muted);
-        if let Some(last) = m.timeline.scans.len().checked_sub(1) {
-            let st = Target::Scan(last);
+        if let Some(last) = m.timeline.scans.last() {
+            let st = Target::Scan(super::timeline::scan_time(m.now, last));
             out.hit(st.clone(), Shape::Circle(cx, cy, r(92.0)));
             if app.is_hover(&st) {
                 pen::set_a(cr, t.fg, 0.05);

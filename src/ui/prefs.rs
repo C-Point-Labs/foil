@@ -77,6 +77,8 @@ impl Seg {
 pub struct Prefs {
     /// The dimmed layer over the window; the sheet sits in its middle.
     pub root: gtk::Box,
+    /// Why a change was refused, under the sheet's title.
+    said: gtk::Label,
     scroll: gtk::ScrolledWindow,
     opacity: gtk::Scale,
     opacity_value: gtk::Label,
@@ -206,14 +208,16 @@ fn section(title: &str) -> gtk::Label {
 /// What a confirmed action did, and how to take it back, if it can be.
 type Undo = Option<Box<dyn Fn(&App)>>;
 
-/// An action row that asks once, inline, before it acts.
+/// An action row that asks once, inline, before it acts, then says how it
+/// went: "Done." only once the data layer said so, else what went wrong.
+/// `act` says what to do, and how to take it back.
 fn action_row(
     app: Weak<App>,
     title: &str,
     line: &str,
     ask: &str,
     yes: &str,
-    act: impl Fn(&App) -> Undo + 'static,
+    act: impl Fn(&App) -> (Action, Undo) + 'static,
 ) -> gtk::Stack {
     let stack = gtk::Stack::new();
     stack.set_vhomogeneous(false);
@@ -270,28 +274,48 @@ fn action_row(
     let a = app.clone();
     go.connect_clicked(move |_| {
         let Some(app) = a.upgrade() else { return };
-        let back = act(&app);
-        sd.set_label(if back.is_some() {
-            "Done."
-        } else {
-            "Done. This cannot be undone."
-        });
-        ub.set_visible(back.is_some());
-        u.replace(back);
+        let (action, back) = act(&app);
+        sd.set_label("Working…");
+        sd.remove_css_class("warn");
+        ub.set_visible(false);
         s.set_visible_child_name("done");
-        if ub.is_visible() {
-            ub.grab_focus();
-        } else {
-            r.grab_focus();
-        }
-        // The row comes back after a while; the undo goes with it.
-        let (s, u) = (s.clone(), u.clone());
-        glib::timeout_add_local_once(Duration::from_secs(10), move || {
-            if s.visible_child_name().as_deref() == Some("done") {
-                s.set_visible_child_name("ask");
-            }
-            u.replace(None);
-        });
+        r.grab_focus();
+        let (s, u, ub, sd, r) = (s.clone(), u.clone(), ub.clone(), sd.clone(), r.clone());
+        app.act_then(
+            action,
+            Some(Box::new(move |_app: &App, result| {
+                match result {
+                    Ok(_) => {
+                        sd.set_label(if back.is_some() {
+                            "Done."
+                        } else {
+                            "Done. This cannot be undone."
+                        });
+                        ub.set_visible(back.is_some());
+                        u.replace(back);
+                    }
+                    Err(e) => {
+                        sd.set_label(&e);
+                        sd.add_css_class("warn");
+                        ub.set_visible(false);
+                        u.replace(None);
+                    }
+                }
+                if ub.is_visible() {
+                    ub.grab_focus();
+                } else {
+                    r.grab_focus();
+                }
+                // The row comes back after a while; the undo goes with it.
+                let (s, u) = (s.clone(), u.clone());
+                glib::timeout_add_local_once(Duration::from_secs(10), move || {
+                    if s.visible_child_name().as_deref() == Some("done") {
+                        s.set_visible_child_name("ask");
+                    }
+                    u.replace(None);
+                });
+            })),
+        );
     });
     let s = stack.clone();
     undo_b.connect_clicked(move |_| {
@@ -337,7 +361,6 @@ impl Prefs {
         sheet.set_valign(gtk::Align::Center);
         sheet.set_hexpand(true);
         sheet.set_vexpand(true);
-        sheet.set_size_request(560, -1);
         sheet.set_accessible_role(gtk::AccessibleRole::Dialog);
         sheet.update_property(&[gtk::accessible::Property::Label("Settings")]);
         sheet.set_margin_top(32);
@@ -348,11 +371,17 @@ impl Prefs {
         let title = text("Settings", &["foil-title"]);
         title.set_hexpand(true);
         head.append(&title);
-        let close = inspector::button("close", Some("Esc"));
+        let close = inspector::button("Close", Some("Esc"));
         close.add_css_class("quiet");
         close.set_valign(gtk::Align::Center);
         head.append(&close);
         sheet.append(&head);
+        // A refused setting says why here, where the eye is.
+        let said = text("", &["foil-notice", "warn", "foil-sheet-said"]);
+        said.set_visible(false);
+        said.set_selectable(true);
+        said.set_can_focus(false);
+        sheet.append(&said);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("foil-sheet-body");
@@ -461,10 +490,7 @@ impl Prefs {
             "Forget the 24-hour timeline: connections, scans and opened ports.",
             "Clear the 24-hour history? It cannot be brought back.",
             "Clear history",
-            |app| {
-                app.act(Action::ClearHistory);
-                None
-            },
+            |_| (Action::ClearHistory, None),
         ));
 
         // Second opinion.
@@ -551,10 +577,7 @@ impl Prefs {
             "Scan the standard folders again instead of the list you made.",
             "Go back to the default folders? Folders you added leave the list.",
             "Reset folders",
-            |app| {
-                app.act(Action::ResetFolders);
-                None
-            },
+            |_| (Action::ResetFolders, None),
         ));
         body.append(&action_row(
             Rc::downgrade(app),
@@ -564,8 +587,7 @@ impl Prefs {
             "Forget them",
             |app| {
                 let keys = app.expected_keys();
-                app.act(Action::ResetExpected);
-                (!keys.is_empty()).then(|| {
+                let back = (!keys.is_empty()).then(|| {
                     Box::new(move |app: &App| {
                         for key in &keys {
                             app.act(Action::SetExpected {
@@ -574,7 +596,8 @@ impl Prefs {
                             });
                         }
                     }) as Box<dyn Fn(&App)>
-                })
+                });
+                (Action::ResetExpected, back)
             },
         ));
         body.append(&section("All settings"));
@@ -586,12 +609,12 @@ impl Prefs {
             "Reset settings",
             |app| {
                 let before = app.model.borrow().settings.clone();
-                app.act(Action::ResetSettings);
-                Some(Box::new(move |app: &App| {
+                let back: Undo = Some(Box::new(move |app: &App| {
                     for s in every(&before) {
                         app.act(Action::SetSetting(s));
                     }
-                }))
+                }));
+                (Action::ResetSettings, back)
             },
         ));
 
@@ -601,7 +624,16 @@ impl Prefs {
         scroll.set_child(Some(&body));
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
-        root.append(&sheet);
+        // At most 560 px wide, and narrower with the window (down to 320).
+        let clamp = adw::Clamp::new();
+        clamp.set_maximum_size(560);
+        clamp.set_tightening_threshold(400);
+        clamp.set_child(Some(&sheet));
+        clamp.set_margin_start(12);
+        clamp.set_margin_end(12);
+        clamp.set_valign(gtk::Align::Center);
+        clamp.set_vexpand(true);
+        root.append(&clamp);
 
         // A click on the dimmed window, outside the sheet, closes it.
         let outside = gtk::GestureClick::new();
@@ -625,6 +657,7 @@ impl Prefs {
 
         Prefs {
             root,
+            said,
             scroll,
             opacity,
             opacity_value,
@@ -770,6 +803,13 @@ impl Prefs {
 
     pub fn close(&self) {
         self.root.set_visible(false);
+        self.said.set_visible(false);
+    }
+
+    /// Show why something on the sheet did not work.
+    pub fn say(&self, text: &str) {
+        self.said.set_label(text);
+        self.said.set_visible(true);
     }
 
     /// The sheet's height: the window's, less a margin.
