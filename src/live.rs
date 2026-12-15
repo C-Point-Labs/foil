@@ -51,6 +51,8 @@ pub struct Live {
     /// When Foil, in this run, first saw a connection to each address that
     /// is still connected (seconds since 1970).
     seen: Mutex<HashMap<String, u64>>,
+    /// When the running scan started checking files (after counting).
+    scan_started: Mutex<Option<Instant>>,
 }
 
 /// Colour slots per program, for the life of the process; nothing saved.
@@ -93,6 +95,7 @@ pub fn get() -> &'static Live {
         net: Mutex::default(),
         slots: Mutex::default(),
         seen: Mutex::default(),
+        scan_started: Mutex::default(),
     })
 }
 
@@ -165,6 +168,7 @@ impl Live {
             std::thread::spawn(move || get().count(missing));
         }
         let customised = self.with_saved(|s| s.0.is_customised());
+        let running = shared.scan.clone();
         let mut m = assemble(Inputs {
             now,
             snap: &snap,
@@ -176,7 +180,7 @@ impl Live {
             home: self.home,
             open_for: &open_for,
             timeline,
-            running: shared.scan.clone(),
+            running: running.clone(),
             agent: shared.agent.clone(),
             agents,
             answers: shared.answers.clone(),
@@ -198,6 +202,8 @@ impl Live {
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_some();
         enrich(&mut m, now, &mut lock(&self.seen));
+        let elapsed = lock(&self.scan_started).map(|t| t.elapsed());
+        m.scan_progress = scan_progress(running.as_ref(), &m.folders, engine, elapsed);
         m
     }
 
@@ -270,6 +276,9 @@ impl Live {
     pub fn perform(&self, action: Action) -> Result<Option<String>, String> {
         let result = match action {
             Action::Scan(paths) => self.scan(paths).map(|()| None),
+            // Today's scanner keeps no list of unchanged files: every scan
+            // checks every file already.
+            Action::ScanEverything(paths) => self.scan(paths).map(|()| None),
             Action::StopScan => {
                 lock(&self.shared).stop.store(true, Ordering::Relaxed);
                 Ok(None)
@@ -343,6 +352,7 @@ impl Live {
             s.stop = Arc::new(AtomicBool::new(false));
             s.stop.clone()
         };
+        *lock(&self.scan_started) = None;
         self.changed();
         let targets: Vec<PathBuf> = if paths.is_empty() {
             self.targets(&home_dir())
@@ -356,6 +366,9 @@ impl Live {
         let report = scan::run_with(
             &targets,
             &|p| {
+                if p.fraction.is_some() {
+                    lock(&self.scan_started).get_or_insert_with(Instant::now);
+                }
                 lock(&self.shared).scan = Some(p);
                 let mut l = lock(&last);
                 if l.elapsed() >= Duration::from_millis(150) {
@@ -580,6 +593,106 @@ pub struct Inputs<'a> {
     pub settings: crate::settings::Settings,
 }
 
+/// The scan as the window shows it (`ScanProgress`), from what the scanner
+/// reports today: a fraction of the files and the file it is on. Counts per
+/// folder are worked out from the folder order (they are scanned in that
+/// order); the time left and speed from `elapsed`, the time since the
+/// scanner started checking files. Bytes, threats so far, unchanged and
+/// unreadable files are not reported yet and stay unknown. This is the one
+/// place to connect a richer scan report to.
+pub fn scan_progress(
+    running: Option<&Progress>,
+    folders: &[crate::model::Folder],
+    engine: Option<Engine>,
+    elapsed: Option<Duration>,
+) -> crate::model::ScanProgress {
+    use crate::model::{FolderProgress, ScanPhase, ScanProgress, ScannerKind};
+    let scanner = match engine {
+        Some(Engine::Daemon) => ScannerKind::Daemon,
+        Some(Engine::Standalone) => ScannerKind::Fallback,
+        None => ScannerKind::Unknown,
+    };
+    let folders: Vec<&crate::model::Folder> = folders.iter().filter(|f| !f.removed).collect();
+    let totals: Vec<Option<u64>> = folders
+        .iter()
+        .map(|f| f.counted.then_some(f.files))
+        .collect();
+    let files_total = totals.iter().copied().sum::<Option<u64>>();
+    let Some(p) = running else {
+        return ScanProgress {
+            files_total,
+            scanner,
+            ..Default::default()
+        };
+    };
+    let phase = match p.fraction {
+        None if p.current.starts_with("Counting") => ScanPhase::Counting,
+        None => ScanPhase::Unknown,
+        Some(f) if f >= 1.0 => ScanPhase::Finishing,
+        Some(_) => ScanPhase::Scanning,
+    };
+    let file = p.current.starts_with('/').then(|| p.current.clone());
+    // The folder holding the file: the longest listed path it is under.
+    let at = file.as_deref().and_then(|file| {
+        (0..folders.len())
+            .filter(|&i| Path::new(file).starts_with(&folders[i].path))
+            .max_by_key(|&i| folders[i].path.len())
+    });
+    let files_done = match (p.fraction, files_total) {
+        (Some(f), Some(t)) => Some((f as f64 * t as f64).round() as u64),
+        _ => None,
+    };
+    // Done in list order: folders before the one being scanned are done.
+    let mut left = files_done.unwrap_or(0);
+    let per: Vec<FolderProgress> = folders
+        .iter()
+        .zip(&totals)
+        .enumerate()
+        .map(|(i, (f, total))| {
+            let done = match (at, total) {
+                (Some(k), Some(t)) if i < k => *t,
+                (Some(k), _) if i > k => 0,
+                (_, Some(t)) => left.min(*t),
+                (_, None) => 0,
+            };
+            left = left.saturating_sub(done);
+            FolderProgress {
+                path: f.path.clone(),
+                files_done: done,
+                files_total: *total,
+            }
+        })
+        .collect();
+    let secs = elapsed.map(|e| e.as_secs_f64()).filter(|s| *s >= 3.0);
+    let files_per_sec = match (files_done, secs) {
+        (Some(d), Some(s)) if d > 0 => Some(d as f64 / s),
+        _ => None,
+    };
+    // An estimate only once a little of the work is done.
+    let secs_left = match (p.fraction, secs) {
+        (Some(f), Some(s)) if (0.02..1.0).contains(&f) && s >= 5.0 => {
+            Some((s * (1.0 - f as f64) / f as f64).round() as u64)
+        }
+        _ => None,
+    };
+    ScanProgress {
+        phase,
+        files_done,
+        files_total,
+        folder: at.map(|i| folders[i].path.clone()).or_else(|| {
+            per.iter()
+                .find(|f| f.files_total.is_some_and(|t| f.files_done < t))
+                .map(|f| f.path.clone())
+        }),
+        file,
+        files_per_sec,
+        secs_left,
+        folders: per,
+        scanner,
+        ..Default::default()
+    }
+}
+
 /// Record a new reading in the history when `record`, then read back the
 /// timeline and how long each port has been open.
 fn observe(
@@ -709,6 +822,8 @@ pub fn assemble(i: Inputs) -> Model {
         local_listeners: i.snap.listening().filter(|s| !s.is_exposed()).count(),
         folders,
         scan,
+        // `Live::model` fills it in (`scan_progress`).
+        scan_progress: Default::default(),
         scanner: i.engine.map(|e| e.label().to_string()),
         signature_age_secs: i.sig_age.map(|d| d.as_secs()),
         timeline: i.timeline,
@@ -919,6 +1034,62 @@ pub fn facts() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn todays_scan_report_becomes_progress_per_folder_with_an_estimate() {
+        use crate::model::{ScanPhase, ScannerKind};
+        let m = crate::model::demo();
+        // 34% of 11,641 files, in ~/Documents (9,880), a minute in.
+        let p = Progress {
+            fraction: Some(0.34),
+            current: "/home/demo/Documents/notes/a.md".into(),
+        };
+        let s = scan_progress(
+            Some(&p),
+            &m.folders,
+            Some(Engine::Standalone),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(s.phase, ScanPhase::Scanning);
+        assert_eq!(s.files_total, Some(11_641));
+        assert_eq!(s.files_done, Some(3_958));
+        assert_eq!(s.folder.as_deref(), Some("/home/demo/Documents"));
+        assert_eq!(s.file.as_deref(), Some("/home/demo/Documents/notes/a.md"));
+        assert_eq!(s.scanner, ScannerKind::Fallback);
+        assert_eq!(s.secs_left, Some(116));
+        assert_eq!(s.folders[0].files_done, 3_958);
+        assert_eq!(s.folders[1].files_done, 0);
+        // What today's scanner does not say stays unknown.
+        assert_eq!(s.threats_found, None);
+        assert_eq!(s.unchanged_skipped, None);
+        assert_eq!(s.bytes_total, None);
+        // Further on, in /tmp: the folders before it are done.
+        let p = Progress {
+            fraction: Some(0.95),
+            current: "/tmp/build/x.o".into(),
+        };
+        let s = scan_progress(Some(&p), &m.folders, Some(Engine::Daemon), None);
+        assert_eq!(s.folders[0].files_done, 9_880);
+        assert_eq!(s.folders[1].files_done, 1_204);
+        assert_eq!(s.folders[3].files_done, 0);
+        assert_eq!(s.scanner, ScannerKind::Daemon);
+        assert_eq!(s.secs_left, None, "no estimate without a clock");
+        // Counting first: no counts claimed, no estimate.
+        let p = Progress {
+            fraction: None,
+            current: "Counting files".into(),
+        };
+        let s = scan_progress(Some(&p), &m.folders, None, Some(Duration::from_secs(30)));
+        assert_eq!(s.phase, ScanPhase::Counting);
+        assert_eq!((s.files_done, s.secs_left, s.file), (None, None, None));
+        // Every file checked: finishing.
+        let p = Progress {
+            fraction: Some(1.0),
+            current: "/home/demo/Desktop/z".into(),
+        };
+        let s = scan_progress(Some(&p), &m.folders, None, None);
+        assert_eq!(s.phase, ScanPhase::Finishing);
+    }
+
     use super::*;
     use crate::folders::FolderCount;
     use crate::net::{Proto, Socket};

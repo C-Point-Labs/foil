@@ -375,10 +375,23 @@ pub struct Overview {
     pub places_open: bool,
     /// The folder list differs from Foil's defaults.
     pub customised: bool,
+    /// A scan runs now (no scan actions are offered then).
+    pub scanning: bool,
     /// Things that need attention and have no page of their own.
     pub fixed: Vec<Fixed>,
     /// Every block Foil added to the firewall, each with "Remove".
     pub changes: Vec<Fixed>,
+}
+
+/// Scan every folder and check every file, also those unchanged since the
+/// last scan: the secondary scan, for when the last result is in doubt.
+pub fn scan_everything() -> Act {
+    Act {
+        label: "Scan everything again".into(),
+        key: "",
+        tone: Tone::Plain,
+        cmd: Cmd::Do(Action::ScanEverything(Vec::new())),
+    }
 }
 
 /// The question for a second opinion a page offers, if any.
@@ -596,6 +609,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         places,
         places_open: folds.places,
         customised: m.folders_customised,
+        scanning: matches!(m.scan, ScanState::Running { .. }),
         fixed,
         changes,
     }
@@ -1236,10 +1250,33 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
         .filter(|t| !t.quarantined)
         .collect();
     let bad = has_threat(f);
-    let mut facts = vec![
-        fact("Files", thousands(f.files)),
-        fact("Last scan", last_scan),
-    ];
+    let mut facts = vec![fact("Files", thousands(f.files))];
+    // During a scan: how far this folder got (of a subfolder, its folder).
+    let top = parent.unwrap_or(f);
+    let progress = matches!(m.scan, ScanState::Running { .. })
+        .then(|| m.scan_progress.folders.iter().find(|x| x.path == top.path))
+        .flatten();
+    match progress {
+        Some(p) => facts.push(fact(
+            if parent.is_some() {
+                "Its folder's scan"
+            } else {
+                "Scan now"
+            },
+            match (p.files_total, m.scan_progress.folder_fraction(&top.path)) {
+                (Some(t), Some(d)) if d >= 1.0 => format!("done, {} files", thousands(t)),
+                (Some(_), Some(_)) if p.files_done == 0 => "waiting its turn".into(),
+                (Some(t), Some(d)) => format!(
+                    "{} of {} files · {}%",
+                    thousands(p.files_done),
+                    thousands(t),
+                    (d * 100.0).floor()
+                ),
+                _ => "counting files".into(),
+            },
+        )),
+        None => facts.push(fact("Last scan", last_scan)),
+    }
     let mut sections = Vec::new();
     let (text, mut actions) = match threats.as_slice() {
         [] if !f.counted => (
@@ -1290,13 +1327,14 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
             tone: Tone::Plain,
             cmd: Cmd::AddFolder(f.path.clone()),
         });
-    } else {
+    } else if !matches!(m.scan, ScanState::Running { .. }) {
         actions.push(Act {
             label: "Scan only this folder".into(),
             key: if threats.is_empty() { "Enter" } else { "" },
             tone: Tone::Plain,
             cmd: Cmd::Do(Action::Scan(vec![f.path.clone()])),
         });
+        actions.push(scan_everything());
     }
     if f.label != "other" {
         actions.push(Act {
@@ -1769,8 +1807,11 @@ fn code_row(code: &str) -> (gtk::Widget, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.add_css_class("foil-code");
     let l = para(code, &["foil-mono", "foil-small"]);
-    // A command breaks between its words, never inside one.
-    l.set_wrap_mode(gtk::pango::WrapMode::Word);
+    // A command breaks between its words; only a word longer than the
+    // line (a rule's label) breaks inside, so the column never widens.
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    l.set_hexpand(true);
+    l.set_xalign(0.0);
     selectable(&l);
     l.set_valign(gtk::Align::Center);
     row.append(&l);
@@ -2592,6 +2633,9 @@ impl Inspector {
                     cmd: Cmd::PickFolder,
                 },
             ));
+            if !o.scanning {
+                rows.append(&self.act_row(app, &scan_everything()));
+            }
             if o.customised {
                 rows.append(&self.act_row(
                     app,
@@ -3110,6 +3154,40 @@ mod tests {
         assert!(!f.iter().any(|x| x.0 == "PID" || x.0 == "Executable"));
         assert!(f.contains(&("Runs as", "postgres", Some("postgres"))));
         assert!(!d.actions.iter().any(|a| matches!(a.cmd, Cmd::Reveal(_))));
+    }
+
+    #[test]
+    fn during_a_scan_a_folder_shows_its_own_progress_and_scan_actions_wait() {
+        let m = super::super::demo::model("scan");
+        let docs = &m.folders[0];
+        let d = detail(&m, &Target::Folder(docs.path.clone())).unwrap();
+        assert!(
+            d.facts
+                .contains(&fact("Scan now", "3,958 of 9,880 files · 40%".to_string())),
+            "{:?}",
+            d.facts
+        );
+        assert!(!d.actions.iter().any(|a| a.label.starts_with("Scan")));
+        let d = detail(&m, &Target::Folder(m.folders[1].path.clone())).unwrap();
+        assert!(
+            d.facts
+                .contains(&fact("Scan now", "waiting its turn".to_string()))
+        );
+        let d = detail(&m, &Target::Folder(docs.children[0].path.clone())).unwrap();
+        assert!(d.facts.iter().any(|f| f.key == "Its folder's scan"));
+        assert!(overview(&m, Folds::default()).scanning);
+        // Idle: the last scan, and both ways to scan again.
+        let m = demo();
+        let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
+        assert!(d.facts.iter().any(|f| f.key == "Last scan"));
+        let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
+        assert!(labels.contains(&"Scan only this folder"));
+        assert!(labels.contains(&"Scan everything again"));
+        assert_eq!(
+            scan_everything().cmd,
+            Cmd::Do(Action::ScanEverything(Vec::new()))
+        );
+        assert!(!overview(&m, Folds::default()).scanning);
     }
 
     #[test]

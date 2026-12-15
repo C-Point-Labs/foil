@@ -149,6 +149,91 @@ pub enum ScanState {
     },
 }
 
+/// What a scan is doing and how far it got, as far as Foil knows. While a
+/// scan runs it is that scan's; after it ends it keeps the last scan's
+/// totals (for the summary) until the next one starts. Every count may be
+/// unknown (`None`): the window then leaves it out rather than guess, and
+/// shows no time estimate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScanProgress {
+    pub phase: ScanPhase,
+    /// Files checked so far, and how many the scan will check.
+    pub files_done: Option<u64>,
+    pub files_total: Option<u64>,
+    /// Bytes checked so far, and how many in all.
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
+    /// The folder being scanned (its path, as in `Folder::path`).
+    pub folder: Option<String>,
+    /// The file being scanned (a full path).
+    pub file: Option<String>,
+    /// How fast it goes now.
+    pub files_per_sec: Option<f64>,
+    /// Seconds until it is done, once there is enough to tell.
+    pub secs_left: Option<u64>,
+    /// Threats found by this scan so far.
+    pub threats_found: Option<usize>,
+    /// Files left out because they did not change since the last scan.
+    pub unchanged_skipped: Option<u64>,
+    /// Files that could not be read (permissions, gone mid-scan).
+    pub unreadable: Option<u64>,
+    /// Each folder's own progress, in the order they are scanned.
+    pub folders: Vec<FolderProgress>,
+    pub scanner: ScannerKind,
+}
+
+/// The step a scan is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanPhase {
+    #[default]
+    Unknown,
+    /// Counting the files, before any is checked.
+    Counting,
+    Scanning,
+    /// Every file checked; writing the result.
+    Finishing,
+}
+
+/// Which scanner does the work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScannerKind {
+    #[default]
+    Unknown,
+    /// The ClamAV daemon: signatures stay loaded, fast.
+    Daemon,
+    /// Standalone `clamscan`: loads the signatures every run, slow.
+    Fallback,
+}
+
+/// One folder's part of a running scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderProgress {
+    /// As in `Folder::path`.
+    pub path: String,
+    pub files_done: u64,
+    /// `None` while its files are not counted yet.
+    pub files_total: Option<u64>,
+}
+
+impl ScanProgress {
+    /// 0.0..=1.0 of the files, when both counts are known.
+    pub fn fraction(&self) -> Option<f64> {
+        let (d, t) = (self.files_done?, self.files_total?);
+        (t > 0).then(|| (d as f64 / t as f64).min(1.0))
+    }
+
+    /// One folder's part, 0.0..=1.0, when known.
+    pub fn folder_fraction(&self, path: &str) -> Option<f64> {
+        let f = self.folders.iter().find(|f| f.path == path)?;
+        let t = f.files_total?;
+        Some(if t == 0 {
+            1.0
+        } else {
+            (f.files_done as f64 / t as f64).min(1.0)
+        })
+    }
+}
+
 /// One finished scan on the timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanEvent {
@@ -210,6 +295,8 @@ pub struct Model {
     /// The user changed the folder list (`Action::ResetFolders` undoes it).
     pub folders_customised: bool,
     pub scan: ScanState,
+    /// How far the running scan got (or the last one's totals).
+    pub scan_progress: ScanProgress,
     /// "clamd" / "clamscan"; `None` when no scanner is installed.
     pub scanner: Option<String>,
     pub signature_age_secs: Option<u64>,
@@ -279,6 +366,9 @@ pub enum AgentState {
 pub enum Action {
     /// Scan these paths; an empty list means the default folders.
     Scan(Vec<String>),
+    /// Scan these paths (empty: the default folders) and check every file,
+    /// also those the scanner would skip as unchanged since the last scan.
+    ScanEverything(Vec<String>),
     StopScan,
     /// Mark an open port as expected, or flag it again.
     SetExpected {
@@ -613,6 +703,7 @@ pub fn demo() -> Model {
             age_secs: 21 * 60,
             took_ms: 89_100,
         },
+        scan_progress: ScanProgress::default(),
         scanner: Some("clamd".into()),
         signature_age_secs: Some(77 * 60),
         timeline: Timeline {

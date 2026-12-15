@@ -95,11 +95,11 @@ pub fn model(variant: &str) -> Model {
                 }
             }
         }
+        // A third through, in the biggest folder, with a time estimate and
+        // a threat found on the way.
         "scan" => {
-            m.scan = ScanState::Running {
-                fraction: Some(0.34),
-                current: "~/Documents".into(),
-            };
+            scan_at(&mut m, 0.34, Some(DEMO_FILES[0]));
+            m.scan_progress.threats_found = Some(1);
         }
         _ => {}
     }
@@ -152,6 +152,49 @@ fn agents(m: &mut Model) {
     m.agent_inline = m.agents.iter().any(|a| a.in_use && a.inline);
 }
 
+/// Files the demo scan passes, under whichever folder it is in.
+const DEMO_FILES: &[&str] = &[
+    "projects/atlas/reports/2024-q3-final-draft (copy).pdf",
+    "photos/2023/IMG_4471.jpg",
+    "taxes/2025/receipts.zip",
+    "notes/meeting-notes.md",
+    "projects/atlas/src/main.rs",
+];
+
+/// The demo scan `f` of the way through, on `file` within the folder that
+/// far along, worked out the way the live window does it (about three
+/// minutes for the whole scan).
+fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
+    let total = super::text::total_files(m);
+    let mut at = 0u64;
+    let mut folder = None;
+    for x in m.folders.iter().filter(|x| !x.removed) {
+        at += x.files;
+        folder = Some(x.path.clone());
+        if at as f64 >= f as f64 * total as f64 {
+            break;
+        }
+    }
+    let current = match (folder, file) {
+        (Some(dir), Some(file)) => format!("{dir}/{file}"),
+        _ => "Starting".into(),
+    };
+    let p = crate::scan::Progress {
+        fraction: Some(f),
+        current: current.clone(),
+    };
+    m.scan = ScanState::Running {
+        fraction: Some(f),
+        current,
+    };
+    m.scan_progress = crate::live::scan_progress(
+        Some(&p),
+        &m.folders,
+        Some(crate::scan::Engine::Daemon),
+        Some(Duration::from_secs_f32(f * 180.0)),
+    );
+}
+
 /// What the live window shows before the first model arrives.
 pub fn empty() -> Model {
     Model {
@@ -168,6 +211,7 @@ pub fn empty() -> Model {
         local_listeners: 0,
         folders: Vec::new(),
         scan: ScanState::Never,
+        scan_progress: Default::default(),
         scanner: None,
         signature_age_secs: None,
         timeline: Timeline {
@@ -234,21 +278,18 @@ fn verdict(m: &Model) -> Verdict {
 pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
     let mut answer = Ok(None);
     match action {
-        Action::Scan(_) => {
-            m.scan = ScanState::Running {
-                fraction: Some(0.0),
-                current: m
-                    .folders
-                    .first()
-                    .map(|f| f.label.clone())
-                    .unwrap_or_default(),
-            };
-        }
+        Action::Scan(_) | Action::ScanEverything(_) => scan_at(m, 0.0, None),
         Action::StopScan => {
             m.scan = ScanState::Done {
                 age_secs: 0,
                 took_ms: 0,
             };
+            m.scan_progress = crate::live::scan_progress(
+                None,
+                &m.folders,
+                Some(crate::scan::Engine::Daemon),
+                None,
+            );
         }
         Action::SetExpected { key, expected } => {
             if let Some(p) = m.open_ports.iter_mut().find(|p| p.key == *key) {
@@ -484,20 +525,6 @@ pub fn run_scan(weak: Weak<App>) {
             return glib::ControlFlow::Break;
         };
         let f = (f + 0.012).min(1.0);
-        let total: u64 = m
-            .folders
-            .iter()
-            .map(|f| (f.files as f64).sqrt() as u64)
-            .sum();
-        let mut at = 0u64;
-        let mut current = String::new();
-        for folder in &m.folders {
-            at += (folder.files as f64).sqrt() as u64;
-            current = folder.label.clone();
-            if at as f32 / total.max(1) as f32 >= f {
-                break;
-            }
-        }
         if f >= 1.0 {
             let files = super::text::total_files(&m);
             let threats = super::disc::open_threats(&m).len();
@@ -511,11 +538,15 @@ pub fn run_scan(weak: Weak<App>) {
                 took_ms: 10_000,
                 threats,
             });
+            m.scan_progress = crate::live::scan_progress(
+                None,
+                &m.folders,
+                Some(crate::scan::Engine::Daemon),
+                None,
+            );
         } else {
-            m.scan = ScanState::Running {
-                fraction: Some(f),
-                current,
-            };
+            let i = (f * 100.0) as usize % DEMO_FILES.len();
+            scan_at(&mut m, f, Some(DEMO_FILES[i]));
         }
         drop(m);
         app.after_change();

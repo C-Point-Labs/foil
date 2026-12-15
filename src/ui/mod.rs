@@ -173,6 +173,12 @@ struct Widgets {
     review_label: gtk::Label,
     scan_label: gtk::Label,
     scan_btn: gtk::Button,
+    /// A thin bar along the Scan button's foot while a scan runs.
+    scan_bar: gtk::ProgressBar,
+    /// Under the disc: the folder and file being scanned, one line.
+    scan_where: gtk::Label,
+    /// Beside it, while the slow scanner does the work.
+    scan_slow: gtk::Label,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
     /// The attention list as part of the page, when everything is stacked.
@@ -636,7 +642,7 @@ impl App {
                     s
                 }
             };
-            if matches!(action, Action::Scan(_)) {
+            if matches!(action, Action::Scan(_) | Action::ScanEverything(_)) {
                 self.sweep.set(0.0);
                 demo::run_scan(self.self_weak());
             }
@@ -672,12 +678,15 @@ impl App {
                 });
             }
             // These must not wait behind anything: a scan runs for minutes.
-            Action::Scan(_) | Action::StopScan | Action::CancelExplain => {
+            Action::Scan(_)
+            | Action::ScanEverything(_)
+            | Action::StopScan
+            | Action::CancelExplain => {
                 if matches!(action, Action::CancelExplain) {
                     self.model.borrow_mut().agent = AgentState::Idle;
                     self.render();
                 }
-                let scan = matches!(action, Action::Scan(_));
+                let scan = matches!(action, Action::Scan(_) | Action::ScanEverything(_));
                 let weak = self.self_weak();
                 glib::spawn_future_local(async move {
                     let result = gio::spawn_blocking(move || perform(action))
@@ -1796,9 +1805,22 @@ impl App {
         w.review.set_visible(n > 0);
         w.review_label.set_label(&format!("Review {n} ›"));
         let running = matches!(m.scan, ScanState::Running { .. });
-        w.scan_label
-            .set_label(if running { "Stop" } else { "Scan now" });
+        w.scan_label.set_label(&text::scan_button(&m));
         w.scan_btn.set_tooltip_text(Some(&text::scan_tip(&m)));
+        let fraction = m.scan_progress.fraction().or(match &m.scan {
+            ScanState::Running { fraction, .. } => fraction.map(f64::from),
+            _ => None,
+        });
+        w.scan_bar.set_visible(running && fraction.is_some());
+        w.scan_bar.set_fraction(fraction.unwrap_or(0.0));
+        let here = text::scan_where(&m);
+        if w.scan_where.label() != here {
+            w.scan_where.set_label(&here);
+            w.scan_where
+                .set_tooltip_text((!here.is_empty()).then_some(here.as_str()));
+        }
+        w.scan_slow
+            .set_visible(running && m.scan_progress.scanner == crate::model::ScannerKind::Fallback);
 
         w.net_summary.set_label(&text::net_summary(&m));
         w.files_summary.set_label(&text::files_summary(&m));
@@ -2205,6 +2227,9 @@ fn layout_key(m: &Model) -> String {
 
 /// Rules for what this module adds to the window: Copy glyphs beside facts.
 const EXTRA_CSS: &str = "
+button.foil-b.pri progressbar.foil-scan-bar { margin: 0 -10px -5px -10px; }
+progressbar.foil-scan-bar > trough { min-height: 2px; background: transparent; border: none; }
+progressbar.foil-scan-bar > trough > progress { min-height: 2px; border-radius: 0; }
 button.foil-b.foil-square.foil-copy { min-width: 22px; min-height: 22px; }
 .foil-copy-gap { min-width: 22px; }
 .foil-fact { min-height: 22px; }
@@ -2431,9 +2456,20 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_btn.set_valign(gtk::Align::Center);
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let scan_label = gtk::Label::new(Some("Scan now"));
+    // As wide as "Stop · 99%" always, so the top bar never shifts.
+    scan_label.set_width_chars(10);
+    scan_label.set_xalign(0.0);
     inner.append(&scan_label);
     inner.append(&inspector::keycap("Space"));
-    scan_btn.set_child(Some(&inner));
+    let scan_over = gtk::Overlay::new();
+    scan_over.set_child(Some(&inner));
+    let scan_bar = gtk::ProgressBar::new();
+    scan_bar.add_css_class("foil-scan-bar");
+    scan_bar.set_valign(gtk::Align::End);
+    scan_bar.set_visible(false);
+    scan_bar.set_can_target(false);
+    scan_over.add_overlay(&scan_bar);
+    scan_btn.set_child(Some(&scan_over));
     scan_btn.set_cursor_from_name(Some("pointer"));
     tools.append(&scan_btn);
     let help = glyph::button(Glyph::Help, "Keys and help", Some("?"));
@@ -2526,6 +2562,23 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     });
     disc.add_controller(drop);
     files_panel.append(&disc);
+    // Where the scan is, on one line that never grows: long paths lose
+    // their middle. Empty (but there) when no scan runs.
+    let where_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let scan_where = label("", &["foil-muted", "foil-small"]);
+    scan_where.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    scan_where.set_width_chars(1);
+    scan_where.set_hexpand(true);
+    scan_where.set_xalign(0.0);
+    scan_where.set_single_line_mode(true);
+    let scan_slow = label("slow scanner", &["foil-muted", "foil-small"]);
+    scan_slow.set_tooltip_text(Some(
+        "The ClamAV service is not running, so Foil scans with clamscan, which loads every signature first and checks files more slowly.",
+    ));
+    scan_slow.set_visible(false);
+    where_row.append(&scan_where);
+    where_row.append(&scan_slow);
+    files_panel.append(&where_row);
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.set_homogeneous(true);
@@ -2644,6 +2697,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         review_label,
         scan_label,
         scan_btn: scan_btn.clone(),
+        scan_bar,
+        scan_where,
+        scan_slow,
         drawer,
         drawer_box,
         list,
