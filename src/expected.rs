@@ -1,7 +1,9 @@
 //! Open ports the user marked as expected, and what well-known ones are.
 //!
 //! Stored in `$XDG_CONFIG_HOME/foil/expected.json` (directory 0700, file
-//! 0600). A missing or unreadable file means nothing is marked.
+//! 0600). A missing file means nothing is marked; an unreadable one is kept
+//! as `expected.json.bak` (like `settings.json` and `folders.json`) and
+//! nothing is marked.
 
 use crate::net::Socket;
 use std::collections::BTreeSet;
@@ -46,15 +48,34 @@ pub fn load() -> BTreeSet<String> {
 }
 
 pub fn load_from(path: &Path) -> BTreeSet<String> {
+    load_checked(path).0
+}
+
+/// The marked ports and, when the file could not be read, a sentence that
+/// says so. The unreadable file is kept as `expected.json.bak` instead of
+/// being overwritten by the next change.
+pub fn load_checked(path: &Path) -> (BTreeSet<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     struct File {
         expected: BTreeSet<String>,
     }
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-        .map(|f| f.expected)
-        .unwrap_or_default()
+    let Ok(bytes) = std::fs::read(path) else {
+        return (BTreeSet::new(), None);
+    };
+    match serde_json::from_slice::<File>(&bytes) {
+        Ok(f) => (f.expected, None),
+        Err(_) => {
+            let bak = path.with_extension("json.bak");
+            let _ = std::fs::rename(path, &bak);
+            (
+                BTreeSet::new(),
+                Some(format!(
+                    "Your expected ports could not be read, so none are marked. The old file is kept as {}.",
+                    bak.display()
+                )),
+            )
+        }
+    }
 }
 
 /// Mark or unmark `key`, and write the file atomically with private permissions.
@@ -81,27 +102,62 @@ pub fn clear(path: &Path) -> std::io::Result<()> {
 }
 
 /// Write `bytes` to `path` via a 0600 temporary file and rename, creating the
-/// parent directory as 0700.
+/// parent directory as 0700. The temporary name is unique per process and
+/// call, so two threads writing the same file never share one.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Hold an exclusive lock on `.<name>.lock` (0600, beside `path`) while `f`
+/// runs, so read-modify-write steps from several threads or Foil processes
+/// do not overwrite each other. Released when `f` returns. Not re-entrant:
+/// `f` must not take the same lock again.
+pub fn with_lock<R>(path: &Path, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+        .open(dir.join(name))?;
+    lock.lock()?;
+    let out = f();
+    let _ = lock.unlock();
+    out
 }
 
 /// One plain sentence about a well-known program or port; `None` when Foil
@@ -200,13 +256,75 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_is_empty_and_recoverable() {
+    fn corrupt_file_is_kept_as_bak_and_recoverable() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("expected.json");
         std::fs::write(&p, "{not json").unwrap();
-        assert!(load_from(&p).is_empty());
+        let (set_now, problem) = load_checked(&p);
+        assert!(set_now.is_empty());
+        assert!(problem.unwrap().contains("expected.json.bak"));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("expected.json.bak")).unwrap(),
+            "{not json",
+            "the old file is kept, not overwritten"
+        );
         set(&p, "tcp/3000/node", true).unwrap();
         assert_eq!(load_from(&p).len(), 1);
+        assert_eq!(load_checked(&p).1, None);
+    }
+
+    #[test]
+    fn threads_writing_one_file_never_clobber_each_others_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("same.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        write_private(&p, format!("{i}").as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from("same.json")],
+            "no temp files left"
+        );
+    }
+
+    #[test]
+    fn lock_serialises_read_modify_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("counter");
+        std::fs::write(&p, "0").unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        with_lock(&p, || {
+                            let n: u32 = std::fs::read_to_string(&p)?.parse().unwrap();
+                            write_private(&p, (n + 1).to_string().as_bytes())
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "160");
     }
 
     #[test]
