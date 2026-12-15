@@ -41,7 +41,8 @@ pub struct Live {
     history: Mutex<History>,
     expected: Mutex<BTreeSet<String>>,
     folders: Mutex<Option<(Saved, Option<String>)>>,
-    geo: Option<GeoDb>,
+    /// Follows the database file, so a download shows without a restart.
+    geo: GeoDb,
     home: Option<GeoPoint>,
     revision: AtomicU64,
     /// The last network reading and when it was taken; reused until it is
@@ -84,7 +85,7 @@ pub fn get() -> &'static Live {
         history: Mutex::new(History::open_default()),
         expected: Mutex::new(expected::load()),
         folders: Mutex::default(),
-        geo: GeoDb::open(&geo::db_path()),
+        geo: GeoDb::at(geo::db_path()),
         home: geo::home(),
         revision: AtomicU64::new(0),
         net: Mutex::default(),
@@ -112,7 +113,7 @@ impl Live {
     }
 
     pub fn geo_db(&self) -> Option<&GeoDb> {
-        self.geo.as_ref()
+        self.geo.is_loaded().then_some(&self.geo)
     }
 
     /// Read the machine and build the model. Records the connection count,
@@ -205,7 +206,7 @@ impl Live {
             return (snap.clone(), places.clone(), false);
         }
         let snap = crate::net::snapshot();
-        let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+        let places = geo::places(&snap, Some(&self.geo as &dyn Locate));
         *g = Some((Instant::now(), snap.clone(), places.clone()));
         (snap, places, true)
     }
@@ -333,6 +334,15 @@ impl Live {
             s.stop = Arc::new(AtomicBool::new(false));
             s.stop.clone()
         };
+        // Whatever happens below, even a panic, the scan is over after it.
+        struct Running<'a>(&'a Live);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.shared).scan = None;
+                self.0.changed();
+            }
+        }
+        let running = Running(self);
         self.changed();
         let targets: Vec<PathBuf> = if paths.is_empty() {
             self.targets(&home_dir())
@@ -356,9 +366,13 @@ impl Live {
             },
             &stop,
         );
-        lock(&self.shared).scan = None;
+        drop(running);
         if stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if crate::settings::current().keep_history {
+            // Through the window's own history, so the timeline shows it now.
+            let _ = lock(&self.history).record_report(&report);
         }
         scan::save_report(&report).map_err(|e| format!("Could not save the scan result: {e}"))?;
         match report.outcome {
@@ -461,7 +475,7 @@ impl Live {
                 f(&ai::Topic::Socket { socket: &s })
             }
             Subject::Place { label } => {
-                let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+                let places = geo::places(&snap, Some(&self.geo as &dyn Locate));
                 let place = places
                     .iter()
                     .find(|p| p.label == *label)
@@ -527,6 +541,8 @@ fn observe(
     port_keys: &[String],
     sig_age: Option<Duration>,
 ) -> (Timeline, Vec<u64>) {
+    // Take in what another Foil (`foil --scan`) recorded meanwhile.
+    h.refresh();
     if record {
         let _ = h.record_connections(now, connections, by_program);
         let _ = h.record_ports(now, port_keys);
@@ -736,10 +752,20 @@ pub fn facts() -> Vec<String> {
             geo::db_path().display()
         ),
         None => format!(
-            "geoip:    not installed ({}; run bin/install --geoip)",
+            "geoip:    {} ({}; foil --geoip downloads it)",
+            match geo::db_state() {
+                geo::DbState::Unreadable => "cannot be read",
+                _ => "not installed",
+            },
             geo::db_path().display()
         ),
     });
+    let held = crate::quarantine::Quarantine::default();
+    out.push(format!(
+        "quarantine: {} file(s) in {}",
+        held.list().len(),
+        held.dir().display()
+    ));
     out.push(match m.home {
         Some(h) => format!("home:     {:.1}, {:.1} (from the time zone)", h.lat, h.lon),
         None => "home:     unknown".into(),
@@ -992,6 +1018,7 @@ mod tests {
                     sha256: None,
                     size: None,
                     quarantined: false,
+                    raw_path: None,
                 },
                 Finding {
                     path: "/home/me/Downloads/eicar.com".into(),
@@ -999,6 +1026,7 @@ mod tests {
                     sha256: None,
                     size: None,
                     quarantined: true,
+                    raw_path: None,
                 },
             ],
             errors: vec![],
@@ -1009,6 +1037,7 @@ mod tests {
                 children: vec![("pdf".into(), 6), (LOOSE.into(), 4)],
                 capped: false,
             }],
+            warnings: Default::default(),
         };
         let expected: BTreeSet<String> = ["tcp/22/sshd".to_string()].into();
         let target = |p: &str, default| Target {

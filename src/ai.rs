@@ -1439,10 +1439,12 @@ mod tests {
                 ),
                 size: Some(68),
                 quarantined: false,
+                raw_path: None,
             }],
             errors: vec![],
             duration_ms: 10,
             folders: vec![],
+            warnings: Default::default(),
         }
     }
 

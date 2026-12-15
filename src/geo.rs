@@ -1,16 +1,21 @@
 //! Where connections go, looked up offline.
 //!
 //! Remote addresses are placed with a local copy of DB-IP's free "IP to City
-//! Lite" database (CC BY 4.0), which `bin/install` downloads on request. No
-//! lookup ever leaves the machine: no DNS, no web service. Without the
-//! database every connection folds into one "Unknown location" place.
-//! Where this machine is (`home`) comes from the system time zone.
+//! Lite" database (CC BY 4.0), which `download` fetches on request (from the
+//! window, `foil --geoip` or `bin/install --geoip`). No lookup ever leaves
+//! the machine: no DNS, no web service. Without the database every
+//! connection folds into one "Unknown location" place. A new database is
+//! picked up without a restart. Where this machine is (`home`) comes from
+//! the system time zone.
 
 use crate::model::{GeoPoint, Place};
 use crate::net::Snapshot;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const UNKNOWN: &str = "Unknown location";
 
@@ -26,8 +31,73 @@ pub trait Locate {
     fn locate(&self, ip: IpAddr) -> Option<Located>;
 }
 
+type Reader = maxminddb::Reader<maxminddb::Mmap>;
+
+/// The database file, followed: when it is replaced (by `download`) or
+/// appears, the next lookup after a few seconds uses the new one.
 pub struct GeoDb {
-    reader: maxminddb::Reader<maxminddb::Mmap>,
+    path: PathBuf,
+    loaded: Mutex<Loaded>,
+}
+
+struct Loaded {
+    reader: Option<Arc<Reader>>,
+    /// Inode and modification time of the file `reader` came from.
+    stamp: Option<(u64, i64, i64)>,
+    checked: Instant,
+}
+
+/// How often the file is looked at again.
+const RECHECK: Duration = Duration::from_secs(5);
+
+fn stamp(path: &Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.ino(), m.mtime(), m.mtime_nsec()))
+}
+
+fn open_reader(path: &Path) -> Option<Arc<Reader>> {
+    // SAFETY: the file is only ever replaced by rename (`download`,
+    // bin/install), never rewritten in place, so mapped bytes cannot change
+    // under us; an old mapping keeps the old file alive.
+    unsafe { maxminddb::Reader::open_mmap(path) }
+        .ok()
+        .map(Arc::new)
+}
+
+/// Whether the city database is there, for the window to offer it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbState {
+    Missing,
+    /// There is a file, but it is not a database Foil can read.
+    Unreadable,
+    /// Built `age_days` ago; DB-IP publishes a new one every month.
+    Installed {
+        age_days: u64,
+    },
+}
+
+/// The state of the database at `db_path()`.
+pub fn db_state() -> DbState {
+    state_at(&db_path())
+}
+
+pub fn state_at(path: &Path) -> DbState {
+    if std::fs::symlink_metadata(path).is_err() {
+        return DbState::Missing;
+    }
+    match open_reader(path) {
+        None => DbState::Unreadable,
+        Some(r) => {
+            let built = std::time::UNIX_EPOCH + Duration::from_secs(r.metadata().build_epoch);
+            let age = std::time::SystemTime::now()
+                .duration_since(built)
+                .unwrap_or_default();
+            DbState::Installed {
+                age_days: age.as_secs() / 86_400,
+            }
+        }
+    }
 }
 
 /// `$XDG_DATA_HOME/foil/dbip-city-lite.mmdb`, or `FOIL_GEOIP`.
@@ -45,16 +115,54 @@ pub fn db_path() -> PathBuf {
 }
 
 impl GeoDb {
-    pub fn open(path: &Path) -> Option<GeoDb> {
-        // SAFETY: the file is only ever replaced by rename (bin/install), never
-        // rewritten in place, so the mapped bytes cannot change under us.
-        let reader = unsafe { maxminddb::Reader::open_mmap(path) }.ok()?;
-        Some(GeoDb { reader })
+    /// Follow the database at `path`, whether or not it is there yet.
+    pub fn at(path: PathBuf) -> GeoDb {
+        GeoDb {
+            loaded: Mutex::new(Loaded {
+                reader: open_reader(&path),
+                stamp: stamp(&path),
+                checked: Instant::now(),
+            }),
+            path,
+        }
+    }
+
+    /// Open the file again now (after a download, say). True when a
+    /// database is loaded afterwards.
+    #[allow(dead_code)] // for the window's download button
+    pub fn reload(&self) -> bool {
+        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        l.stamp = stamp(&self.path);
+        l.reader = open_reader(&self.path);
+        l.checked = Instant::now();
+        l.reader.is_some()
+    }
+
+    /// The reader, opened again when the file changed (checked at most
+    /// every `RECHECK`).
+    fn reader(&self) -> Option<Arc<Reader>> {
+        let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if l.checked.elapsed() >= RECHECK {
+            l.checked = Instant::now();
+            let now = stamp(&self.path);
+            if now != l.stamp {
+                l.stamp = now;
+                l.reader = open_reader(&self.path);
+            }
+        }
+        l.reader.clone()
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.reader().is_some()
     }
 
     /// "DBIP-City-Lite 2026-12" style description, for `--self-check`.
     pub fn describe(&self) -> String {
-        let m = self.reader.metadata();
+        let Some(reader) = self.reader() else {
+            return "not installed".into();
+        };
+        let m = reader.metadata();
         let built = std::time::UNIX_EPOCH + std::time::Duration::from_secs(m.build_epoch);
         let age = std::time::SystemTime::now()
             .duration_since(built)
@@ -69,7 +177,8 @@ impl GeoDb {
 
 impl Locate for GeoDb {
     fn locate(&self, ip: IpAddr) -> Option<Located> {
-        let city: maxminddb::geoip2::City = self.reader.lookup(ip).ok()?.decode().ok()??;
+        let reader = self.reader()?;
+        let city: maxminddb::geoip2::City = reader.lookup(ip).ok()?.decode().ok()??;
         let country = city.country.iso_code;
         let name = city.city.names.english;
         let label = match (name, country) {
@@ -199,6 +308,216 @@ pub fn places(snap: &Snapshot, db: Option<&dyn Locate>) -> Vec<Place> {
             .then_with(|| a.label.cmp(&b.label))
     });
     out
+}
+
+// ---------------------------------------------------------------- download
+
+/// DB-IP's page that names the current monthly file and its SHA-1.
+pub const DOWNLOAD_PAGE: &str = "https://db-ip.com/db/download/ip-to-city-lite";
+/// Where the files themselves are; any other link on the page is ignored.
+const FILE_PREFIX: &str = "https://download.db-ip.com/free/";
+
+/// How far a download is: compressed bytes received of `total` (when the
+/// server says).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: Option<u64>,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> Option<f32> {
+        self.total
+            .filter(|t| *t > 0)
+            .map(|t| (self.received as f32 / t as f32).min(1.0))
+    }
+}
+
+/// Download the current DB-IP city database to `db_path()`: https only,
+/// into a temporary file beside it, checked against the SHA-1 that DB-IP
+/// publishes, then put in place by rename (a running Foil keeps reading the
+/// old one until it notices). Reports progress through `progress`; stops
+/// with the error "Stopped" when `cancel` is set. Nothing is left behind
+/// when it fails. Errors are sentences for the window. Blocks: call from a
+/// worker thread.
+pub fn download(
+    progress: &dyn Fn(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let dest = db_path();
+    download_to(DOWNLOAD_PAGE, FILE_PREFIX, &dest, progress, cancel)?;
+    Ok(dest)
+}
+
+/// Only https, except a loopback stub in tests.
+fn allowed(url: &str) -> bool {
+    url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:"))
+}
+
+/// The `.mmdb.gz` link under `prefix` and the SHA-1 of the unpacked file
+/// from DB-IP's download page.
+pub fn parse_download_page(page: &str, prefix: &str) -> Option<(String, String)> {
+    let start = page.find(&format!("{prefix}dbip-city-lite-"))?;
+    let rest = &page[start + prefix.len()..];
+    let name = rest.get(..30)?; // dbip-city-lite-YYYY-MM.mmdb.gz
+    let b = name.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if !(digits(15..19) && b[19] == b'-' && digits(20..22) && &name[22..] == ".mmdb.gz") {
+        return None;
+    }
+    let url = format!("{prefix}{name}");
+    let flat: String = page.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let mmdb = &flat[flat.find("<dd>MMDB</dd>")?..];
+    let after = mmdb[mmdb.find("SHA1SUM</dt>")? + "SHA1SUM</dt>".len()..].trim_start();
+    let after = after.strip_prefix("<dd")?;
+    let value = &after[after.find('>')? + 1..];
+    let sha1 = value.get(..40)?;
+    sha1.bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        .then(|| (url, sha1.to_string()))
+}
+
+/// Counts what is read and stops when cancelled.
+struct Counting<'a, R> {
+    inner: R,
+    received: u64,
+    total: Option<u64>,
+    reported: u64,
+    progress: &'a dyn Fn(DownloadProgress),
+    cancel: &'a AtomicBool,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("Stopped"));
+        }
+        let n = self.inner.read(buf)?;
+        self.received += n as u64;
+        if n == 0 || self.received - self.reported >= 256 * 1024 {
+            self.reported = self.received;
+            (self.progress)(DownloadProgress {
+                received: self.received,
+                total: self.total,
+            });
+        }
+        Ok(n)
+    }
+}
+
+/// Removes a file when dropped, unless disarmed.
+struct Cleanup(Option<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn download_to(
+    page_url: &str,
+    prefix: &str,
+    dest: &Path,
+    progress: &dyn Fn(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unreachable =
+        |e: ureq::Error| format!("Could not download the map database from db-ip.com: {e}");
+    if !allowed(page_url) {
+        return Err("Foil only downloads over https.".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .https_only(!cfg!(test))
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(concat!("foil/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let page = agent
+        .get(page_url)
+        .call()
+        .map_err(unreachable)?
+        .into_string()
+        .map_err(|e| format!("Could not read db-ip.com's download page: {e}"))?;
+    let (url, sha1) = parse_download_page(&page, prefix)
+        .ok_or("Could not find the current database on db-ip.com; nothing changed.".to_string())?;
+    if !allowed(&url) {
+        return Err("Foil only downloads over https.".into());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped".into());
+    }
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".geoip.{}.{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("Could not write in {}: {e}", dir.display()))?;
+    let mut cleanup = Cleanup(Some(tmp.clone()));
+    let response = agent.get(&url).call().map_err(unreachable)?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok());
+    progress(DownloadProgress { received: 0, total });
+    let mut unpack = flate2::read::GzDecoder::new(Counting {
+        inner: response.into_reader(),
+        received: 0,
+        total,
+        reported: 0,
+        progress,
+        cancel,
+    });
+    if let Err(e) = std::io::copy(&mut unpack, &mut file).and_then(|_| file.sync_all()) {
+        return Err(if cancel.load(Ordering::Relaxed) {
+            "Stopped".into()
+        } else {
+            format!("The download broke off: {e}")
+        });
+    }
+    drop(file);
+    // The unpacker stops at the end of the gzip stream, maybe before the
+    // last progress report.
+    progress(DownloadProgress {
+        received: unpack.get_ref().received,
+        total,
+    });
+    if sha1_file(&tmp).as_deref() != Some(sha1.as_str()) {
+        return Err(
+            "The downloaded database does not match DB-IP's checksum; nothing changed.".into(),
+        );
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+        .and_then(|()| std::fs::rename(&tmp, dest))
+        .map_err(|e| format!("Could not put the database in place: {e}"))?;
+    cleanup.0 = None;
+    Ok(())
+}
+
+/// SHA-1 via coreutils, as DB-IP publishes it.
+fn sha1_file(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("sha1sum")
+        .arg("--")
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hash = text.split_whitespace().next()?;
+    (out.status.success() && hash.len() == 40).then(|| hash.to_string())
 }
 
 // ---------------------------------------------------------------- home
@@ -373,10 +692,11 @@ mod tests {
 
     #[test]
     fn real_database_when_installed() {
-        let Some(db) = GeoDb::open(&db_path()) else {
+        let db = GeoDb::at(db_path());
+        if !db.is_loaded() {
             eprintln!("no GeoIP database installed; skipped");
             return;
-        };
+        }
         let l = db
             .locate("8.8.8.8".parse().unwrap())
             .expect("8.8.8.8 is placed");
@@ -386,6 +706,200 @@ mod tests {
         );
         assert!(l.at.is_some());
         assert!(db.locate("192.168.1.1".parse().unwrap()).is_none());
+    }
+
+    /// A tiny web server on 127.0.0.1 that answers `routes` (path, body)
+    /// for a few requests, then stops. Returns its base URL.
+    fn stub(routes: Vec<(String, Vec<u8>)>) -> String {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8).flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap() == 0 || l == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split(' ').nth(1).unwrap_or("").to_string();
+                let mut out = stream;
+                match routes.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => {
+                        let _ = write!(
+                            out,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = out.write_all(body);
+                    }
+                    None => {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        base
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn sha1_of(bytes: &[u8]) -> String {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), bytes).unwrap();
+        sha1_file(tmp.path()).unwrap()
+    }
+
+    fn page(link: &str, sha1: &str) -> Vec<u8> {
+        format!(
+            "<dl><dd>CSV</dd><dt>SHA1SUM</dt><dd class=\"small\">{}</dd></dl>\n\
+             <dl><dt>Format</dt>\n<dd>MMDB</dd>\n<dt>MD5SUM</dt><dd class=\"small\">0123</dd>\n\
+             <dt>SHA1SUM</dt>\n\t<dd class=\"small\">{sha1}</dd></dl>\n\
+             <a href='{link}'>Download</a>",
+            "f".repeat(40)
+        )
+        .into_bytes()
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".part"))
+            .collect()
+    }
+
+    #[test]
+    fn reads_the_link_and_checksum_from_the_download_page() {
+        let p = String::from_utf8(page(
+            "https://download.db-ip.com/free/dbip-city-lite-2026-12.mmdb.gz",
+            "a7403d07372b8165fa2012ad9fb8ef6aea0b4a1e",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_download_page(&p, FILE_PREFIX),
+            Some((
+                "https://download.db-ip.com/free/dbip-city-lite-2026-12.mmdb.gz".into(),
+                "a7403d07372b8165fa2012ad9fb8ef6aea0b4a1e".into()
+            )),
+            "the MMDB checksum, not the CSV one"
+        );
+        assert_eq!(parse_download_page(&p, "https://evil.example/"), None);
+        let odd = p.replace("2026-12.mmdb.gz", "latest.mmdb.gz");
+        assert_eq!(parse_download_page(&odd, FILE_PREFIX), None);
+        assert!(!allowed("http://db-ip.com/x") && allowed("https://db-ip.com/x"));
+    }
+
+    #[test]
+    fn downloads_checks_and_puts_the_database_in_place() {
+        let db = b"pretend this is an mmdb".repeat(50_000);
+        let gz = gzip(&db);
+        let file = "/free/dbip-city-lite-2026-12.mmdb.gz";
+        // The stub's address is only known once it runs; serve the page
+        // from a second stub that links to the first.
+        let files = stub(vec![(file.into(), gz.clone())]);
+        let pages = stub(vec![(
+            "/page".into(),
+            page(&format!("{files}{file}"), &sha1_of(&db)),
+        )]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("foil/dbip-city-lite.mmdb");
+        let seen = Mutex::new(Vec::new());
+        download_to(
+            &format!("{pages}/page"),
+            &format!("{files}/free/"),
+            &dest,
+            &|p| seen.lock().unwrap().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), db);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let last = *seen.lock().unwrap().last().unwrap();
+        assert_eq!(last.received, gz.len() as u64);
+        assert_eq!(last.fraction(), Some(1.0));
+        assert!(leftovers(dest.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_checksum_or_a_cancel_changes_nothing() {
+        let db = b"mmdb".repeat(1000);
+        let file = "/free/dbip-city-lite-2026-11.mmdb.gz";
+        let files = stub(vec![(file.into(), gzip(&db))]);
+        let pages = stub(vec![(
+            "/page".into(),
+            page(&format!("{files}{file}"), &"0".repeat(40)),
+        )]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dbip-city-lite.mmdb");
+        std::fs::write(&dest, "the old one").unwrap();
+        let err = download_to(
+            &format!("{pages}/page"),
+            &format!("{files}/free/"),
+            &dest,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+        assert!(leftovers(tmp.path()).is_empty());
+
+        let err = download_to(
+            &format!("{pages}/page"),
+            &format!("{files}/free/"),
+            &dest,
+            &|_| {},
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Stopped");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+        assert!(leftovers(tmp.path()).is_empty());
+
+        let gone = download_to(
+            &format!("{pages}/nothing"),
+            "x",
+            &dest,
+            &|_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(gone.unwrap_err().contains("Could not download"));
+    }
+
+    #[test]
+    fn database_state_and_following_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("db.mmdb");
+        assert_eq!(state_at(&p), DbState::Missing);
+        let db = GeoDb::at(p.clone());
+        assert!(!db.is_loaded());
+        assert_eq!(db.locate("8.8.8.8".parse().unwrap()), None);
+        std::fs::write(&p, "not a database").unwrap();
+        assert_eq!(state_at(&p), DbState::Unreadable);
+        assert!(!db.reload());
+        // With a real database installed, following it picks it up.
+        if let DbState::Installed { .. } = db_state() {
+            std::fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(db_path(), &p).unwrap();
+            assert!(db.reload());
+            assert!(db.locate("8.8.8.8".parse().unwrap()).is_some());
+        }
     }
 
     #[test]

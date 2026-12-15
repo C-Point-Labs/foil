@@ -284,6 +284,7 @@ mod tests {
             errors: vec![],
             duration_ms: 1,
             folders: vec![],
+            warnings: Default::default(),
         }
     }
 
@@ -294,6 +295,7 @@ mod tests {
             sha256: None,
             size: None,
             quarantined,
+            raw_path: None,
         }
     }
 

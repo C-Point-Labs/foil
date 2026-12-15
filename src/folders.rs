@@ -1,10 +1,13 @@
 //! File counts per scanned folder, taken when a scan runs and kept with its
 //! report, so refreshing the window never walks the disk.
 //!
-//! The walk never follows symbolic links, does not cross into other
-//! filesystems and stops after `MAX_FILES` files.
+//! The walk never follows symbolic links, skips Foil's quarantine and stops
+//! after `MAX_FILES` files. It enters nested filesystems that hold files
+//! (btrfs subvolumes, a mounted data disk) but not pseudo filesystems
+//! (proc, sysfs, tmpfs…) or network shares.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -26,61 +29,189 @@ pub struct FolderCount {
 }
 
 /// Count regular files under `target`, listing them into `list` when given.
-/// `budget` is shared across targets and decremented per file.
-pub fn count(target: &Path, budget: &mut u64, mut list: Option<&mut Vec<PathBuf>>) -> FolderCount {
-    let mut out = FolderCount {
-        path: target.display().to_string(),
-        files: 0,
-        children: Vec::new(),
-        capped: false,
+/// `budget` is shared across targets and decremented per file. Foil's
+/// quarantine folder is never counted.
+pub fn count(target: &Path, budget: &mut u64, list: Option<&mut Vec<PathBuf>>) -> FolderCount {
+    count_except(
+        target,
+        budget,
+        list,
+        &crate::quarantine::Quarantine::default().skip_paths(),
+    )
+}
+
+/// `count`, never entering the folders in `skip`.
+pub fn count_except(
+    target: &Path,
+    budget: &mut u64,
+    list: Option<&mut Vec<PathBuf>>,
+    skip: &[PathBuf],
+) -> FolderCount {
+    let walker = Walker {
+        skip: skip.to_vec(),
+        mounts: std::fs::read_to_string("/proc/self/mountinfo")
+            .map(|t| parse_mountinfo(&t))
+            .unwrap_or_default(),
     };
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
-        return out;
-    };
-    if meta.is_file() {
-        out.files = 1;
-        if let Some(l) = list {
-            l.push(target.to_path_buf());
-        }
-        return out;
+    walker.count(target, budget, list)
+}
+
+/// Filesystem types the walk enters when a folder inside a target is a
+/// mount point of its own. Anything else (proc, sysfs, tmpfs, nfs, cifs,
+/// sshfs…) is pseudo or remote, and left alone.
+const DATA_FILESYSTEMS: &[&str] = &[
+    "btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "bcachefs", "zfs", "jfs", "reiserfs", "nilfs2",
+    "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "hfsplus", "udf", "iso9660",
+];
+
+/// Filesystem type per mounted device, from `/proc/self/mountinfo`, keyed
+/// by (major, minor) device number.
+pub fn parse_mountinfo(text: &str) -> HashMap<(u64, u64), String> {
+    text.lines()
+        .filter_map(|l| {
+            let (left, right) = l.split_once(" - ")?;
+            let (major, minor) = left.split(' ').nth(2)?.split_once(':')?;
+            let fstype = right.split(' ').next()?;
+            Some((
+                (major.parse().ok()?, minor.parse().ok()?),
+                fstype.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// (major, minor) of a Linux `st_dev`.
+pub fn dev_numbers(dev: u64) -> (u64, u64) {
+    (
+        ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
+        (dev & 0xff) | ((dev >> 12) & !0xff),
+    )
+}
+
+/// Whether the walk may enter a directory on another device than its
+/// parent: yes for a btrfs subvolume (a device of its own that is not
+/// mounted) and for a mounted data filesystem, no for pseudo and network
+/// filesystems.
+pub fn may_cross(fstype: Option<&str>) -> bool {
+    fstype.is_none_or(|t| DATA_FILESYSTEMS.contains(&t))
+}
+
+struct Walker {
+    /// Folders never entered (the quarantine).
+    skip: Vec<PathBuf>,
+    /// Filesystem type per mounted device.
+    mounts: HashMap<(u64, u64), String>,
+}
+
+impl Walker {
+    fn skipped(&self, p: &Path) -> bool {
+        self.skip.iter().any(|s| s == p)
     }
-    if !meta.is_dir() {
-        return out;
-    }
-    let dev = meta.dev();
-    let mut loose = 0;
-    let mut subdirs = Vec::new();
-    for entry in read_sorted(target) {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_file() {
-            if *budget == 0 {
-                out.capped = true;
-                break;
+
+    fn count(
+        &self,
+        target: &Path,
+        budget: &mut u64,
+        mut list: Option<&mut Vec<PathBuf>>,
+    ) -> FolderCount {
+        let mut out = FolderCount {
+            path: target.display().to_string(),
+            files: 0,
+            children: Vec::new(),
+            capped: false,
+        };
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
+            return out;
+        };
+        if meta.is_file() {
+            out.files = 1;
+            if let Some(l) = list {
+                l.push(target.to_path_buf());
             }
-            *budget -= 1;
-            loose += 1;
-            if let Some(l) = list.as_deref_mut() {
-                l.push(entry.path());
+            return out;
+        }
+        if !meta.is_dir() || self.skipped(target) {
+            return out;
+        }
+        let dev = meta.dev();
+        let mut loose = 0;
+        let mut subdirs = Vec::new();
+        for entry in read_sorted(target) {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_file() {
+                if *budget == 0 {
+                    out.capped = true;
+                    break;
+                }
+                *budget -= 1;
+                loose += 1;
+                if let Some(l) = list.as_deref_mut() {
+                    l.push(entry.path());
+                }
+            } else if ft.is_dir() && !self.skipped(&entry.path()) {
+                subdirs.push(entry);
             }
-        } else if ft.is_dir() {
-            subdirs.push(entry);
         }
-    }
-    let mut children: Vec<(String, u64)> = Vec::new();
-    for entry in subdirs {
-        let mut n = 0;
-        out.capped |= walk(&entry.path(), dev, budget, &mut n, list.as_deref_mut());
-        children.push((entry.file_name().to_string_lossy().into_owned(), n));
-    }
-    out.files = loose + children.iter().map(|c| c.1).sum::<u64>();
-    if !children.is_empty() {
-        if loose > 0 {
-            children.push((LOOSE.into(), loose));
+        let mut children: Vec<(String, u64)> = Vec::new();
+        for entry in subdirs {
+            let mut n = 0;
+            out.capped |= self.walk(&entry.path(), dev, budget, &mut n, list.as_deref_mut());
+            children.push((entry.file_name().to_string_lossy().into_owned(), n));
         }
-        children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        out.children = children;
+        out.files = loose + children.iter().map(|c| c.1).sum::<u64>();
+        if !children.is_empty() {
+            if loose > 0 {
+                children.push((LOOSE.into(), loose));
+            }
+            children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.children = children;
+        }
+        out
     }
-    out
+
+    /// Depth-first count of `dir`, whose parent is on device `parent_dev`;
+    /// returns true when the budget ran out.
+    fn walk(
+        &self,
+        dir: &Path,
+        parent_dev: u64,
+        budget: &mut u64,
+        n: &mut u64,
+        mut list: Option<&mut Vec<PathBuf>>,
+    ) -> bool {
+        let mut stack = vec![(dir.to_path_buf(), parent_dev)];
+        while let Some((d, parent_dev)) = stack.pop() {
+            let dev = match std::fs::symlink_metadata(&d) {
+                Ok(m) if m.is_dir() => m.dev(),
+                _ => continue,
+            };
+            if dev != parent_dev
+                && !may_cross(self.mounts.get(&dev_numbers(dev)).map(String::as_str))
+            {
+                continue;
+            }
+            for entry in read_sorted(&d) {
+                // DirEntry::file_type does not follow symlinks.
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_file() {
+                    if *budget == 0 {
+                        return true;
+                    }
+                    *budget -= 1;
+                    *n += 1;
+                    if let Some(l) = list.as_deref_mut() {
+                        l.push(entry.path());
+                    }
+                } else if ft.is_dir() {
+                    let p = entry.path();
+                    if !self.skipped(&p) {
+                        stack.push((p, dev));
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 fn read_sorted(dir: &Path) -> Vec<std::fs::DirEntry> {
@@ -89,40 +220,6 @@ fn read_sorted(dir: &Path) -> Vec<std::fs::DirEntry> {
         .unwrap_or_default();
     v.sort_by_key(|e| e.file_name());
     v
-}
-
-/// Depth-first count; returns true when the budget ran out.
-fn walk(
-    dir: &Path,
-    dev: u64,
-    budget: &mut u64,
-    n: &mut u64,
-    mut list: Option<&mut Vec<PathBuf>>,
-) -> bool {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        match std::fs::symlink_metadata(&d) {
-            Ok(m) if m.is_dir() && m.dev() == dev => {}
-            _ => continue,
-        }
-        for entry in read_sorted(&d) {
-            // DirEntry::file_type does not follow symlinks.
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_file() {
-                if *budget == 0 {
-                    return true;
-                }
-                *budget -= 1;
-                *n += 1;
-                if let Some(l) = list.as_deref_mut() {
-                    l.push(entry.path());
-                }
-            } else if ft.is_dir() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    false
 }
 
 // ---------------------------------------------------------------- the list
@@ -464,6 +561,74 @@ mod tests {
             std::fs::read_to_string(tmp.path().join("foil/folders.json.bak")).unwrap(),
             "{broken"
         );
+    }
+
+    #[test]
+    fn the_quarantine_is_never_counted_or_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        for f in ["Downloads/a", "foil/quarantine/1-eicar.com", "foil/keep"] {
+            touch(&t.join(f));
+        }
+        let w = Walker {
+            skip: vec![t.join("foil/quarantine")],
+            mounts: HashMap::new(),
+        };
+        let mut budget = MAX_FILES;
+        let mut list = Vec::new();
+        let c = w.count(t, &mut budget, Some(&mut list));
+        assert_eq!(c.files, 2);
+        assert!(
+            list.iter()
+                .all(|p| !p.starts_with(t.join("foil/quarantine")))
+        );
+        let mut budget = MAX_FILES;
+        assert_eq!(
+            w.count(&t.join("foil/quarantine"), &mut budget, None).files,
+            0
+        );
+    }
+
+    #[test]
+    fn reads_filesystem_types_per_device() {
+        let text = "\
+22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/@
+23 22 0:22 / /proc rw,nosuid shared:5 - proc proc rw
+40 22 8:1 / /home/me/My\\040Disk rw shared:9 - ext4 /dev/sda1 rw
+41 22 0:36 / /home/me/nas rw shared:10 - nfs4 server:/x rw
+42 22 0:37 / /home/me/odd rw shared:11 opt:1 - fuse.sshfs host: rw
+";
+        let m = parse_mountinfo(text);
+        assert_eq!(m[&(0, 21)], "btrfs");
+        assert_eq!(m[&(8, 1)], "ext4");
+        assert_eq!(m[&(0, 37)], "fuse.sshfs", "optional fields");
+        assert_eq!(dev_numbers(0x801), (8, 1));
+        assert_eq!(dev_numbers(0x16), (0, 22));
+        assert!(
+            may_cross(None),
+            "a btrfs subvolume is no mount point of its own"
+        );
+        assert!(may_cross(Some("ext4")) && may_cross(Some("btrfs")));
+        for t in ["proc", "sysfs", "tmpfs", "nfs4", "cifs", "fuse.sshfs"] {
+            assert!(!may_cross(Some(t)), "{t}");
+        }
+    }
+
+    #[test]
+    fn walks_into_a_nested_filesystem_only_when_it_holds_data() {
+        // A real second data filesystem cannot be made in a test; /proc is
+        // a pseudo one and must never be entered from a folder on /.
+        let w = Walker {
+            skip: vec![],
+            mounts: std::fs::read_to_string("/proc/self/mountinfo")
+                .map(|t| parse_mountinfo(&t))
+                .unwrap_or_default(),
+        };
+        let mut n = 0;
+        let mut budget = 10;
+        let root_dev = std::fs::metadata("/").unwrap().dev();
+        assert!(!w.walk(Path::new("/proc"), root_dev, &mut budget, &mut n, None));
+        assert_eq!(n, 0, "proc is not walked");
     }
 
     #[test]
