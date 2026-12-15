@@ -2,9 +2,14 @@
 
 Security at a glance for [Omarchy](https://omarchy.org). One window shows whether this computer is protected, and every check is one click away:
 
-- **Virus scan**: ClamAV scans Downloads, Documents, Desktop and autostart folders (or any folder you pick). Findings can be quarantined.
-- **Network monitor**: every listening port and active connection, with the process behind it. Ports open on all interfaces are flagged.
-- **AI second opinion**: Claude explains a finding, a port, or the whole dashboard in plain language.
+- **Virus scan**: ClamAV scans Downloads, Documents, Desktop and autostart folders (or any folder you pick), drawn as a disc of folders. Findings can be moved to quarantine, and from there put back or deleted for good.
+- **Network monitor**: every listening port and active connection, with the program behind it, on a globe of the places this computer talks to. Ports open to other computers are flagged.
+- **The last 24 hours**: a timeline of connections per program, ports opening, scans and signature updates.
+- **Doing something about it**: block an address or a place, close a port to other computers, stop a program, turn the firewall on; each shows what will happen first, and every change can be removed.
+- **Review**: walk through everything that needs attention, one by one, deciding each.
+- **AI second opinion**: an agent of your choice explains a finding, a port, a place or the whole dashboard in plain language.
+- **Search** (`/` or Ctrl+F) over places, addresses, ports, programs, folders, threats, quarantined files and Foil's own changes; every address, path, port and hash can be copied.
+- **Notifications** when a scan ends or finds something while the window is not in front (Settings → Notifications).
 
 Foil follows the active Omarchy theme and font, and restyles itself live when you switch themes.
 
@@ -17,11 +22,11 @@ sudo pacman -S --needed gtk4 libadwaita clamav rust
 bin/install          # builds and installs to ~/.local; asks for your password once, for the firewall helper
 ```
 
-This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry and icon.
+This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry and icon. `bin/install --uninstall` removes Foil, its launcher entry, icon and firewall helper (with every block Foil added), then asks about each thing Foil kept: your settings, the history and last scan, the quarantine and the city database.
 
 The one thing that needs your password is Foil's firewall helper, the small program that lets you block things from Foil (see "Security model"). Decline it and nothing is broken: Foil sets the helper up from its window the first time you block something. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 
-To see where connections go on the globe, add the free city database (about 125 MB, checksum verified; run it again monthly to refresh):
+To see where connections go on the globe, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Foil offers to set this up from its window; from a terminal it is:
 
 ```sh
 bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/foil/
@@ -29,7 +34,7 @@ bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/f
 
 Without it Foil works the same, but lists every connection under "Unknown location".
 
-For fast scans, run the ClamAV daemon and keep signatures fresh (Foil falls back to the slower `clamscan` without it):
+For fast scans ClamAV's scanner service should run and its virus signatures stay fresh; Foil offers to set this up from its window too, and otherwise scans with ClamAV's slower stand-alone scanner. From a terminal:
 
 ```sh
 sudo freshclam && sudo systemctl enable --now clamav-freshclam clamav-daemon
@@ -106,6 +111,24 @@ Keys, read only, never written by Foil:
 
 Right-click a place, a folder, a moment or a row for its menu.
 
+## Scanning
+
+A scan lists the folders first, then hands the files to ClamAV's scanner service in parallel: one stream per processor, at most as many as the service runs at once (`MaxThreads` in `clamd.conf`). The progress, the folder being scanned and a time estimate come from the scanner itself.
+
+- **Unchanged files are skipped.** A file found clean before, with the same size, modification time and inode, and scanned with the same virus signatures, is not scanned again. New signatures make every file count as changed. **Scan everything again** in the window (or **Scan every file here again** on a folder's page), or `foil --scan --full`, ignores this.
+- **What is left out**: files over the scanner's size limit (`MaxFileSize`, 100 MB by default), and sockets, pipes and device files, which hold nothing to scan. The scan line counts them while a scan runs, and the overview says afterwards what was left out and which files could not be read.
+- Folder listings never follow symbolic links, never enter Foil's own quarantine, and stop at 250,000 files.
+- Without the scanner service Foil scans with the stand-alone scanner, which loads every signature first and is slower; the scan line says so.
+
+## Quarantine
+
+**Quarantine** moves a flagged file to `~/.local/share/foil/quarantine`, read-only and not executable, where it cannot run. The overview lists what is there under **Quarantine (n)**; each file's page has its name, old folder, when it moved, signature, size and SHA-256, all copyable, and:
+
+- **Put it back**: to where it was, with its old permissions. Foil says first that the scanner will flag it again, and refuses when something else is at that place now or the folder is gone.
+- **Delete for good**, and **Delete all**: cannot be undone, and Foil says so before it acts.
+
+Right after quarantining a file the notice offers **Undo**.
+
 From a terminal:
 
 ```sh
@@ -141,9 +164,25 @@ Every action first shows what will happen in plain words, with the exact firewal
 - The network view reads `/proc/net`. Processes of other users (system services) show as "system", because Foil does not ask for privileges to inspect them.
 - Programs are run with argument lists, never through a shell.
 - Locations are looked up offline in the local database: no DNS lookups, no web service. Private, loopback and link-local addresses are never looked up. Where your own machine is comes from the system time zone.
-- What Foil remembers stays on this machine, private to you (`0700` directories, `0600` files): ports you marked as expected in `~/.config/foil/expected.json`, and 24 hours of history (connection counts, when ports opened, scans, signature updates) in `~/.local/state/foil/history.jsonl`. Foil only records while it runs.
+- What Foil remembers stays on this machine, private to you (`0700` directories, `0600` files); see "What Foil remembers" below. Foil only records while it runs.
 - Folder counts are taken during a scan, never follow symbolic links and stop at 250,000 files.
 - No secrets are stored by Foil; the API key file is only read, and only when it is private.
+
+### What Foil remembers
+
+| File | Holds |
+|---|---|
+| `~/.config/foil/settings.json` | Your settings. Keys Foil does not know (from a newer version) are kept. |
+| `~/.config/foil/folders.json` | Folders you added to or took off the scan list (only the changes from the defaults). |
+| `~/.config/foil/expected.json` | Ports you marked as expected. |
+| `~/.local/state/foil/history.jsonl` | 24 hours of history: connection counts per program, when ports opened, scans, signature updates. **Settings → Keep history** turns recording off. |
+| `~/.local/state/foil/last-scan.json` | The last scan's result: its folders, and per finding the file path, signature, SHA-256 and size. |
+| `~/.local/state/foil/scan-cache` | Per file found clean: its path, size, modification time and inode, and the signature version. Never file contents. |
+| `~/.local/share/foil/quarantine/index.json` | Per quarantined file: where it was (exactly), SHA-256, signature, size, permissions and when it moved. |
+| `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, when you added it. |
+| `~/.local/state/foil/claude-cwd` | The empty folder an agent runs in, with the last question for a terminal agent. |
+
+A settings, folder or expected-ports file that cannot be read is kept beside it as `.bak` and the defaults apply. `bin/install --uninstall` offers to delete each of these.
 
 What Foil does **not** do: real-time (on-access) scanning, blocking one program while leaving others alone, general firewall management beyond its own blocks, or rootkit detection. ClamAV's own `clamonacc` covers on-access scanning if you want it.
 
@@ -153,23 +192,65 @@ What Foil does **not** do: real-time (on-access) scanning, blocking one program 
 bin/test     # fmt, clippy, unit tests, headless self-check, smoke run that opens and closes the window
 ```
 
-Overrides for testing: `FOIL_DEMO=1` (the fixed design model), `FOIL_GEOIP`, `FOIL_CONFIG_DIR`, `FOIL_THEME_DIR`, `FOIL_STATE_DIR`, `FOIL_QUARANTINE_DIR`, `FOIL_CLAMD_CONF`, `FOIL_CLAMAV_DB`, `FOIL_SMOKE_MS` (quit after N ms).
+```sh
+bin/shots OUT        # the real window offscreen, at several widths and states, as one contact sheet per width
+```
+
+Overrides for testing:
+
+| Variable | Does |
+|---|---|
+| `FOIL_DEMO` | The fixed design model instead of this machine: `1`, or a variant (`threat`, `threats`, `scan`, `gaps`, `uncounted`, `warnings`, `first`; see `src/ui/demo.rs`). Never writes anything. |
+| `FOIL_DEMO_AGENT` | `fail`: the demo's agent fails as if not signed in. |
+| `FOIL_DEMO_PICK` | Steps the demo window runs, separated by `;` (`bin/shots` uses them). |
+| `FOIL_CONFIG_DIR`, `FOIL_STATE_DIR`, `FOIL_QUARANTINE_DIR` | Where settings, history and scan results, and the quarantine live. |
+| `FOIL_GEOIP` | The city database file. |
+| `FOIL_THEME_DIR` | An Omarchy theme folder (with `colors.toml`) instead of the one in use. |
+| `FOIL_CLAMD_CONF`, `FOIL_CLAMAV_DB` | ClamAV's `clamd.conf` and signature folder. |
+| `FOIL_API_URL`, `FOIL_ENDPOINT_KEY` | The Claude API address, and your endpoint's key (see "Second opinion"). |
+| `FOIL_SMOKE_MS` | Quit after this many milliseconds. |
+| `FOIL_STANDALONE` | Never hand over to a Foil that is already open (test windows); no desktop notifications. |
+| `FOIL_STILL` | No motion, for screenshots. |
+| `FOIL_WINDOW_SIZE` | The window's size, `WIDTHxHEIGHT`. |
+| `FOIL_SHOT_BACKDROP` | Screenshots over a busy backdrop, to judge a translucent window. |
+| `FOIL_ICON_SHEET` | Where the icon sheet test writes its picture (`bin/shots --icons`). |
+| `FOIL_GEOMETRY_TEST` | Run the window layout test on a real display. |
+| `FOIL_HELPER_SHA256` | Set at build time by `bin/install` and `bin/test`: the digest of the firewall helper this `foil` may set up. |
+| `FOIL_BIN` | The `foil` that `bin/shots` runs. |
 
 | File | Does |
 |---|---|
-| `src/theme.rs` | Omarchy `colors.toml` → libadwaita stylesheet |
-| `src/scan.rs` | ClamAV detection, scanning, quarantine, last result |
-| `src/net.rs` | `/proc/net` parsing and socket → process mapping |
-| `src/ai.rs` | Claude API call, credential lookup, agent hand-over |
-| `src/status.rs` | The one-line verdict |
+| `src/main.rs` | Command line: the window, `--self-check`, `--scan`, `--geoip`, `--firewall`, `--block`, `--unblock` |
 | `src/model.rs` | The view model: the contract between data and interface |
 | `src/live.rs` | Builds the model from the machine; carries out actions |
-| `src/geo.rs` | Offline GeoIP places, home from the time zone |
+| `src/scan.rs` | ClamAV detection, parallel scanning, progress, last result |
+| `src/scan_cache.rs` | Files found clean, so unchanged ones are skipped |
+| `src/quarantine.rs` | The quarantine folder and its index: move, put back, delete |
+| `src/folders.rs` | The scan list and file counts per folder |
+| `src/net.rs` | `/proc/net` parsing and socket → process mapping |
+| `src/firewall.rs` | Reading ufw; Foil's own rules; the helper's digest |
+| `src/protect.rs` | Blocking, closing and stopping: what each does, then doing it |
+| `src/geo.rs` | Offline GeoIP places, home from the time zone; the city database download |
 | `src/expected.rs` | Ports marked as expected, hints for well-known programs |
 | `src/history.rs` | The last 24 hours |
-| `src/folders.rs` | File counts per scanned folder |
+| `src/settings.rs` | Settings, from `settings.json` |
+| `src/status.rs` | The one-line verdict, and `--self-check` |
+| `src/ai.rs` | The agents: API calls, credential lookup, terminal hand-over |
+| `src/theme.rs` | Omarchy `colors.toml` → libadwaita stylesheet |
+| `src/icons.rs` | Foil's icon, installed for the desktop |
 | `src/land.rs` | Coastlines for the globe (generated by `design/land.py`) |
-| `src/ui.rs` | The dashboard |
+| `src/ui/mod.rs` | The window: layout, keys, actions, notifications, About |
+| `src/ui/inspector.rs` | The side panel: overview, item pages, confirmations |
+| `src/ui/attention.rs` | What needs attention, the verdict line, the review |
+| `src/ui/globe.rs`, `disc.rs`, `timeline.rs` | The three drawings |
+| `src/ui/canvas.rs`, `labels.rs`, `fit.rs`, `glyph.rs` | Drawing, labels that never overlap, sizes, Foil's icons |
+| `src/ui/prefs.rs` | The settings sheet |
+| `src/ui/search.rs` | Search: what matches |
+| `src/ui/notify.rs` | Desktop notifications: what to say and when |
+| `src/ui/answer.rs` | An agent's answer as blocks, safe commands only |
+| `src/ui/text.rs` | Words and numbers as the window writes them |
+| `src/ui/demo.rs` | The design model and its variants |
+| `helper/` | `foil-helper`, the firewall helper started through polkit (standard library only) |
 
 ## Data and attribution
 
