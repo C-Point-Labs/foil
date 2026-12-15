@@ -30,11 +30,55 @@ pub fn model(variant: &str) -> Model {
                     path: format!("{}/invoice.pdf.exe", f.path),
                     signature: "Eicar-Test".into(),
                     quarantined: false,
+                    size: Some(68),
+                    sha256: Some(
+                        "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".into(),
+                    ),
                 });
             }
             if let Some(last) = m.timeline.scans.last_mut() {
                 last.threats = 1;
             }
+        }
+        "threats" => {
+            // Two threats in one folder and one elsewhere.
+            let mut put = |folder: &str, child: &str, name: &str, sig: &str, size: Option<u64>| {
+                if let Some(f) = m
+                    .folders
+                    .iter_mut()
+                    .find(|f| f.label == folder)
+                    .and_then(|f| f.children.iter_mut().find(|c| c.label == child))
+                {
+                    f.threats.push(Threat {
+                        path: format!("{}/{name}", f.path),
+                        signature: sig.into(),
+                        quarantined: false,
+                        size,
+                        sha256: None,
+                    });
+                }
+            };
+            put(
+                "~/Downloads",
+                "installers",
+                "invoice.pdf.exe",
+                "Eicar-Test",
+                Some(68),
+            );
+            put(
+                "~/Downloads",
+                "installers",
+                "setup-crack.exe",
+                "Win.Trojan.Agent-1234",
+                Some(482_304),
+            );
+            put(
+                "~/Documents",
+                "work",
+                "macro.docm",
+                "Doc.Downloader.Generic",
+                None,
+            );
         }
         "uncounted" => {
             // Right after start, before the background count is in.
@@ -51,11 +95,11 @@ pub fn model(variant: &str) -> Model {
                 }
             }
         }
+        // A third through, in the biggest folder, with a time estimate and
+        // a threat found on the way.
         "scan" => {
-            m.scan = ScanState::Running {
-                fraction: Some(0.34),
-                current: "~/Documents".into(),
-            };
+            scan_at(&mut m, 0.34, Some(DEMO_FILES[0]));
+            m.scan_progress.threats_found = Some(1);
         }
         _ => {}
     }
@@ -108,9 +152,54 @@ fn agents(m: &mut Model) {
     m.agent_inline = m.agents.iter().any(|a| a.in_use && a.inline);
 }
 
+/// Files the demo scan passes, under whichever folder it is in.
+const DEMO_FILES: &[&str] = &[
+    "projects/atlas/reports/2024-q3-final-draft (copy).pdf",
+    "photos/2023/IMG_4471.jpg",
+    "taxes/2025/receipts.zip",
+    "notes/meeting-notes.md",
+    "projects/atlas/src/main.rs",
+];
+
+/// The demo scan `f` of the way through, on `file` within the folder that
+/// far along, worked out the way the live window does it (about three
+/// minutes for the whole scan).
+fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
+    let total = super::text::total_files(m);
+    let mut at = 0u64;
+    let mut folder = None;
+    for x in m.folders.iter().filter(|x| !x.removed) {
+        at += x.files;
+        folder = Some(x.path.clone());
+        if at as f64 >= f as f64 * total as f64 {
+            break;
+        }
+    }
+    let current = match (folder, file) {
+        (Some(dir), Some(file)) => format!("{dir}/{file}"),
+        _ => "Starting".into(),
+    };
+    let p = crate::scan::Progress {
+        fraction: Some(f),
+        current: current.clone(),
+    };
+    m.scan = ScanState::Running {
+        fraction: Some(f),
+        current,
+    };
+    m.scan_progress = crate::live::scan_progress(
+        Some(&p),
+        &m.folders,
+        Some(crate::scan::Engine::Daemon),
+        Some(Duration::from_secs_f32(f * 180.0)),
+    );
+}
+
 /// What the live window shows before the first model arrives.
 pub fn empty() -> Model {
     Model {
+        now: 0,
+        geo_db: true,
         verdict: Verdict {
             level: Level::Ok,
             text: "Looking at this computer…".into(),
@@ -122,6 +211,7 @@ pub fn empty() -> Model {
         local_listeners: 0,
         folders: Vec::new(),
         scan: ScanState::Never,
+        scan_progress: Default::default(),
         scanner: None,
         signature_age_secs: None,
         timeline: Timeline {
@@ -188,21 +278,18 @@ fn verdict(m: &Model) -> Verdict {
 pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
     let mut answer = Ok(None);
     match action {
-        Action::Scan(_) => {
-            m.scan = ScanState::Running {
-                fraction: Some(0.0),
-                current: m
-                    .folders
-                    .first()
-                    .map(|f| f.label.clone())
-                    .unwrap_or_default(),
-            };
-        }
+        Action::Scan(_) | Action::ScanEverything(_) => scan_at(m, 0.0, None),
         Action::StopScan => {
             m.scan = ScanState::Done {
                 age_secs: 0,
                 took_ms: 0,
             };
+            m.scan_progress = crate::live::scan_progress(
+                None,
+                &m.folders,
+                Some(crate::scan::Engine::Daemon),
+                None,
+            );
         }
         Action::SetExpected { key, expected } => {
             if let Some(p) = m.open_ports.iter_mut().find(|p| p.key == *key) {
@@ -223,6 +310,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             }
         }
         Action::CancelExplain => m.agent = AgentState::Idle,
+        Action::Refresh => {}
         Action::Explain(subject) if m.settings.agent == crate::model::AgentChoice::Off => {
             m.agent = AgentState::Failed {
                 subject: subject.clone(),
@@ -437,20 +525,6 @@ pub fn run_scan(weak: Weak<App>) {
             return glib::ControlFlow::Break;
         };
         let f = (f + 0.012).min(1.0);
-        let total: u64 = m
-            .folders
-            .iter()
-            .map(|f| (f.files as f64).sqrt() as u64)
-            .sum();
-        let mut at = 0u64;
-        let mut current = String::new();
-        for folder in &m.folders {
-            at += (folder.files as f64).sqrt() as u64;
-            current = folder.label.clone();
-            if at as f32 / total.max(1) as f32 >= f {
-                break;
-            }
-        }
         if f >= 1.0 {
             let files = super::text::total_files(&m);
             let threats = super::disc::open_threats(&m).len();
@@ -464,11 +538,15 @@ pub fn run_scan(weak: Weak<App>) {
                 took_ms: 10_000,
                 threats,
             });
+            m.scan_progress = crate::live::scan_progress(
+                None,
+                &m.folders,
+                Some(crate::scan::Engine::Daemon),
+                None,
+            );
         } else {
-            m.scan = ScanState::Running {
-                fraction: Some(f),
-                current,
-            };
+            let i = (f * 100.0) as usize % DEMO_FILES.len();
+            scan_at(&mut m, f, Some(DEMO_FILES[i]));
         }
         drop(m);
         app.after_change();

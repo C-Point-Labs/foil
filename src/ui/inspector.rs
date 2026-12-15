@@ -15,8 +15,9 @@ use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tone {
+    #[default]
     Plain,
     Muted,
     Warn,
@@ -70,12 +71,83 @@ pub enum Cmd {
     /// On the confirmation of a block: keep it until removed (true) or
     /// only until the computer restarts.
     Keep(bool),
+    /// Put this text on the clipboard and say so.
+    Copy(String),
+    /// Open this thing in the inspector (an address from its place).
+    Show(Target),
+    /// Open or close the overview's "Places (n)" list.
+    TogglePlaces,
+    /// The overview with its "Places (n)" list open: every place, also
+    /// those the globe has no room to name.
+    OpenPlaces,
+    /// Show what quarantining this file does, then ask.
+    Quarantine(String),
+    /// Show the file in the file manager, selected in its folder.
+    Reveal(String),
+}
+
+/// What the confirmation page asks about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    /// A change to the firewall, or stopping a program.
+    Protect(Act_),
+    /// Move a file found by the scan into quarantine.
+    Quarantine { path: String },
+    /// Quit while a scan runs.
+    Quit,
+}
+
+/// Where quarantined files go, as the data layer puts them (`scan`).
+pub fn quarantine_dir() -> String {
+    match std::env::var_os("FOIL_QUARANTINE_DIR") {
+        Some(d) => d.to_string_lossy().into_owned(),
+        None => "~/.local/share/foil/quarantine".into(),
+    }
+}
+
+/// What quarantining `path` does, in the confirmation's words.
+pub fn quarantine_confirm(path: &str) -> Confirm {
+    let name = file_name(path);
+    let folder = path
+        .rsplit_once('/')
+        .map_or("its folder".to_string(), |(d, _)| {
+            super::text::home_short(d)
+        });
+    Confirm {
+        question: format!("Move {name} to quarantine?"),
+        consequences: vec![
+            format!(
+                "Foil moves it out of {folder} into its quarantine folder, {}, where it cannot run.",
+                quarantine_dir()
+            ),
+            "Nothing is deleted: the file can be put back from that folder.".into(),
+        ],
+        commands: Vec::new(),
+        confirm: "Move to quarantine".into(),
+        password: false,
+        irreversible: false,
+    }
+}
+
+/// What quitting during a scan does.
+pub fn quit_confirm() -> Confirm {
+    Confirm {
+        question: "Quit while a scan is running?".into(),
+        consequences: vec![
+            "The scan stops. Files it has not reached yet are not checked.".into(),
+            "The last finished scan stays as it was.".into(),
+        ],
+        commands: Vec::new(),
+        confirm: "Quit".into(),
+        password: false,
+        irreversible: false,
+    }
 }
 
 /// A protective action waiting for the user's yes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
-    pub act: Act_,
+    pub act: Ask,
     /// What it would do, or why Foil refuses it.
     pub confirm: Result<Confirm, String>,
     /// Approved; the password prompt is open or the change is under way.
@@ -92,6 +164,8 @@ pub struct Fixed {
     pub sub: String,
     pub button: (String, Cmd),
     pub tip: String,
+    /// The value a Copy button beside it puts on the clipboard.
+    pub copy: Option<String>,
 }
 
 /// The second opinion about what the page shows, from whichever agent the
@@ -135,6 +209,9 @@ pub struct Asker {
     pub off: bool,
 }
 
+/// The one way the window names asking an agent: the verb is "Ask", the
+/// thing is a "second opinion". "Ask Codex", "Ask Codex again", "Second
+/// opinion from Codex".
 impl Asker {
     pub fn of(m: &Model) -> Self {
         Asker {
@@ -147,15 +224,29 @@ impl Asker {
     pub fn ask(&self) -> String {
         match &self.name {
             Some(n) => format!("Ask {n}"),
-            None => "Get a second opinion".into(),
+            None => ASK.into(),
+        }
+    }
+
+    /// The same question once more: "Ask Codex again".
+    pub fn again(&self) -> String {
+        match &self.name {
+            Some(n) => format!("Ask {n} again"),
+            None => "Ask again".into(),
         }
     }
 
     /// What the answer is headed with.
     pub fn head(&self) -> String {
-        self.name.clone().unwrap_or_else(|| "Second opinion".into())
+        match &self.name {
+            Some(n) => format!("Second opinion from {n}"),
+            None => "Second opinion".into(),
+        }
     }
 }
+
+/// The question's label before it is named after the agent in use.
+pub const ASK: &str = "Ask for a second opinion";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Act {
@@ -165,7 +256,53 @@ pub struct Act {
     pub cmd: Cmd,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// One fact on a page: a name, its value, and what Copy puts on the
+/// clipboard when the value is something a person may want elsewhere.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Fact {
+    pub key: String,
+    pub value: String,
+    pub copy: Option<String>,
+}
+
+/// A fact to read only.
+pub fn fact(key: &str, value: impl Into<String>) -> Fact {
+    Fact {
+        key: key.into(),
+        value: value.into(),
+        copy: None,
+    }
+}
+
+/// A fact with Copy beside it, copying the value as shown.
+pub fn copyable(key: &str, value: impl Into<String>) -> Fact {
+    let value = value.into();
+    Fact {
+        key: key.into(),
+        copy: Some(value.clone()),
+        value,
+    }
+}
+
+/// A fact with Copy beside it, copying `raw` ("443" for "443 · secure web").
+pub fn copyable_as(key: &str, value: impl Into<String>, raw: impl Into<String>) -> Fact {
+    Fact {
+        key: key.into(),
+        value: value.into(),
+        copy: Some(raw.into()),
+    }
+}
+
+/// A group of facts under a heading, with an action of its own: one threat
+/// of a folder, one program talking to an address.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Section {
+    pub head: String,
+    pub facts: Vec<Fact>,
+    pub button: Option<(String, Cmd)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Detail {
     /// In a review: "1 of 4".
     pub step: Option<String>,
@@ -175,8 +312,38 @@ pub struct Detail {
     pub text: String,
     /// What the choices do, in one line.
     pub note: Option<String>,
-    pub facts: Vec<(String, String)>,
+    pub facts: Vec<Fact>,
+    /// Groups of facts after `facts`.
+    pub sections: Vec<Section>,
+    /// Exact commands (the firewall change), shown as code with Copy.
+    pub code: Vec<String>,
+    /// Things inside this one, each opening its own page (a place's
+    /// addresses).
+    pub rows: Vec<Row>,
+    /// Where the back button and Esc go instead of the overview, and what
+    /// the button says: the place of an address.
+    pub parent: Option<(String, Target)>,
     pub actions: Vec<Act>,
+}
+
+impl Detail {
+    /// The value Ctrl+C copies: the first copyable fact, else the commands.
+    pub fn main_copy(&self) -> Option<String> {
+        self.facts
+            .iter()
+            .chain(self.sections.iter().flat_map(|s| s.facts.iter()))
+            .find_map(|f| f.copy.clone())
+            .or_else(|| (!self.code.is_empty()).then(|| self.code.join("\n")))
+            .or_else(|| {
+                (!self.rows.is_empty()).then(|| {
+                    self.rows
+                        .iter()
+                        .map(|r| r.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,12 +370,28 @@ pub struct Overview {
     /// The scanned folders, under a collapsed "Folders (n)".
     pub folders: Vec<Row>,
     pub folders_open: bool,
+    /// Every place connected to now, under a collapsed "Places (n)".
+    pub places: Vec<Row>,
+    pub places_open: bool,
     /// The folder list differs from Foil's defaults.
     pub customised: bool,
+    /// A scan runs now (no scan actions are offered then).
+    pub scanning: bool,
     /// Things that need attention and have no page of their own.
     pub fixed: Vec<Fixed>,
     /// Every block Foil added to the firewall, each with "Remove".
     pub changes: Vec<Fixed>,
+}
+
+/// Scan every folder and check every file, also those unchanged since the
+/// last scan: the secondary scan, for when the last result is in doubt.
+pub fn scan_everything() -> Act {
+    Act {
+        label: "Scan everything again".into(),
+        key: "",
+        tone: Tone::Plain,
+        cmd: Cmd::Do(Action::ScanEverything(Vec::new())),
+    }
 }
 
 /// The question for a second opinion a page offers, if any.
@@ -246,7 +429,7 @@ fn file_name(path: &str) -> &str {
 fn explain(subject: Subject) -> Act {
     Act {
         // Named after the agent in use when shown (`Inspector::actions`).
-        label: "Get a second opinion".into(),
+        label: ASK.into(),
         key: "a",
         tone: Tone::Plain,
         cmd: Cmd::Do(Action::Explain(subject)),
@@ -262,7 +445,15 @@ fn skip() -> Act {
     }
 }
 
-pub fn overview(m: &Model, expanded: bool, folders_open: bool) -> Overview {
+/// The folds of the overview that are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Folds {
+    pub expected: bool,
+    pub folders: bool,
+    pub places: bool,
+}
+
+pub fn overview(m: &Model, folds: Folds) -> Overview {
     let rows: Vec<Row> = attention::items(m)
         .into_iter()
         .map(|i| match &i {
@@ -323,6 +514,7 @@ pub fn overview(m: &Model, expanded: bool, folders_open: bool) -> Overview {
             sub: "other computers on your network can reach what is open here".into(),
             button: ("Turn on…".into(), Cmd::Ask(Act_::FirewallOn)),
             tip: "Shows what turning the firewall on does, then asks".into(),
+            copy: None,
         });
     }
     let changes = m
@@ -336,6 +528,7 @@ pub fn overview(m: &Model, expanded: bool, folders_open: bool) -> Overview {
             sub: c.detail.clone(),
             button: ("Remove…".into(), Cmd::Ask(Act_::Unblock(vec![c.target]))),
             tip: "Shows what removing this block does, then asks".into(),
+            copy: Some(block_words(c.target)),
         })
         .collect();
     let (title, text) = if rows.is_empty() && fixed.is_empty() {
@@ -388,21 +581,50 @@ pub fn overview(m: &Model, expanded: bool, folders_open: bool) -> Overview {
             button: None,
         })
         .collect();
+    let places = m
+        .places
+        .iter()
+        .map(|p| Row {
+            glyph: "·",
+            icon: Some(Glyph::Place),
+            tone: Tone::Muted,
+            label: p.label.clone(),
+            sub: format!(
+                "{} · {}",
+                plural(p.connections, "connection", "connections"),
+                p.programs.join(", ")
+            ),
+            target: Target::Place(p.label.clone()),
+            button: None,
+        })
+        .collect();
     Overview {
         title,
         text,
         rows,
         expected,
-        expanded,
+        expanded: folds.expected,
         folders,
-        folders_open,
+        folders_open: folds.folders,
+        places,
+        places_open: folds.places,
         customised: m.folders_customised,
+        scanning: matches!(m.scan, ScanState::Running { .. }),
         fixed,
         changes,
     }
 }
 
-/// The addresses of a place Foil can block, and those it already blocks.
+/// A block as the firewall names it, for the clipboard: "203.0.113.7" or
+/// "7073/tcp".
+fn block_words(t: Block) -> String {
+    match t {
+        Block::Address(ip) => ip.to_string(),
+        Block::Port(n, p) => format!("{n}/{}", p.name()),
+    }
+}
+
+/// The addresses Foil can block, and those it already blocks.
 fn place_blocks(m: &Model, addresses: &[String]) -> (Vec<Block>, Vec<Block>) {
     let all: Vec<Block> = addresses
         .iter()
@@ -411,6 +633,52 @@ fn place_blocks(m: &Model, addresses: &[String]) -> (Vec<Block>, Vec<Block>) {
         .collect();
     all.into_iter()
         .partition(|t| !m.protection.changes.iter().any(|c| c.target == *t))
+}
+
+/// Block these addresses, or take Foil's block out again, on the key `b`;
+/// and the "Blocked by Foil" fact when some are.
+fn block_rows(m: &Model, addresses: &[String], facts: &mut Vec<Fact>) -> Vec<Act> {
+    let mut actions = Vec::new();
+    if m.protection.firewall != Firewall::On || !m.protection.can_change {
+        return actions;
+    }
+    let (open, blocked) = place_blocks(m, addresses);
+    if !blocked.is_empty() {
+        facts.push(fact(
+            "Blocked by Foil",
+            if open.is_empty() {
+                "yes".into()
+            } else {
+                format!(
+                    "{} of {} addresses",
+                    blocked.len(),
+                    blocked.len() + open.len()
+                )
+            },
+        ));
+    }
+    if !open.is_empty() {
+        actions.push(Act {
+            label: match open.len() {
+                1 => "Block this address…".into(),
+                n => format!("Block these {n} addresses…"),
+            },
+            key: "b",
+            tone: Tone::Plain,
+            cmd: Cmd::Ask(Act_::Block {
+                targets: open,
+                keep: false,
+            }),
+        });
+    } else if !blocked.is_empty() {
+        actions.push(Act {
+            label: "Remove the block…".into(),
+            key: "b",
+            tone: Tone::Plain,
+            cmd: Cmd::Ask(Act_::Unblock(blocked)),
+        });
+    }
+    actions
 }
 
 /// Rows for stopping the user's own programs, the first on the key `s`.
@@ -429,44 +697,42 @@ fn stop_rows(programs: &[String]) -> Vec<Act> {
         .collect()
 }
 
-/// The page that asks before a protective action: what happens in plain
-/// words, the exact firewall change, and the choice.
+/// The page that asks before an action: what happens in plain words, the
+/// exact firewall change, and the choice.
 pub fn confirmation(p: &Asked) -> Detail {
     let c = match &p.confirm {
         Ok(c) => c,
         Err(why) => {
             return Detail {
-                step: None,
                 kind: "Not possible".into(),
                 tone: Tone::Muted,
                 title: "Foil will not do this".into(),
                 text: why.clone(),
                 note: Some("Nothing was changed.".into()),
-                facts: Vec::new(),
                 actions: vec![Act {
                     label: "Back".into(),
                     key: "n",
                     tone: Tone::Plain,
                     cmd: Cmd::Cancel,
                 }],
+                ..Default::default()
             };
         }
     };
     let mut note = Vec::new();
-    if !c.commands.is_empty() {
-        let shown: Vec<&str> = c.commands.iter().take(6).map(String::as_str).collect();
-        let more = match c.commands.len() - shown.len() {
-            0 => String::new(),
-            n => format!("\n… and {n} more like these"),
-        };
-        note.push(format!(
-            "The exact change to the firewall:\n{}{more}",
-            shown.join("\n")
+    let mut code: Vec<String> = c.commands.iter().take(6).cloned().collect();
+    if c.commands.len() > code.len() {
+        code.push(format!(
+            "# … and {} more like these",
+            c.commands.len() - code.len()
         ));
     }
     if c.password {
-        note.push("Foil asks for your password before it changes anything.".into());
+        note.push("Foil asks for your password before it changes anything.".to_string());
     }
+    // Firewall changes go ahead after the password; the window's own
+    // actions (quarantine, quit) ask here.
+    let own = !matches!(p.act, Ask::Protect(_));
     let mut actions = Vec::new();
     if p.busy {
         note.push(if c.password {
@@ -475,11 +741,11 @@ pub fn confirmation(p: &Asked) -> Detail {
             "Working…".into()
         });
     } else {
-        if c.password || c.irreversible {
+        if c.password || c.irreversible || own {
             actions.push(Act {
                 label: c.confirm.clone(),
                 key: "y",
-                tone: if c.irreversible {
+                tone: if c.irreversible || matches!(p.act, Ask::Quarantine { .. }) {
                     Tone::Bad
                 } else {
                     Tone::Warn
@@ -487,7 +753,7 @@ pub fn confirmation(p: &Asked) -> Detail {
                 cmd: Cmd::Confirm,
             });
         }
-        if let Act_::Block { keep, .. } = &p.act
+        if let Ask::Protect(Act_::Block { keep, .. }) = &p.act
             && c.password
         {
             actions.push(Act {
@@ -513,11 +779,10 @@ pub fn confirmation(p: &Asked) -> Detail {
         });
     }
     Detail {
-        step: None,
-        kind: if c.irreversible {
-            "Cannot be undone".into()
-        } else {
-            "Before Foil changes anything".into()
+        kind: match &p.act {
+            _ if c.irreversible => "Cannot be undone".into(),
+            Ask::Quit => "A scan is running".into(),
+            _ => "Before Foil changes anything".into(),
         },
         tone: if c.irreversible {
             Tone::Bad
@@ -527,8 +792,38 @@ pub fn confirmation(p: &Asked) -> Detail {
         title: c.question.clone(),
         text: c.consequences.join("\n\n"),
         note: (!note.is_empty()).then(|| note.join("\n\n")),
-        facts: Vec::new(),
+        code,
         actions,
+        ..Default::default()
+    }
+}
+
+/// A file found by the scan, as facts that can each be copied.
+fn threat_facts(t: &crate::model::Threat) -> Vec<Fact> {
+    let mut f = vec![
+        copyable("Path", t.path.clone()),
+        copyable("Signature", t.signature.clone()),
+    ];
+    if let Some(n) = t.size {
+        f.push(copyable_as("Size", super::text::bytes(n), n.to_string()));
+    }
+    if let Some(h) = &t.sha256 {
+        f.push(copyable("SHA-256", h.clone()));
+    }
+    f
+}
+
+/// Move one file to quarantine, asking first.
+fn quarantine_row(path: &str, key: &'static str, named: bool) -> Act {
+    Act {
+        label: if named {
+            format!("Move {} to quarantine…", file_name(path))
+        } else {
+            "Move to quarantine…".into()
+        },
+        key,
+        tone: Tone::Bad,
+        cmd: Cmd::Quarantine(path.to_string()),
     }
 }
 
@@ -537,34 +832,35 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
     let n = t.items.len();
     let step = Some(format!("{} of {n}", t.at + 1));
     match t.current() {
-        Some(
-            i @ Item::Threat {
-                path,
-                signature,
-                top,
-                ..
-            },
-        ) => Detail {
-            step,
-            kind: "Threat found".into(),
-            tone: Tone::Bad,
-            title: i.name(),
-            text: format!(
-                "This file in {top} matches a known virus signature ({signature}). Opening it could harm this machine."
-            ),
-            note: Some("Quarantine moves it where it cannot run. Nothing is deleted.".into()),
-            facts: vec![("Where".into(), path.clone())],
-            actions: vec![
-                Act {
-                    label: "Move to quarantine".into(),
-                    key: "Enter",
-                    tone: Tone::Bad,
-                    cmd: Cmd::Do(Action::Quarantine { path: path.clone() }),
+        Some(i @ Item::Threat { path, top, .. }) => {
+            let threat = super::disc::open_threats(m)
+                .into_iter()
+                .find(|x| x.path == *path)
+                .cloned();
+            let signature = threat
+                .as_ref()
+                .map_or_else(|| "a known virus".to_string(), |x| x.signature.clone());
+            Detail {
+                step,
+                kind: "Threat found".into(),
+                tone: Tone::Bad,
+                title: i.name(),
+                text: format!(
+                    "This file in {top} matches a known virus signature ({signature}). Opening it could harm this machine."
+                ),
+                note: Some("Quarantine moves it where it cannot run. Nothing is deleted.".into()),
+                facts: match &threat {
+                    Some(x) => threat_facts(x),
+                    None => vec![copyable("Path", path.clone())],
                 },
-                explain(Subject::Threat { path: path.clone() }),
-                skip(),
-            ],
-        },
+                actions: vec![
+                    quarantine_row(path, "Enter", false),
+                    explain(Subject::Threat { path: path.clone() }),
+                    skip(),
+                ],
+                ..Default::default()
+            }
+        }
         Some(Item::Port(g)) => Detail {
             step,
             kind: "Open to your network".into(),
@@ -572,7 +868,7 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
             title: g.label(),
             text: g.meaning(),
             note: Some(PORT_CHOICES.into()),
-            facts: vec![("Open for".into(), short(g.open_for_secs))],
+            facts: vec![fact("Open for", short(g.open_for_secs))],
             actions: vec![
                 Act {
                     label: "This is expected".into(),
@@ -585,6 +881,7 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                 }),
                 skip(),
             ],
+            ..Default::default()
         },
         None => {
             let left = attention::items(m).len();
@@ -604,7 +901,6 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                 cmd: Cmd::Back,
             });
             Detail {
-                step: None,
                 kind: "Review".into(),
                 tone: Tone::Muted,
                 title: "Done".into(),
@@ -617,8 +913,8 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                         if n == 1 { "needs" } else { "need" }
                     ),
                 }),
-                facts: Vec::new(),
                 actions,
+                ..Default::default()
             }
         }
     }
@@ -632,6 +928,470 @@ pub fn describe(m: &Model, t: &Target) -> String {
     }
 }
 
+/// "firefox", "firefox and node", "firefox, node and ssh".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => "A program".into(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The place an address belongs to.
+pub fn place_of_address<'a>(m: &'a Model, address: &str) -> Option<&'a crate::model::Place> {
+    m.places
+        .iter()
+        .find(|p| p.addresses.iter().any(|a| a == address))
+}
+
+/// The programs talking to `address` in `peers`, busiest first, each with
+/// its connections.
+fn programs_of(peers: &[&crate::model::Peer]) -> Vec<(String, usize)> {
+    let mut v: Vec<(String, usize)> = Vec::new();
+    for p in peers {
+        match v.iter_mut().find(|(n, _)| *n == p.program) {
+            Some(x) => x.1 += 1,
+            None => v.push((p.program.clone(), 1)),
+        }
+    }
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+fn address_page(m: &Model, address: &str) -> Option<Detail> {
+    let p = place_of_address(m, address)?;
+    let peers: Vec<&crate::model::Peer> = p.peers.iter().filter(|x| x.address == address).collect();
+    let programs = programs_of(&peers);
+    let names: Vec<String> = programs.iter().map(|(n, _)| n.clone()).collect();
+    let verb = if names.len() > 1 { "are" } else { "is" };
+    let mut ports: Vec<u16> = peers.iter().map(|x| x.port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    let mut facts = vec![copyable("Address", address)];
+    facts.push(fact("Place", p.label.clone()));
+    facts.push(fact("Connections", peers.len().to_string()));
+    if !ports.is_empty() {
+        facts.push(copyable_as(
+            if ports.len() == 1 {
+                "Remote port"
+            } else {
+                "Remote ports"
+            },
+            ports
+                .iter()
+                .map(|n| super::text::port_words(*n))
+                .collect::<Vec<_>>()
+                .join(", "),
+            ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+        let mut protos: Vec<&str> = peers.iter().map(|x| x.proto).collect();
+        protos.dedup();
+        facts.push(fact("Protocol", protos.join(" + ").to_uppercase()));
+    }
+    if let Some(seen) = peers.iter().map(|x| x.seen_secs).max() {
+        facts.push(fact("Seen by Foil for", long(seen)));
+    }
+    let sections = programs
+        .iter()
+        .take(3)
+        .map(|(name, n)| {
+            let mine: Vec<&&crate::model::Peer> =
+                peers.iter().filter(|x| x.program == *name).collect();
+            let mut pids: Vec<u32> = mine.iter().filter_map(|x| x.pid).collect();
+            pids.sort_unstable();
+            pids.dedup();
+            let mut facts = Vec::new();
+            if name != "system" {
+                facts.push(copyable("Program", name.clone()));
+            } else {
+                facts.push(fact("Program", "system (another user's)"));
+            }
+            if !pids.is_empty() {
+                let list = pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                facts.push(copyable(if pids.len() == 1 { "PID" } else { "PIDs" }, list));
+            }
+            if let Some(exe) = mine.iter().find_map(|x| x.exe.clone()) {
+                facts.push(copyable("Executable", exe));
+            }
+            Section {
+                head: format!("{name} · {}", plural(*n, "connection", "connections")),
+                facts,
+                button: None,
+            }
+        })
+        .collect();
+    let mut actions = block_rows(m, &[address.to_string()], &mut facts);
+    actions.extend(stop_rows(&names));
+    actions.push(explain(Subject::Address {
+        address: address.to_string(),
+    }));
+    Some(Detail {
+        kind: "Address".into(),
+        tone: Tone::Muted,
+        title: address.to_string(),
+        text: if p.at.is_some() {
+            format!(
+                "{} on this machine {verb} connected to this address in {}.",
+                and_list(&names),
+                p.label
+            )
+        } else {
+            format!(
+                "{} on this machine {verb} connected to this address. Foil does not know where it is.",
+                and_list(&names)
+            )
+        },
+        facts,
+        sections,
+        parent: Some((p.label.clone(), Target::Place(p.label.clone()))),
+        actions,
+        ..Default::default()
+    })
+}
+
+fn place_page(m: &Model, label: &str) -> Option<Detail> {
+    let p = m.places.iter().find(|p| p.label == label)?;
+    let verb = if p.programs.len() > 1 { "are" } else { "is" };
+    let servers = match p.addresses.len() {
+        1 => "a server".to_string(),
+        n => format!("{n} servers"),
+    };
+    let mut facts = vec![fact("Connections", p.connections.to_string())];
+    if p.at.is_none() {
+        facts.push(fact("On the map", "unknown location"));
+    }
+    // Every address, each opening its own page.
+    let rows = p
+        .addresses
+        .iter()
+        .map(|a| {
+            let peers: Vec<&crate::model::Peer> =
+                p.peers.iter().filter(|x| x.address == *a).collect();
+            let programs = programs_of(&peers);
+            let names: Vec<&str> = programs.iter().map(|(n, _)| n.as_str()).collect();
+            Row {
+                glyph: "·",
+                icon: None,
+                tone: Tone::Muted,
+                label: a.clone(),
+                sub: if peers.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{} · {}",
+                        names.join(", "),
+                        plural(peers.len(), "connection", "connections")
+                    )
+                },
+                target: Target::Address(a.clone()),
+                button: None,
+            }
+        })
+        .collect();
+    let mut actions = block_rows(m, &p.addresses, &mut facts);
+    actions.extend(stop_rows(&p.programs));
+    actions.push(explain(Subject::Place {
+        label: p.label.clone(),
+    }));
+    Some(Detail {
+        kind: "Place".into(),
+        tone: Tone::Muted,
+        title: p.label.clone(),
+        text: if p.at.is_some() {
+            format!(
+                "{} on this machine {verb} talking to {servers} here.",
+                and_list(&p.programs)
+            )
+        } else {
+            format!(
+                "{} on this machine {verb} talking to {servers} Foil cannot place.",
+                and_list(&p.programs)
+            )
+        },
+        facts,
+        rows,
+        actions,
+        ..Default::default()
+    })
+}
+
+/// "every address (0.0.0.0)" for a listener bound to all of them.
+fn bound_words(bound: &str) -> String {
+    match bound {
+        "0.0.0.0" | "::" | "" => format!(
+            "every address ({})",
+            if bound.is_empty() { "0.0.0.0" } else { bound }
+        ),
+        b => b.to_string(),
+    }
+}
+
+fn port_page(m: &Model, key: &str) -> Option<Detail> {
+    let g = attention::group_of(m, key)?;
+    let flag = !g.expected;
+    let protos = g.protos.join(" + ");
+    let mut protect = Vec::new();
+    let ports: Vec<Block> = g
+        .protos
+        .iter()
+        .filter_map(|p| Block::port(&format!("{}/{p}", g.port)).ok())
+        .collect();
+    if m.protection.can_change && !ports.is_empty() {
+        match m.protection.firewall {
+            Firewall::On => protect.push(Act {
+                label: "Close this port…".into(),
+                key: "c",
+                tone: Tone::Plain,
+                cmd: Cmd::Ask(Act_::Block {
+                    targets: ports,
+                    keep: false,
+                }),
+            }),
+            Firewall::Off => protect.push(Act {
+                label: "Turn on the firewall…".into(),
+                key: "c",
+                tone: Tone::Plain,
+                cmd: Cmd::Ask(Act_::FirewallOn),
+            }),
+            _ => {}
+        }
+    }
+    protect.extend(stop_rows(std::slice::from_ref(&g.program)));
+    // The listener behind the group: the first of its keys Foil knows.
+    let open = m
+        .open_ports
+        .iter()
+        .find(|p| g.keys.contains(&p.key))
+        .cloned();
+    let mut facts = vec![copyable_as(
+        "Port",
+        format!("{} · {protos}", g.port),
+        format!("{}/{}", g.port, g.protos[0]),
+    )];
+    if !g.unknown() {
+        facts.push(copyable("Program", g.program.clone()));
+    }
+    if let Some(o) = &open {
+        if let Some(pid) = o.pid {
+            facts.push(copyable("PID", pid.to_string()));
+        }
+        if let Some(exe) = &o.exe {
+            facts.push(copyable("Executable", exe.clone()));
+        }
+        if !o.bound.is_empty() {
+            facts.push(copyable_as(
+                "Listens on",
+                bound_words(&o.bound),
+                o.bound.clone(),
+            ));
+        }
+        if !o.user.is_empty() {
+            facts.push(copyable("Runs as", o.user.clone()));
+        }
+    }
+    facts.push(fact("Reachable from", "your network"));
+    facts.push(fact("Open for", short(g.open_for_secs)));
+    let mut actions = vec![Act {
+        label: if flag {
+            "This is expected".into()
+        } else {
+            "Flag again".into()
+        },
+        key: "e",
+        tone: Tone::Plain,
+        cmd: Cmd::Expect(g.keys.clone(), flag),
+    }];
+    actions.extend(protect);
+    if let Some(exe) = open.as_ref().and_then(|o| o.exe.clone()) {
+        actions.push(Act {
+            label: "Show program in file manager".into(),
+            key: "o",
+            tone: Tone::Plain,
+            cmd: Cmd::Reveal(exe),
+        });
+    }
+    actions.push(explain(Subject::Port {
+        key: g.keys[0].clone(),
+    }));
+    Some(Detail {
+        kind: if flag {
+            "Open to your network".into()
+        } else {
+            "Open · marked as expected".into()
+        },
+        tone: if flag { Tone::Warn } else { Tone::Muted },
+        title: g.label(),
+        text: g.meaning(),
+        note: Some(if flag {
+            PORT_CHOICES.into()
+        } else {
+            "If you flag it again, Foil counts it in the verdict again.".into()
+        }),
+        facts,
+        actions,
+        ..Default::default()
+    })
+}
+
+fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
+    let (f, parent) = find_folder(m, path)?;
+    let threats: Vec<_> = f
+        .threats
+        .iter()
+        .chain(f.children.iter().flat_map(|c| c.threats.iter()))
+        .filter(|t| !t.quarantined)
+        .collect();
+    let bad = has_threat(f);
+    let mut facts = vec![fact("Files", thousands(f.files))];
+    // During a scan: how far this folder got (of a subfolder, its folder).
+    let top = parent.unwrap_or(f);
+    let progress = matches!(m.scan, ScanState::Running { .. })
+        .then(|| m.scan_progress.folders.iter().find(|x| x.path == top.path))
+        .flatten();
+    match progress {
+        Some(p) => facts.push(fact(
+            if parent.is_some() {
+                "Its folder's scan"
+            } else {
+                "Scan now"
+            },
+            match (p.files_total, m.scan_progress.folder_fraction(&top.path)) {
+                (Some(t), Some(d)) if d >= 1.0 => format!("done, {} files", thousands(t)),
+                (Some(_), Some(_)) if p.files_done == 0 => "waiting its turn".into(),
+                (Some(t), Some(d)) => format!(
+                    "{} of {} files · {}%",
+                    thousands(p.files_done),
+                    thousands(t),
+                    (d * 100.0).floor()
+                ),
+                _ => "counting files".into(),
+            },
+        )),
+        None => facts.push(fact("Last scan", last_scan)),
+    }
+    let mut sections = Vec::new();
+    let (text, mut actions) = match threats.as_slice() {
+        [] if !f.counted => (
+            "Foil has not looked in here yet. Scan it to count and check its files.".into(),
+            Vec::new(),
+        ),
+        [] => ("Nothing found here in the last scan.".into(), Vec::new()),
+        all => {
+            let many = all.len() > 1;
+            // Every file found, with all Foil knows about it; each can go
+            // to quarantine on its own.
+            for t in all {
+                sections.push(Section {
+                    head: file_name(&t.path).to_string(),
+                    facts: threat_facts(t),
+                    button: many
+                        .then(|| ("Quarantine…".to_string(), Cmd::Quarantine(t.path.clone()))),
+                });
+            }
+            facts.push(fact("Threats", all.len().to_string()));
+            (
+                if many {
+                    format!(
+                        "{} files here match known virus signatures. Opening them could harm this machine.",
+                        all.len()
+                    )
+                } else {
+                    format!(
+                        "{} matches a known virus signature. Opening it could harm this machine.",
+                        file_name(&all[0].path)
+                    )
+                },
+                vec![
+                    quarantine_row(&all[0].path, "Enter", many),
+                    explain(Subject::Threat {
+                        path: all[0].path.clone(),
+                    }),
+                ],
+            )
+        }
+    };
+    let mut note = None;
+    if f.removed {
+        note = Some("Foil no longer scans this folder. It stays here until the next scan because of what the last one found.".into());
+        actions.push(Act {
+            label: "Scan this folder again".into(),
+            key: "",
+            tone: Tone::Plain,
+            cmd: Cmd::AddFolder(f.path.clone()),
+        });
+    } else if !matches!(m.scan, ScanState::Running { .. }) {
+        actions.push(Act {
+            label: "Scan only this folder".into(),
+            key: if threats.is_empty() { "Enter" } else { "" },
+            tone: Tone::Plain,
+            cmd: Cmd::Do(Action::Scan(vec![f.path.clone()])),
+        });
+        actions.push(scan_everything());
+    }
+    if f.label != "other" {
+        actions.push(Act {
+            label: "Open in file manager".into(),
+            key: "o",
+            tone: Tone::Plain,
+            cmd: Cmd::Open(f.path.clone()),
+        });
+    }
+    if parent.is_none() && !f.removed {
+        note = Some("Stop scanning: Foil will no longer check it.".into());
+        actions.push(Act {
+            label: "Stop scanning this folder".into(),
+            key: "",
+            tone: Tone::Plain,
+            cmd: Cmd::RemoveFolder(f.path.clone()),
+        });
+    }
+    if parent.is_none() {
+        facts.insert(0, copyable("Path", f.path.clone()));
+        facts.push(fact(
+            "In the list",
+            if f.removed {
+                "removed"
+            } else if f.default {
+                "came with Foil"
+            } else {
+                "added by you"
+            },
+        ));
+    } else if f.label != "other" {
+        facts.insert(0, copyable("Path", f.path.clone()));
+    }
+    if !f.counted {
+        facts.retain(|x| x.key != "Files" && x.key != "Last scan");
+        facts.push(fact("Files", "counting…"));
+        facts.push(fact("Last scan", "not yet"));
+    }
+    Some(Detail {
+        note,
+        kind: if bad {
+            "Threat found".into()
+        } else if f.removed {
+            "Not scanned any more".into()
+        } else {
+            "Scanned folder".into()
+        },
+        tone: if bad { Tone::Bad } else { Tone::Muted },
+        title: folder_title(f, parent),
+        text,
+        facts,
+        sections,
+        actions,
+        ..Default::default()
+    })
+}
+
 pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
     let last_scan = match &m.scan {
         ScanState::Done { age_secs, .. } => ago(*age_secs),
@@ -639,274 +1399,21 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
         ScanState::Never => "never".into(),
     };
     Some(match t {
-        Target::Place(label) => {
-            let p = m.places.iter().find(|p| p.label == *label)?;
-            let who = if p.programs.is_empty() {
-                "A program".to_string()
-            } else {
-                p.programs.join(", ")
-            };
-            let verb = if p.programs.len() > 1 { "are" } else { "is" };
-            let mut facts = Vec::new();
-            if let Some((first, rest)) = p.addresses.split_first() {
-                let more = if rest.is_empty() {
-                    String::new()
-                } else {
-                    format!(" +{}", rest.len())
-                };
-                facts.push(("Address".into(), format!("{first}{more}")));
-            }
-            facts.push(("Connections".into(), p.connections.to_string()));
-            if p.at.is_none() {
-                facts.push(("On the map".into(), "unknown location".into()));
-            }
-            let (open, blocked) = place_blocks(m, &p.addresses);
-            let mut actions = Vec::new();
-            if m.protection.firewall == Firewall::On && m.protection.can_change {
-                if !blocked.is_empty() {
-                    facts.push((
-                        "Blocked by Foil".into(),
-                        if open.is_empty() {
-                            "yes".into()
-                        } else {
-                            format!(
-                                "{} of {} addresses",
-                                blocked.len(),
-                                blocked.len() + open.len()
-                            )
-                        },
-                    ));
-                }
-                if !open.is_empty() {
-                    actions.push(Act {
-                        label: match open.len() {
-                            1 => "Block this address…".into(),
-                            n => format!("Block these {n} addresses…"),
-                        },
-                        key: "b",
-                        tone: Tone::Plain,
-                        cmd: Cmd::Ask(Act_::Block {
-                            targets: open,
-                            keep: false,
-                        }),
-                    });
-                } else if !blocked.is_empty() {
-                    actions.push(Act {
-                        label: "Remove the block…".into(),
-                        key: "b",
-                        tone: Tone::Plain,
-                        cmd: Cmd::Ask(Act_::Unblock(blocked)),
-                    });
-                }
-            }
-            actions.extend(stop_rows(&p.programs));
-            actions.push(explain(Subject::Place {
-                label: p.label.clone(),
-            }));
-            Detail {
-                step: None,
-                note: None,
-                kind: "Remote address".into(),
-                tone: Tone::Muted,
-                title: p.label.clone(),
-                text: format!("{who} on this machine {verb} talking to a server here."),
-                facts,
-                actions,
-            }
-        }
-        Target::Port(key) => {
-            let g = attention::group_of(m, key)?;
-            let flag = !g.expected;
-            let protos = g.protos.join(" + ");
-            let mut protect = Vec::new();
-            let ports: Vec<Block> = g
-                .protos
-                .iter()
-                .filter_map(|p| Block::port(&format!("{}/{p}", g.port)).ok())
-                .collect();
-            if m.protection.can_change && !ports.is_empty() {
-                match m.protection.firewall {
-                    Firewall::On => protect.push(Act {
-                        label: "Close this port…".into(),
-                        key: "c",
-                        tone: Tone::Plain,
-                        cmd: Cmd::Ask(Act_::Block {
-                            targets: ports,
-                            keep: false,
-                        }),
-                    }),
-                    Firewall::Off => protect.push(Act {
-                        label: "Turn on the firewall…".into(),
-                        key: "c",
-                        tone: Tone::Plain,
-                        cmd: Cmd::Ask(Act_::FirewallOn),
-                    }),
-                    _ => {}
-                }
-            }
-            protect.extend(stop_rows(std::slice::from_ref(&g.program)));
-            let mut actions = vec![Act {
-                label: if flag {
-                    "This is expected".into()
-                } else {
-                    "Flag again".into()
-                },
-                key: "e",
-                tone: Tone::Plain,
-                cmd: Cmd::Expect(g.keys.clone(), flag),
-            }];
-            actions.extend(protect);
-            actions.push(explain(Subject::Port {
-                key: g.keys[0].clone(),
-            }));
-            Detail {
-                step: None,
-                kind: if flag {
-                    "Open to your network".into()
-                } else {
-                    "Open · marked as expected".into()
-                },
-                tone: if flag { Tone::Warn } else { Tone::Muted },
-                title: g.label(),
-                text: g.meaning(),
-                note: Some(if flag {
-                    PORT_CHOICES.into()
-                } else {
-                    "Flag again: Foil counts it in the verdict again.".into()
-                }),
-                facts: vec![
-                    ("Port".into(), format!("{} · {protos}", g.port)),
-                    ("Reachable from".into(), "your network".into()),
-                    ("Open for".into(), short(g.open_for_secs)),
-                ],
-                actions,
-            }
-        }
-        Target::Folder(path) => {
-            let (f, parent) = find_folder(m, path)?;
-            let threats: Vec<_> = f
-                .threats
-                .iter()
-                .chain(f.children.iter().flat_map(|c| c.threats.iter()))
-                .filter(|t| !t.quarantined)
-                .collect();
-            let bad = has_threat(f);
-            let mut facts = vec![
-                ("Files".into(), thousands(f.files)),
-                ("Last scan".into(), last_scan),
-            ];
-            let (text, actions) = match threats.first() {
-                Some(t) => {
-                    facts.push(("Signature".into(), t.signature.clone()));
-                    if threats.len() > 1 {
-                        facts.push(("Threats".into(), threats.len().to_string()));
-                    }
-                    (
-                        format!("{} matches a known virus signature.", file_name(&t.path)),
-                        vec![
-                            Act {
-                                label: "Move to quarantine".into(),
-                                key: "Enter",
-                                tone: Tone::Bad,
-                                cmd: Cmd::Do(Action::Quarantine {
-                                    path: t.path.clone(),
-                                }),
-                            },
-                            explain(Subject::Threat {
-                                path: t.path.clone(),
-                            }),
-                        ],
-                    )
-                }
-                None if !f.counted => (
-                    "Foil has not looked in here yet. Scan it to count and check its files.".into(),
-                    Vec::new(),
-                ),
-                None => ("Nothing found here in the last scan.".into(), Vec::new()),
-            };
-            let mut actions = actions;
-            let mut note = None;
-            if f.removed {
-                note = Some("Foil no longer scans this folder. It stays here until the next scan because of what the last one found.".into());
-                actions.push(Act {
-                    label: "Scan this folder again".into(),
-                    key: "",
-                    tone: Tone::Plain,
-                    cmd: Cmd::AddFolder(f.path.clone()),
-                });
-            } else {
-                actions.push(Act {
-                    label: "Scan only this folder".into(),
-                    key: if threats.is_empty() { "Enter" } else { "" },
-                    tone: Tone::Plain,
-                    cmd: Cmd::Do(Action::Scan(vec![f.path.clone()])),
-                });
-            }
-            if f.label != "other" {
-                actions.push(Act {
-                    label: "Open in file manager".into(),
-                    key: "o",
-                    tone: Tone::Plain,
-                    cmd: Cmd::Open(f.path.clone()),
-                });
-            }
-            if parent.is_none() && !f.removed {
-                note = Some("Stop scanning: Foil will no longer check it.".into());
-                actions.push(Act {
-                    label: "Stop scanning this folder".into(),
-                    key: "",
-                    tone: Tone::Plain,
-                    cmd: Cmd::RemoveFolder(f.path.clone()),
-                });
-            }
-            if parent.is_none() {
-                facts.insert(0, ("Path".into(), f.path.clone()));
-                facts.push((
-                    "In the list".into(),
-                    if f.removed {
-                        "removed".into()
-                    } else if f.default {
-                        "came with Foil".into()
-                    } else {
-                        "added by you".into()
-                    },
-                ));
-            }
-            if !f.counted {
-                facts.retain(|(k, _)| k != "Files" && k != "Last scan");
-                facts.push(("Files".into(), "counting…".into()));
-                facts.push(("Last scan".into(), "not yet".into()));
-            }
-            Detail {
-                step: None,
-                note,
-                kind: if bad {
-                    "Threat found".into()
-                } else if f.removed {
-                    "Not scanned any more".into()
-                } else {
-                    "Scanned folder".into()
-                },
-                tone: if bad { Tone::Bad } else { Tone::Muted },
-                title: folder_title(f, parent),
-                text,
-                facts,
-                actions,
-            }
-        }
-        Target::Scan(i) => {
-            let s = m.timeline.scans.get(*i)?;
+        Target::Place(label) => place_page(m, label)?,
+        Target::Address(a) => address_page(m, a)?,
+        Target::Port(key) => port_page(m, key)?,
+        Target::Folder(path) => folder_page(m, path, last_scan)?,
+        Target::Scan(at) => {
+            let s = &m.timeline.scans[super::timeline::scan_at(m, *at)?];
             let bad = s.threats > 0;
             let mut facts = vec![
-                ("Files".into(), thousands(s.files)),
-                ("Took".into(), took(s.took_ms)),
+                fact("Files", thousands(s.files)),
+                fact("Took", took(s.took_ms)),
             ];
             if bad {
-                facts.push(("Threats".into(), s.threats.to_string()));
+                facts.push(fact("Threats", s.threats.to_string()));
             }
             Detail {
-                step: None,
-                note: None,
                 kind: if bad {
                     "Scan · threat found".into()
                 } else {
@@ -934,16 +1441,16 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     tone: Tone::Plain,
                     cmd: Cmd::Do(Action::Scan(Vec::new())),
                 }],
+                ..Default::default()
             }
         }
-        Target::Bucket(i) => {
+        Target::Bucket(at) => {
             let tl = &m.timeline;
-            let v = (*tl.connections.get(*i)?)?;
+            let i = super::timeline::bucket_at(tl, m.now, *at)?;
+            let v = (*tl.connections.get(i)?)?;
             let ago_secs = (tl.connections.len() - 1 - i) as u64 * tl.bucket_secs;
-            let busiest = super::timeline::peak(&tl.connections) == Some(*i);
+            let busiest = super::timeline::peak(&tl.connections) == Some(i);
             Detail {
-                step: None,
-                note: None,
                 kind: if busiest {
                     "Busiest moment".into()
                 } else {
@@ -964,27 +1471,26 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                 },
                 facts: {
                     let mut f = vec![
-                        ("Connections".into(), v.to_string()),
-                        (
-                            "Between".into(),
+                        fact("Connections", v.to_string()),
+                        fact(
+                            "Between",
                             format!("{}–{}", clock(ago_secs + tl.bucket_secs), clock(ago_secs)),
                         ),
                     ];
                     f.extend(
-                        super::timeline::split(tl, *i)
+                        super::timeline::split(tl, i)
                             .into_iter()
-                            .map(|(p, n)| (p, n.to_string())),
+                            .map(|(p, n)| fact(&p, n.to_string())),
                     );
                     f
                 },
                 actions: vec![explain(Subject::Overview)],
+                ..Default::default()
             }
         }
         Target::Signatures => {
             let n = m.timeline.signature_updates.len();
             Detail {
-                step: None,
-                note: None,
                 kind: "Virus signatures".into(),
                 tone: Tone::Muted,
                 title: match m.signature_age_secs {
@@ -999,16 +1505,53 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     None => "No virus scanner is installed, so nothing uses them.".into(),
                 },
                 facts: vec![
-                    (
-                        "Scanner".into(),
+                    fact(
+                        "Scanner",
                         m.scanner.clone().unwrap_or_else(|| "none".into()),
                     ),
-                    ("Updates today".into(), n.to_string()),
+                    fact("Updates in 24 hours", n.to_string()),
                 ],
                 actions: vec![explain(Subject::Overview)],
+                ..Default::default()
             }
         }
     })
+}
+
+/// The secondary-click menu for a thing: copy what can be copied, open it,
+/// and the actions its page offers.
+pub fn menu(m: &Model, t: &Target) -> Vec<(String, Cmd)> {
+    let Some(d) = detail(m, t) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Cmd)> = Vec::new();
+    if let Target::Place(label) = t
+        && let Some(p) = m.places.iter().find(|p| p.label == *label)
+    {
+        out.push(match p.addresses.as_slice() {
+            [one] => ("Copy address".into(), Cmd::Copy(one.clone())),
+            many => ("Copy addresses".into(), Cmd::Copy(many.join("\n"))),
+        });
+    }
+    for f in d
+        .facts
+        .iter()
+        .chain(d.sections.iter().flat_map(|s| s.facts.iter()))
+        .filter(|f| f.copy.is_some())
+        .take(4)
+    {
+        let label = format!("Copy {}", f.key.to_lowercase());
+        if !out.iter().any(|(l, _)| *l == label) {
+            out.push((label, Cmd::Copy(f.copy.clone().unwrap_or_default())));
+        }
+    }
+    out.push(("Show details".into(), Cmd::Show(t.clone())));
+    for a in d.actions {
+        if !matches!(a.cmd, Cmd::Skip | Cmd::Back) {
+            out.push((a.label, a.cmd));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- widgets
@@ -1044,8 +1587,8 @@ pub fn keycap(key: &str) -> gtk::Label {
 pub fn button(text: &str, key: Option<&str>) -> gtk::Button {
     let b = gtk::Button::new();
     b.add_css_class("foil-b");
+    // Reachable with Tab; a click does not move the focus.
     b.set_focus_on_click(false);
-    b.set_can_focus(false);
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let l = label(text, &[]);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1075,10 +1618,76 @@ fn row_button(tall: bool) -> gtk::Button {
         b.add_css_class("tall");
     }
     b.set_focus_on_click(false);
-    b.set_can_focus(false);
     b.set_cursor_from_name(Some("pointer"));
     b
 }
+
+/// A quiet Copy glyph: puts `text()` on the clipboard, shows "Copied" for
+/// a moment and says so in the notice. One for every copyable thing.
+pub fn copy_button(what: &str, text: impl Fn() -> String + 'static) -> gtk::Button {
+    let name = format!("Copy {}", what.to_lowercase());
+    let copy = glyph::button(Glyph::Copy, &name, None);
+    copy.add_css_class("foil-copy");
+    copy.set_valign(gtk::Align::Center);
+    copy.set_focus_on_click(false);
+    copy.set_cursor_from_name(Some("pointer"));
+    copy.connect_clicked(move |b| {
+        super::copy(&text());
+        glyph::retarget(b, Glyph::Copied, "Copied", None);
+        let (b, name) = (b.clone(), name.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+            glyph::retarget(&b, Glyph::Copy, &name, None);
+        });
+    });
+    copy
+}
+
+/// A label whose text can be selected with the pointer, without taking a
+/// Tab stop of its own.
+fn selectable(l: &gtk::Label) {
+    l.set_selectable(true);
+    l.set_can_focus(false);
+}
+
+/// Facts as two columns, name and value, the value selectable and, where
+/// it is something to use elsewhere, a Copy glyph beside it. Values line up
+/// whether or not their row has Copy.
+fn fact_list(facts: &[Fact]) -> gtk::Box {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let any_copy = facts.iter().any(|f| f.copy.is_some());
+    for f in facts {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        row.add_css_class("foil-fact");
+        let pair = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        pair.set_homogeneous(true);
+        pair.set_hexpand(true);
+        pair.append(&para(&f.key, &["foil-muted", "foil-small"]));
+        let val = para(&f.value, &["foil-small", "foil-tnum"]);
+        val.set_xalign(1.0);
+        val.set_justify(gtk::Justification::Right);
+        selectable(&val);
+        pair.append(&val);
+        row.append(&pair);
+        match &f.copy {
+            Some(c) => {
+                let c = c.clone();
+                row.append(&copy_button(&f.key, move || c.clone()));
+            }
+            None if any_copy => {
+                // The same room as a Copy glyph, so values stay in line.
+                let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                gap.add_css_class("foil-copy-gap");
+                row.append(&gap);
+            }
+            None => {}
+        }
+        list.append(&row);
+    }
+    list
+}
+
+/// The question once more, before it is named after the agent in use.
+const AGAIN: &str = "Ask again";
 
 /// Streaming text is laid out at most this often.
 const RELAYOUT_US: i64 = 100_000;
@@ -1192,28 +1801,23 @@ fn set_block(l: &gtk::Label, b: &answer::Block) {
     }
 }
 
-/// One command: a hairline row, monospace, wrapping, Copy at its end.
+/// One command: a hairline row, monospace, wrapping between words, Copy
+/// at its end.
 fn code_row(code: &str) -> (gtk::Widget, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.add_css_class("foil-code");
     let l = para(code, &["foil-mono", "foil-small"]);
-    l.set_selectable(true);
-    l.set_can_focus(false);
+    // A command breaks between its words; only a word longer than the
+    // line (a rule's label) breaks inside, so the column never widens.
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    l.set_hexpand(true);
+    l.set_xalign(0.0);
+    selectable(&l);
     l.set_valign(gtk::Align::Center);
     row.append(&l);
-    let copy = glyph::button(Glyph::Copy, "Copy", None);
-    copy.set_valign(gtk::Align::Start);
-    copy.set_focus_on_click(false);
-    copy.set_cursor_from_name(Some("pointer"));
     let src = l.clone();
-    copy.connect_clicked(move |b| {
-        b.clipboard().set_text(&src.text());
-        glyph::retarget(b, Glyph::Copied, "Copied", None);
-        let b = b.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
-            glyph::retarget(&b, Glyph::Copy, "Copy", None);
-        });
-    });
+    let copy = copy_button("command", move || src.text().to_string());
+    copy.set_valign(gtk::Align::Start);
     row.append(&copy);
     (row.upcast(), l)
 }
@@ -1497,7 +2101,7 @@ impl Inspector {
         let before: Vec<Target> = v.rows.borrow_mut().drain(..).map(|r| r.0).collect();
         let page = v.page.borrow().clone();
         match &page {
-            Page::Detail(d) => self.detail_page(app, v, d),
+            Page::Detail(d) => self.detail_page(app, v, d, focus),
             Page::Overview(o) => self.overview_page(app, v, o, focus),
         }
         // Rows that just arrived (a list opened, a folder added back) fade in.
@@ -1520,10 +2124,20 @@ impl Inspector {
         clear(&v.footer);
         let (acts, notice) = &key;
         if let Some(n) = notice {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            line.set_margin_bottom(6);
             let t = para(&n.text, &["foil-notice", n.tone.class()]);
-            t.set_margin_bottom(6);
-            fade_in(&t);
-            v.footer.append(&t);
+            selectable(&t);
+            line.append(&t);
+            // What went wrong can be copied, to search for it or pass it on.
+            if matches!(n.tone, Tone::Warn | Tone::Bad) {
+                let text = n.text.clone();
+                let c = copy_button("message", move || text.clone());
+                c.set_valign(gtk::Align::Start);
+                line.append(&c);
+            }
+            fade_in(&line);
+            v.footer.append(&line);
         }
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list.add_css_class("foil-rows");
@@ -1558,8 +2172,12 @@ impl Inspector {
         let mut acts = self.actions_raw(v);
         acts.retain(|a| !(asker.off && matches!(a.cmd, Cmd::Do(Action::Explain(_)))));
         for a in &mut acts {
-            if matches!(a.cmd, Cmd::Do(Action::Explain(_))) && a.label == "Get a second opinion" {
-                a.label = asker.ask();
+            if matches!(a.cmd, Cmd::Do(Action::Explain(_))) {
+                if a.label == ASK {
+                    a.label = asker.ask();
+                } else if a.label == AGAIN {
+                    a.label = asker.again();
+                }
             }
         }
         acts
@@ -1608,9 +2226,19 @@ impl Inspector {
                 rows.push(ask("Try again"));
                 rows.extend(next);
             }
+            Opinion::Answered(text) => {
+                rows.extend(next);
+                rows.push(Act {
+                    label: "Copy answer".into(),
+                    key: "",
+                    tone: Tone::Plain,
+                    cmd: Cmd::Copy(text.clone()),
+                });
+                rows.push(ask(AGAIN));
+            }
             _ => {
                 rows.extend(next);
-                rows.push(ask("Ask again"));
+                rows.push(ask(AGAIN));
             }
         }
         rows
@@ -1676,7 +2304,18 @@ impl Inspector {
                 }
             }
             Opinion::Failed { message, fix } => {
-                v.opinion_slot.append(&para(message, &["foil-strong"]));
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                let m = para(message, &["foil-strong"]);
+                selectable(&m);
+                line.append(&m);
+                let text = match fix {
+                    Some(f) => format!("{message} {f}"),
+                    None => message.clone(),
+                };
+                let c = copy_button("message", move || text.clone());
+                c.set_valign(gtk::Align::Start);
+                line.append(&c);
+                v.opinion_slot.append(&line);
                 if let Some(fix) = fix {
                     let a = AnswerView::new();
                     a.root.add_css_class("foil-muted");
@@ -1803,7 +2442,20 @@ impl Inspector {
             h.append(&next);
         }
         b.set_child(Some(&h));
-        b.set_tooltip_text(Some(&format!("{}: click to see it", r.label)));
+        // Both lines in full: either may be cut short in the row.
+        b.set_tooltip_text(Some(&if r.sub.is_empty() {
+            format!("{}: click to see it", r.label)
+        } else {
+            format!(
+                "{}\n{}\nClick to see it; right-click for more.",
+                r.label, r.sub
+            )
+        }));
+        b.update_property(&[gtk::accessible::Property::Label(&if r.sub.is_empty() {
+            r.label.clone()
+        } else {
+            format!("{}, {}", r.label, r.sub)
+        })]);
         let weak = app.self_weak();
         let t = r.target.clone();
         b.connect_clicked(move |_| {
@@ -1811,6 +2463,7 @@ impl Inspector {
                 app.pick(t.clone());
             }
         });
+        super::on_menu(&b, r.target.clone());
         let Some((text, cmd)) = &r.button else {
             return b.upcast();
         };
@@ -1855,11 +2508,17 @@ impl Inspector {
         v.set_hexpand(true);
         let l1 = label(&f.label, &["foil-strong"]);
         l1.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        l1.set_tooltip_text(Some(&f.label));
         let l2 = label(&f.sub, &["foil-muted", "foil-small"]);
         l2.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        l2.set_tooltip_text(Some(&f.sub));
         v.append(&l1);
         v.append(&l2);
         h.append(&v);
+        if let Some(c) = &f.copy {
+            let c = c.clone();
+            h.append(&copy_button("rule", move || c.clone()));
+        }
         let b = button(&f.button.0, None);
         b.add_css_class("quiet");
         b.set_valign(gtk::Align::Center);
@@ -1974,6 +2633,9 @@ impl Inspector {
                     cmd: Cmd::PickFolder,
                 },
             ));
+            if !o.scanning {
+                rows.append(&self.act_row(app, &scan_everything()));
+            }
             if o.customised {
                 rows.append(&self.act_row(
                     app,
@@ -1987,6 +2649,25 @@ impl Inspector {
             }
         }
         page.append(&rows);
+        if !o.places.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            rows.append(&self.fold(
+                app,
+                &format!("Places ({})", o.places.len()),
+                o.places_open,
+                "Every place this computer is connected to now.",
+                Cmd::TogglePlaces,
+            ));
+            if o.places_open {
+                for r in &o.places {
+                    let w = self.item_row(app, r, focus);
+                    rows_out.push((r.target.clone(), w.clone()));
+                    rows.append(&w);
+                }
+            }
+            page.append(&rows);
+        }
         // How to begin, only while there is nothing to pick from the list;
         // otherwise it is in the ? overlay.
         if o.rows.is_empty() && o.fixed.is_empty() {
@@ -2027,13 +2708,13 @@ impl Inspector {
         b
     }
 
-    fn detail_page(&self, app: &App, v: &View, d: &Detail) {
+    fn detail_page(&self, app: &App, v: &View, d: &Detail, focus: Option<&Target>) {
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let back = button(
-            if d.step.is_some() {
-                "← stop review"
-            } else {
-                "← overview"
+            &match (&d.step, &d.parent) {
+                (Some(_), _) => "← stop review".to_string(),
+                (None, Some((name, _))) => format!("← {name}"),
+                (None, None) => "← overview".to_string(),
             },
             Some("Esc"),
         );
@@ -2065,27 +2746,66 @@ impl Inspector {
         head.append(&kind);
         let title = para(&d.title, &["foil-title"]);
         title.set_accessible_role(gtk::AccessibleRole::Heading);
+        selectable(&title);
         head.append(&title);
         v.header.append(&head);
 
         let page = &v.body;
-        page.append(&para(&d.text, &["foil-strong"]));
+        let text = para(&d.text, &["foil-strong"]);
+        selectable(&text);
+        page.append(&text);
         if let Some(n) = &d.note {
             page.append(&para(n, &["foil-muted"]));
         }
+        if !d.code.is_empty() {
+            let code = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            code.append(&label(
+                "The exact change to the firewall",
+                &["foil-muted", "foil-small"],
+            ));
+            code.append(&code_row(&d.code.join("\n")).0);
+            page.append(&code);
+        }
         if !d.facts.is_empty() {
-            let facts = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            for (k, val) in &d.facts {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-                row.set_homogeneous(true);
-                row.append(&para(k, &["foil-muted", "foil-small"]));
-                let val = para(val, &["foil-small", "foil-tnum"]);
-                val.set_xalign(1.0);
-                val.set_justify(gtk::Justification::Right);
-                row.append(&val);
-                facts.append(&row);
+            page.append(&fact_list(&d.facts));
+        }
+        for sec in &d.sections {
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let h = label(&sec.head, &["foil-strong", "foil-small"]);
+            h.set_hexpand(true);
+            h.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            h.set_tooltip_text(Some(&sec.head));
+            head.append(&h);
+            if let Some((text, cmd)) = &sec.button {
+                let fb = button(text, None);
+                fb.add_css_class("quiet");
+                fb.set_cursor_from_name(Some("pointer"));
+                fb.set_tooltip_text(Some(&format!("{text} {}", sec.head)));
+                let weak = app.self_weak();
+                let cmd = cmd.clone();
+                fb.connect_clicked(move |_| {
+                    if let Some(app) = weak.upgrade() {
+                        app.run(cmd.clone());
+                    }
+                });
+                head.append(&fb);
             }
-            page.append(&facts);
+            b.append(&head);
+            b.append(&fact_list(&sec.facts));
+            page.append(&b);
+        }
+        if !d.rows.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            let mut out = Vec::new();
+            for r in &d.rows {
+                let w = self.item_row(app, r, focus);
+                out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
+            }
+            page.append(&rows);
+            v.rows.replace(out);
         }
     }
 }
@@ -2120,7 +2840,7 @@ mod tests {
 
     #[test]
     fn overview_lists_the_five_ports() {
-        let o = overview(&demo(), false, false);
+        let o = overview(&demo(), Folds::default());
         assert_eq!(o.title, "Needs your attention");
         assert_eq!(o.rows.len(), 5);
         assert_eq!(o.rows[0].label, "22 · sshd");
@@ -2144,15 +2864,29 @@ mod tests {
                 v.extend(f.children.iter().map(|c| Target::Folder(c.path.clone())));
             }
             v.extend(m.open_ports.iter().map(|p| Target::Port(p.key.clone())));
-            v.extend((0..m.timeline.scans.len()).map(Target::Scan));
-            v.push(Target::Bucket(212));
+            v.extend(
+                m.timeline
+                    .scans
+                    .iter()
+                    .map(|s| Target::Scan(super::super::timeline::scan_time(m.now, s))),
+            );
+            v.push(Target::Bucket(super::super::timeline::bucket_time(
+                &m.timeline,
+                m.now,
+                212,
+            )));
+            v.extend(
+                m.places
+                    .iter()
+                    .flat_map(|p| p.addresses.iter().map(|a| Target::Address(a.clone()))),
+            );
             v.push(Target::Signatures);
             v
         };
         for t in app_targets {
             assert!(detail(&m, &t).is_some(), "{t:?}");
         }
-        let o = overview(&m, false, false);
+        let o = overview(&m, Folds::default());
         assert_eq!(o.rows[0].label, "invoice.pdf.exe");
         assert_eq!(o.rows[0].sub, "threat in ~/Downloads");
         let d = detail(&m, &o.rows[0].target).unwrap();
@@ -2233,7 +2967,7 @@ mod tests {
                 .any(|(l, a)| l.starts_with("Remove the block") && matches!(a, Act_::Unblock(_)))
         );
         // And the overview lists what Foil changed, each with its own Remove.
-        let o = overview(&m, false, false);
+        let o = overview(&m, Folds::default());
         assert_eq!(o.changes.len(), targets.len());
         assert!(matches!(&o.changes[0].button.1, Cmd::Ask(Act_::Unblock(t)) if t.len() == 1));
     }
@@ -2242,7 +2976,7 @@ mod tests {
     fn without_a_firewall_foil_offers_to_turn_it_on_and_nothing_else() {
         let mut m = crate::model::demo();
         m.protection.firewall = Firewall::Off;
-        let o = overview(&m, false, false);
+        let o = overview(&m, Folds::default());
         assert!(matches!(o.fixed[0].button.1, Cmd::Ask(Act_::FirewallOn)));
         let p = m.open_ports[0].clone();
         let d = detail(&m, &Target::Port(p.key)).unwrap();
@@ -2253,7 +2987,7 @@ mod tests {
                 .any(|(_, a)| matches!(a, Act_::Block { .. }))
         );
         m.protection.firewall = Firewall::Missing;
-        assert!(overview(&m, false, false).fixed.is_empty());
+        assert!(overview(&m, Folds::default()).fixed.is_empty());
     }
 
     #[test]
@@ -2264,7 +2998,7 @@ mod tests {
         };
         let mut asked = Asked {
             confirm: Ok(crate::protect::sample(&act)),
-            act,
+            act: Ask::Protect(act),
             busy: false,
         };
         let d = confirmation(&asked);
@@ -2273,13 +3007,17 @@ mod tests {
             d.text
                 .contains("No program on this computer can reach 203.0.113.7")
         );
+        // The exact rule is shown as a command, whole, with Copy.
         assert!(
-            d.note
-                .as_deref()
-                .unwrap()
-                .contains("ufw prepend deny out to 203.0.113.7")
+            d.code
+                .iter()
+                .any(|c| c.contains("ufw prepend deny out to 203.0.113.7")),
+            "{:?}",
+            d.code
         );
+        assert!(!d.note.as_deref().unwrap().contains("ufw"));
         assert!(d.note.as_deref().unwrap().contains("password"));
+        assert!(d.main_copy().unwrap().contains("ufw prepend deny out"));
         let cmds: Vec<&Cmd> = d.actions.iter().map(|a| &a.cmd).collect();
         assert_eq!(cmds, [&Cmd::Confirm, &Cmd::Keep(true), &Cmd::Cancel]);
         // Once approved, nothing more can be pressed until it is done.
@@ -2296,6 +3034,296 @@ mod tests {
         );
     }
 
+    fn facts(d: &Detail) -> Vec<(&str, &str, Option<&str>)> {
+        d.facts
+            .iter()
+            .chain(d.sections.iter().flat_map(|s| s.facts.iter()))
+            .map(|f| (f.key.as_str(), f.value.as_str(), f.copy.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn a_place_lists_every_address_and_each_opens_its_own_page() {
+        let m = demo();
+        let d = detail(&m, &Target::Place("São Paulo, BR".into())).unwrap();
+        assert_eq!(d.kind, "Place");
+        let rows: Vec<(&str, &str)> = d
+            .rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.sub.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("203.0.113.9", "syncthing, transmission · 12 connections"),
+                ("203.0.113.44", "transmission · 4 connections"),
+            ]
+        );
+        assert_eq!(d.rows[0].target, Target::Address("203.0.113.9".into()));
+        assert_eq!(d.main_copy().as_deref(), Some("203.0.113.9\n203.0.113.44"));
+    }
+
+    #[test]
+    fn an_address_page_names_its_programs_ports_and_offers_to_block_exactly_it() {
+        let m = demo();
+        let d = detail(&m, &Target::Address("203.0.113.9".into())).unwrap();
+        assert_eq!(d.title, "203.0.113.9");
+        assert_eq!(
+            d.parent,
+            Some((
+                "São Paulo, BR".into(),
+                Target::Place("São Paulo, BR".into())
+            ))
+        );
+        let f = facts(&d);
+        assert!(f.contains(&("Address", "203.0.113.9", Some("203.0.113.9"))));
+        assert!(f.contains(&(
+            "Remote ports",
+            "22000 · syncthing, 51413 · torrents",
+            Some("22000, 51413")
+        )));
+        assert!(f.contains(&("Program", "transmission", Some("transmission"))));
+        assert!(f.contains(&("PID", "3302", Some("3302"))));
+        assert!(f.contains(&(
+            "Executable",
+            "/usr/bin/transmission-gtk",
+            Some("/usr/bin/transmission-gtk")
+        )));
+        assert!(f.contains(&("Seen by Foil for", "2 hours", None)));
+        assert_eq!(d.main_copy().as_deref(), Some("203.0.113.9"));
+        // Block exactly this address, stop either program, ask about it.
+        let (label, act) = &asks(&d)[0];
+        assert_eq!(label, "Block this address…");
+        assert_eq!(
+            *act,
+            Act_::Block {
+                targets: vec![Block::address("203.0.113.9").unwrap()],
+                keep: false
+            }
+        );
+        assert!(asks(&d).iter().any(|(l, _)| l == "Stop transmission…"));
+        assert!(asks(&d).iter().any(|(l, _)| l == "Stop syncthing…"));
+        assert_eq!(
+            subject_of(&d),
+            Some(Subject::Address {
+                address: "203.0.113.9".into()
+            })
+        );
+        // An address that went has no page.
+        assert!(detail(&m, &Target::Address("198.51.100.250".into())).is_none());
+    }
+
+    #[test]
+    fn the_overview_folds_every_place_and_plus_more_opens_it() {
+        let m = demo();
+        let o = overview(&m, Folds::default());
+        assert_eq!(o.places.len(), m.places.len());
+        assert!(!o.places_open);
+        assert_eq!(o.places[0].label, "London, GB");
+        assert_eq!(o.places[0].sub, "18 connections · firefox, node");
+        assert!(
+            overview(
+                &m,
+                Folds {
+                    places: true,
+                    ..Default::default()
+                }
+            )
+            .places_open
+        );
+    }
+
+    #[test]
+    fn a_port_page_shows_its_process_and_where_it_listens_and_can_show_the_program() {
+        let m = demo();
+        let d = detail(&m, &Target::Port("tcp/3000/node".into())).unwrap();
+        let f = facts(&d);
+        assert!(f.contains(&("Port", "3000 · tcp", Some("3000/tcp"))));
+        assert!(f.contains(&("PID", "40377", Some("40377"))));
+        assert!(f.contains(&("Executable", "/usr/bin/node", Some("/usr/bin/node"))));
+        assert!(f.contains(&("Listens on", "every address (0.0.0.0)", Some("0.0.0.0"))));
+        assert!(f.contains(&("Runs as", "demo", Some("demo"))));
+        assert!(
+            d.actions
+                .iter()
+                .any(|a| a.cmd == Cmd::Reveal("/usr/bin/node".into()) && a.key == "o")
+        );
+        // Another user's: no process, no file manager, but who it runs as.
+        let d = detail(&m, &Target::Port("tcp/5432/postgres".into())).unwrap();
+        let f = facts(&d);
+        assert!(!f.iter().any(|x| x.0 == "PID" || x.0 == "Executable"));
+        assert!(f.contains(&("Runs as", "postgres", Some("postgres"))));
+        assert!(!d.actions.iter().any(|a| matches!(a.cmd, Cmd::Reveal(_))));
+    }
+
+    #[test]
+    fn during_a_scan_a_folder_shows_its_own_progress_and_scan_actions_wait() {
+        let m = super::super::demo::model("scan");
+        let docs = &m.folders[0];
+        let d = detail(&m, &Target::Folder(docs.path.clone())).unwrap();
+        assert!(
+            d.facts
+                .contains(&fact("Scan now", "3,958 of 9,880 files · 40%".to_string())),
+            "{:?}",
+            d.facts
+        );
+        assert!(!d.actions.iter().any(|a| a.label.starts_with("Scan")));
+        let d = detail(&m, &Target::Folder(m.folders[1].path.clone())).unwrap();
+        assert!(
+            d.facts
+                .contains(&fact("Scan now", "waiting its turn".to_string()))
+        );
+        let d = detail(&m, &Target::Folder(docs.children[0].path.clone())).unwrap();
+        assert!(d.facts.iter().any(|f| f.key == "Its folder's scan"));
+        assert!(overview(&m, Folds::default()).scanning);
+        // Idle: the last scan, and both ways to scan again.
+        let m = demo();
+        let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
+        assert!(d.facts.iter().any(|f| f.key == "Last scan"));
+        let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
+        assert!(labels.contains(&"Scan only this folder"));
+        assert!(labels.contains(&"Scan everything again"));
+        assert_eq!(
+            scan_everything().cmd,
+            Cmd::Do(Action::ScanEverything(Vec::new()))
+        );
+        assert!(!overview(&m, Folds::default()).scanning);
+    }
+
+    #[test]
+    fn a_folder_lists_every_threat_with_its_path_signature_size_and_hash() {
+        let m = super::super::demo::model("threats");
+        let downloads = m.folders.iter().find(|f| f.label == "~/Downloads").unwrap();
+        let d = detail(&m, &Target::Folder(downloads.path.clone())).unwrap();
+        assert_eq!(d.sections.len(), 2);
+        assert_eq!(d.sections[0].head, "invoice.pdf.exe");
+        let s1 = &d.sections[1];
+        assert_eq!(s1.head, "setup-crack.exe");
+        assert_eq!(
+            s1.facts.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+            ["Path", "Signature", "Size"]
+        );
+        assert_eq!(s1.facts[2].value, "482 KB");
+        assert_eq!(s1.facts[2].copy.as_deref(), Some("482304"));
+        // Each has its own quarantine, which asks first.
+        assert_eq!(
+            s1.button,
+            Some((
+                "Quarantine…".into(),
+                Cmd::Quarantine(format!("{}/installers/setup-crack.exe", downloads.path))
+            ))
+        );
+        assert_eq!(d.actions[0].label, "Move invoice.pdf.exe to quarantine…");
+        assert!(matches!(d.actions[0].cmd, Cmd::Quarantine(_)));
+        assert!(
+            !d.actions
+                .iter()
+                .any(|a| matches!(a.cmd, Cmd::Do(Action::Quarantine { .. })))
+        );
+        // One threat: its hash too, and no button of its own.
+        let m = super::super::demo::model("threat");
+        let o = overview(&m, Folds::default());
+        let d = detail(&m, &o.rows[0].target).unwrap();
+        assert!(facts(&d).iter().any(|f| f.0 == "SHA-256" && f.2.is_some()));
+        assert_eq!(d.sections[0].button, None);
+    }
+
+    #[test]
+    fn quarantine_asks_first_and_says_where_the_file_goes_and_that_it_comes_back() {
+        let path = "/home/demo/Downloads/installers/invoice.pdf.exe";
+        let asked = Asked {
+            act: Ask::Quarantine { path: path.into() },
+            confirm: Ok(quarantine_confirm(path)),
+            busy: false,
+        };
+        let d = confirmation(&asked);
+        assert_eq!(d.title, "Move invoice.pdf.exe to quarantine?");
+        assert!(d.text.contains("quarantine folder"), "{}", d.text);
+        assert!(d.text.contains("can be put back"), "{}", d.text);
+        let cmds: Vec<&Cmd> = d.actions.iter().map(|a| &a.cmd).collect();
+        assert_eq!(cmds, [&Cmd::Confirm, &Cmd::Cancel]);
+        assert_eq!(d.actions[0].key, "y");
+        // Quitting during a scan asks the same way.
+        let d = confirmation(&Asked {
+            act: Ask::Quit,
+            confirm: Ok(quit_confirm()),
+            busy: false,
+        });
+        assert_eq!(d.kind, "A scan is running");
+        assert_eq!(d.actions[0].label, "Quit");
+    }
+
+    #[test]
+    fn a_secondary_click_menu_copies_and_offers_the_page_actions() {
+        let m = demo();
+        let labels = |t: Target| -> Vec<String> { menu(&m, &t).into_iter().map(|x| x.0).collect() };
+        let a = labels(Target::Address("203.0.113.9".into()));
+        assert_eq!(a[0], "Copy address");
+        assert!(a.contains(&"Copy remote ports".to_string()), "{a:?}");
+        assert!(a.contains(&"Show details".to_string()));
+        assert!(a.contains(&"Block this address…".to_string()));
+        let p = labels(Target::Place("Dublin, IE".into()));
+        assert_eq!(p[0], "Copy address");
+        assert_eq!(
+            menu(&m, &Target::Place("London, GB".into()))[0],
+            (
+                "Copy addresses".to_string(),
+                Cmd::Copy("198.51.100.20\n198.51.100.35\n198.51.100.21".into())
+            )
+        );
+        let f = labels(Target::Folder(m.folders[0].path.clone()));
+        assert_eq!(f[0], "Copy path");
+        assert!(f.contains(&"Open in file manager".to_string()));
+        let port = labels(Target::Port("tcp/8384/syncthing".into()));
+        assert_eq!(port[0], "Copy port");
+        assert!(port.contains(&"Close this port…".to_string()));
+        assert!(menu(&m, &Target::Address("192.0.2.1".into())).is_empty());
+    }
+
+    #[test]
+    fn changes_foil_made_can_be_copied_as_the_firewall_names_them() {
+        let mut m = demo();
+        m.protection.changes = vec![
+            crate::protect::changed(Block::address("203.0.113.7").unwrap(), false),
+            crate::protect::changed(Block::port("7073/tcp").unwrap(), true),
+        ];
+        let o = overview(&m, Folds::default());
+        assert_eq!(o.changes[0].copy.as_deref(), Some("203.0.113.7"));
+        assert_eq!(o.changes[1].copy.as_deref(), Some("7073/tcp"));
+    }
+
+    #[test]
+    fn a_moment_and_a_scan_are_found_by_their_time_after_the_timeline_slides() {
+        use super::super::timeline::{bucket_at, bucket_time, scan_time};
+        let mut m = demo();
+        let at = bucket_time(&m.timeline, m.now, 212);
+        let scan = scan_time(m.now, &m.timeline.scans[1]);
+        let before = detail(&m, &Target::Bucket(at)).unwrap();
+        // Six minutes on, a bucket further: same moment, same page.
+        m.now += 360;
+        m.timeline.connections.remove(0);
+        m.timeline.connections.push(Some(3));
+        m.timeline.by_program.remove(0);
+        m.timeline.by_program.push(vec![3]);
+        for s in &mut m.timeline.scans {
+            s.ago_secs += 360;
+        }
+        assert_eq!(bucket_at(&m.timeline, m.now, at), Some(211));
+        // (The clock times move with the real clock; the counts stay.)
+        let counts = |d: Detail| -> Vec<Fact> {
+            d.facts.into_iter().filter(|f| f.key != "Between").collect()
+        };
+        assert_eq!(
+            counts(detail(&m, &Target::Bucket(at)).unwrap()),
+            counts(before)
+        );
+        assert_eq!(scan_time(m.now, &m.timeline.scans[1]), scan);
+        assert!(detail(&m, &Target::Scan(scan)).is_some());
+        // Out of the last 24 hours: gone.
+        assert!(detail(&m, &Target::Bucket(m.now - 25 * 3600)).is_none());
+        assert!(detail(&m, &Target::Scan(scan + 1)).is_none());
+    }
+
     #[test]
     fn stopping_a_program_is_marked_as_not_undoable() {
         let act = Act_::StopProgram {
@@ -2303,7 +3331,7 @@ mod tests {
         };
         let asked = Asked {
             confirm: Ok(crate::protect::sample(&act)),
-            act,
+            act: Ask::Protect(act),
             busy: false,
         };
         let d = confirmation(&asked);
@@ -2321,13 +3349,15 @@ mod asker_tests {
         let mut m = super::super::demo::model("");
         let a = Asker::of(&m);
         assert_eq!(a.ask(), "Ask Demo Agent");
-        assert_eq!(a.head(), "Demo Agent");
-        // None set up: neutral.
+        assert_eq!(a.again(), "Ask Demo Agent again");
+        assert_eq!(a.head(), "Second opinion from Demo Agent");
+        // None set up: neutral, in the same words.
         for x in &mut m.agents {
             x.in_use = false;
         }
         let a = Asker::of(&m);
-        assert_eq!(a.ask(), "Get a second opinion");
+        assert_eq!(a.ask(), "Ask for a second opinion");
+        assert_eq!(a.again(), "Ask again");
         assert_eq!(a.head(), "Second opinion");
         assert!(!a.off);
         m.settings.agent = AgentChoice::Off;
@@ -2337,7 +3367,14 @@ mod asker_tests {
     #[test]
     fn no_page_names_an_agent_on_its_own() {
         let m = super::super::demo::model("threat");
-        let o = overview(&m, true, true);
+        let o = overview(
+            &m,
+            Folds {
+                expected: true,
+                folders: true,
+                places: true,
+            },
+        );
         let words = format!("{o:?}");
         assert!(!words.contains("Claude"), "{words}");
     }

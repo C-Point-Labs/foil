@@ -4,7 +4,7 @@
 
 use super::canvas::{Out, Painter, Shape, pen};
 use super::labels::{self, Below, Cut, GAP, Grow, LINES, PAD, Sides, busiest, stack};
-use super::text::{files_per_tick, thousands, total_files};
+use super::text::{files_per_tick, plural, thousands, total_files};
 use super::{App, Target};
 use crate::model::{Folder, Model, ScanState, Threat};
 use gtk::cairo;
@@ -201,9 +201,31 @@ impl Painter for Disc {
             if app.is_hover(&ft) && !app.is_sel(&ft) {
                 fill = fill.mix(t.fg, 0.18);
             }
-            sector(cr, cx, cy, r(98.0), r(150.0), seg.a0, seg.a1);
-            pen::area(cr, fill);
-            let _ = cr.fill();
+            // While scanning, a folder's slice fills as its files are
+            // checked: the part still to do is faint.
+            let done = if running {
+                m.scan_progress.folder_fraction(&f.path)
+            } else {
+                None
+            };
+            match done {
+                Some(d) if d < 1.0 => {
+                    sector(cr, cx, cy, r(98.0), r(150.0), seg.a0, seg.a1);
+                    pen::area(cr, fill.mix(t.sub, 0.7));
+                    let _ = cr.fill();
+                    if d > 0.0 {
+                        let a = seg.a0 + (seg.a1 - seg.a0) * d;
+                        sector(cr, cx, cy, r(98.0), r(150.0), seg.a0, a);
+                        pen::area(cr, fill);
+                        let _ = cr.fill();
+                    }
+                }
+                _ => {
+                    sector(cr, cx, cy, r(98.0), r(150.0), seg.a0, seg.a1);
+                    pen::area(cr, fill);
+                    let _ = cr.fill();
+                }
+            }
 
             let kids: Vec<(&Folder, f64, f64)> = if uncounted {
                 Vec::new()
@@ -405,20 +427,7 @@ impl Painter for Disc {
         let threats = open_threats(&m).len();
         let word = if threats == 1 { "threat" } else { "threats" };
         let (big, options): (String, Vec<(String, String)>) = match &m.scan {
-            ScanState::Running { fraction, current } => {
-                let done = fraction.map(|f| thousands((f as f64 * total as f64) as u64));
-                let mut o = Vec::new();
-                if let Some(d) = &done {
-                    o.push((format!("{d} of {}", thousands(total)), current.clone()));
-                    o.push((format!("{d} of {}", thousands(total)), String::new()));
-                    o.push((format!("{d} files"), String::new()));
-                }
-                o.push(("scanning".into(), String::new()));
-                (
-                    fraction.map_or("…".into(), |f| format!("{}%", (f * 100.0).round())),
-                    o,
-                )
-            }
+            ScanState::Running { .. } => running_centre(app, &m),
             ScanState::Never => (
                 "–".into(),
                 vec![
@@ -471,7 +480,17 @@ impl Painter for Disc {
         };
         let (w1, h1) = pen::size(&l1);
         let (w2, h2) = pen::size(&l2);
-        let top = cy - (bhh + h1 + h2) / 2.0;
+        // Threats this scan found so far, in the warning colour at once.
+        let so_far = m
+            .scan_progress
+            .threats_found
+            .filter(|n| running && *n > 0)
+            .map(|n| {
+                let words = format!("{} so far", plural(n, "threat", "threats"));
+                pen::text(&out.pc, &words, 0.54, true)
+            });
+        let h3 = so_far.as_ref().map_or(0.0, |l| pen::size(l).1);
+        let top = cy - (bhh + h1 + h2 + h3) / 2.0;
         let big_ink = if threats > 0 && !running {
             t.bad_text
         } else {
@@ -480,8 +499,12 @@ impl Painter for Disc {
         out.text(&lb, cx - bw / 2.0, top, big_ink);
         out.text(&l1, cx - w1 / 2.0, top + bhh, t.muted);
         out.text(&l2, cx - w2 / 2.0, top + bhh + h1, t.muted);
-        if let Some(last) = m.timeline.scans.len().checked_sub(1) {
-            let st = Target::Scan(last);
+        if let Some(l) = &so_far {
+            let w3 = pen::size(l).0;
+            out.text(l, cx - w3 / 2.0, top + bhh + h1 + h2, t.warn);
+        }
+        if let Some(last) = m.timeline.scans.last() {
+            let st = Target::Scan(super::timeline::scan_time(m.now, last));
             out.hit(st.clone(), Shape::Circle(cx, cy, r(92.0)));
             if app.is_hover(&st) {
                 pen::set_a(cr, t.fg, 0.05);
@@ -490,6 +513,59 @@ impl Painter for Disc {
             }
         }
     }
+}
+
+/// The disc's centre while a scan runs: how far (of the folder selected,
+/// else of everything), and the longest wordings to try under it.
+fn running_centre(app: &App, m: &Model) -> (String, Vec<(String, String)>) {
+    use crate::model::ScanPhase;
+    let p = &m.scan_progress;
+    if p.phase == ScanPhase::Counting {
+        return ("…".into(), vec![("counting files".into(), String::new())]);
+    }
+    // A folder picked during the scan: its own part.
+    let picked = m.folders.iter().find_map(|f| {
+        let mine = app.is_sel(&Target::Folder(f.path.clone()))
+            || f.children
+                .iter()
+                .any(|c| app.is_sel(&Target::Folder(c.path.clone())));
+        let fp = p.folders.iter().find(|x| x.path == f.path)?;
+        (mine && fp.files_total.is_some()).then_some((f, fp))
+    });
+    let (done, total, fraction, whose) = match picked {
+        Some((f, fp)) => (
+            Some(fp.files_done),
+            fp.files_total,
+            p.folder_fraction(&f.path),
+            format!("in {}", f.label),
+        ),
+        None => (p.files_done, p.files_total, p.fraction(), String::new()),
+    };
+    let big = if p.phase == ScanPhase::Finishing {
+        "100%".to_string()
+    } else {
+        fraction.map_or("…".into(), |f| format!("{}%", (f * 100.0).floor()))
+    };
+    // Under it: the counts, then the time left (or where, or the step).
+    let second = if !whose.is_empty() {
+        whose
+    } else if p.phase == ScanPhase::Finishing {
+        "finishing".into()
+    } else if let Some(s) = p.secs_left {
+        super::text::time_left(s)
+    } else {
+        super::text::scan_phase(m).into()
+    };
+    let mut o = Vec::new();
+    if let (Some(d), Some(t)) = (done, total) {
+        let (d, t) = (thousands(d), thousands(t));
+        o.push((format!("{d} of {t} files"), second.clone()));
+        o.push((format!("{d} of {t}"), second.clone()));
+        o.push((format!("{d} of {t}"), String::new()));
+    }
+    o.push((second, String::new()));
+    o.push((super::text::scan_phase(m).into(), String::new()));
+    (big, o)
 }
 
 #[cfg(test)]

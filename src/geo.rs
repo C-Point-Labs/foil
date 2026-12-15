@@ -6,7 +6,7 @@
 //! database every connection folds into one "Unknown location" place.
 //! Where this machine is (`home`) comes from the system time zone.
 
-use crate::model::{GeoPoint, Place};
+use crate::model::{GeoPoint, Peer, Place};
 use crate::net::Snapshot;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -141,14 +141,8 @@ pub fn fmt_ip(ip: IpAddr) -> String {
 
 /// Fold established connections to public addresses into places, busiest first.
 pub fn places(snap: &Snapshot, db: Option<&dyn Locate>) -> Vec<Place> {
-    struct Acc {
-        at: Option<GeoPoint>,
-        addresses: HashMap<String, usize>,
-        programs: HashMap<String, usize>,
-        n: usize,
-    }
     let mut cache: HashMap<IpAddr, Option<Located>> = HashMap::new();
-    let mut by_label: HashMap<String, Acc> = HashMap::new();
+    let mut by_label: HashMap<String, (Option<GeoPoint>, Vec<Peer>)> = HashMap::new();
     for s in snap.established().filter(|s| is_public(s.remote)) {
         let found = cache
             .entry(s.remote)
@@ -158,40 +152,25 @@ pub fn places(snap: &Snapshot, db: Option<&dyn Locate>) -> Vec<Place> {
             Some(l) => (l.label, l.at),
             None => (UNKNOWN.to_string(), None),
         };
-        let acc = by_label.entry(label).or_insert_with(|| Acc {
-            at,
-            addresses: HashMap::new(),
-            programs: HashMap::new(),
-            n: 0,
+        let acc = by_label.entry(label).or_insert_with(|| (at, Vec::new()));
+        acc.0 = acc.0.or(at);
+        acc.1.push(Peer {
+            address: fmt_ip(s.remote),
+            port: s.remote_port,
+            proto: match s.proto {
+                crate::net::Proto::Tcp => "tcp",
+                crate::net::Proto::Udp => "udp",
+            },
+            program: s.process.clone().unwrap_or_else(|| "system".into()),
+            pid: s.pid,
+            // The data layer adds these (`live`): they need /proc and a clock.
+            exe: None,
+            seen_secs: 0,
         });
-        acc.at = acc.at.or(at);
-        acc.n += 1;
-        *acc.addresses.entry(fmt_ip(s.remote)).or_default() += 1;
-        *acc.programs
-            .entry(s.process.clone().unwrap_or_else(|| "system".into()))
-            .or_default() += 1;
     }
-    let ranked = |m: HashMap<String, usize>| {
-        let mut v: Vec<(String, usize)> = m.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        v
-    };
     let mut out: Vec<Place> = by_label
         .into_iter()
-        .map(|(label, a)| {
-            let (programs, program_connections) = ranked(a.programs)
-                .into_iter()
-                .map(|(k, n)| (k, n.min(u32::MAX as usize) as u32))
-                .unzip();
-            Place {
-                label,
-                at: a.at,
-                addresses: ranked(a.addresses).into_iter().map(|(k, _)| k).collect(),
-                programs,
-                program_connections,
-                connections: a.n,
-            }
-        })
+        .map(|(label, (at, peers))| crate::model::place_of(&label, at, peers))
         .collect();
     out.sort_by(|a, b| {
         b.connections

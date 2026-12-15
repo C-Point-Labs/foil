@@ -104,10 +104,20 @@ pub fn files_summary(m: &Model) -> String {
     let tick = format!("1 tick ≈ {} files", thousands(files_per_tick(total)));
     let threats = super::disc::open_threats(m).len();
     let head = match &m.scan {
-        ScanState::Running { fraction, current } => match fraction {
-            Some(f) => format!("scanning {current} · {}%", (f * 100.0).round()),
-            None => format!("scanning {current}"),
-        },
+        ScanState::Running { fraction, .. } => {
+            // The folder by its name, never a long file path.
+            let p = &m.scan_progress;
+            let folder = p
+                .folder
+                .as_deref()
+                .and_then(|path| m.folders.iter().find(|f| f.path == path))
+                .map(|f| format!(" {}", f.label))
+                .unwrap_or_default();
+            match p.fraction().or(fraction.map(|f| f as f64)) {
+                Some(f) => format!("{}{folder} · {}%", scan_phase(m), (f * 100.0).floor()),
+                None => format!("{}{folder}", scan_phase(m)),
+            }
+        }
         ScanState::Never => format!("{} files · not scanned yet", thousands(total)),
         _ if threats > 0 => format!(
             "{} · {} files",
@@ -206,9 +216,245 @@ pub fn scan_tip(m: &Model) -> String {
     format!("Checks {list} for malware.{how_long}")
 }
 
+/// What a well-known remote port is usually for, in plain words.
+pub fn port_use(port: u16) -> Option<&'static str> {
+    Some(match port {
+        20 | 21 => "file transfer",
+        22 => "remote login",
+        25 | 465 | 587 => "sending mail",
+        53 => "name lookup",
+        80 => "web",
+        110 | 995 => "fetching mail",
+        123 => "clock",
+        143 | 993 => "mail",
+        443 => "secure web",
+        853 => "secure name lookup",
+        1194 => "VPN",
+        3478 | 19302 => "calls",
+        5222 | 5223 => "chat",
+        6881..=6889 | 51413 => "torrents",
+        8080 | 8443 => "web",
+        22000 | 21027 | 22067 => "syncthing",
+        51820 => "VPN",
+        _ => return None,
+    })
+}
+
+/// A remote port with its plain meaning: "443 · secure web".
+pub fn port_words(port: u16) -> String {
+    match port_use(port) {
+        Some(u) => format!("{port} · {u}"),
+        None => port.to_string(),
+    }
+}
+
+/// A file size: "68 bytes", "471 KB", "1.2 MB".
+pub fn bytes(n: u64) -> String {
+    match n {
+        0..1000 => plural(n as usize, "byte", "bytes"),
+        1000..1_000_000 => format!("{} KB", (n + 500) / 1000),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", n as f64 / 1e6),
+        _ => format!("{:.1} GB", n as f64 / 1e9),
+    }
+}
+
+/// A value as a notice quotes it: whole when short, else its start and
+/// end around "…", on one line.
+pub fn quote(s: &str) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = one.chars().count();
+    if n <= 48 {
+        return one;
+    }
+    let head: String = one.chars().take(30).collect();
+    let tail: String = one.chars().skip(n - 15).collect();
+    format!("{head}…{tail}")
+}
+
+/// One line for the end of a scan: what it looked at and what it found.
+pub fn scan_summary(m: &Model) -> String {
+    let files = thousands(total_files(m));
+    let head = match super::disc::open_threats(m).len() {
+        0 => format!("Scan finished: {files} files, nothing found."),
+        n => format!(
+            "Scan finished: {} found in {files} files.",
+            plural(n, "threat", "threats")
+        ),
+    };
+    // What was not checked, when there was any.
+    let p = &m.scan_progress;
+    let mut more = Vec::new();
+    if let Some(n) = p.unchanged_skipped.filter(|n| *n > 0) {
+        more.push(format!(
+            "{} skipped as unchanged since the last scan",
+            plural_n(n, "file", "files")
+        ));
+    }
+    if let Some(n) = p.unreadable.filter(|n| *n > 0) {
+        more.push(format!(
+            "{} could not be read",
+            plural_n(n, "file", "files")
+        ));
+    }
+    if more.is_empty() {
+        head
+    } else {
+        let mut tail = more.join("; ");
+        tail[..1].make_ascii_uppercase();
+        format!("{head} {tail}.")
+    }
+}
+
+/// "1 file", "8,210 files".
+fn plural_n(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+}
+
+/// How long a scan still needs, roughly: "about 2 min left".
+pub fn time_left(secs: u64) -> String {
+    match secs {
+        0..=44 => "less than a minute left".into(),
+        45..=5399 => format!("about {} min left", (secs + 30) / 60),
+        _ => {
+            let min = (secs + 30) / 60;
+            match min % 60 {
+                0 => format!("about {} h left", min / 60),
+                r => format!("about {} h {r} min left", min / 60),
+            }
+        }
+    }
+}
+
+/// The step a running scan is in, in a word.
+pub fn scan_phase(m: &Model) -> &'static str {
+    use crate::model::ScanPhase;
+    match m.scan_progress.phase {
+        ScanPhase::Counting => "counting files",
+        ScanPhase::Finishing => "finishing",
+        ScanPhase::Scanning | ScanPhase::Unknown => "scanning",
+    }
+}
+
+/// Where a running scan is: "~/Documents › projects/report.pdf". Empty
+/// when no scan runs; shortened in the middle by the label showing it.
+pub fn scan_where(m: &Model) -> String {
+    if !matches!(m.scan, ScanState::Running { .. }) {
+        return String::new();
+    }
+    let p = &m.scan_progress;
+    let folder = p.folder.as_deref().map(|path| {
+        let label = m
+            .folders
+            .iter()
+            .find(|f| f.path == path)
+            .map_or(path, |f| f.label.as_str());
+        (path, label)
+    });
+    match (folder, p.file.as_deref()) {
+        (Some((path, label)), Some(file)) => match file.strip_prefix(path) {
+            Some(rest) => format!("{label} › {}", rest.trim_start_matches('/')),
+            None => file.to_string(),
+        },
+        (Some((_, label)), None) => label.to_string(),
+        (None, Some(file)) => file.to_string(),
+        (None, None) => match &m.scan {
+            // Older scanners report what they do in words.
+            ScanState::Running { current, .. } if !current.is_empty() => current.clone(),
+            _ => scan_phase(m).to_string(),
+        },
+    }
+}
+
+/// The Scan button while a scan runs: "Stop · 34%".
+pub fn scan_button(m: &Model) -> String {
+    match (&m.scan, m.scan_progress.fraction()) {
+        (ScanState::Running { .. }, Some(f)) => {
+            format!("Stop · {}%", (f * 100.0).floor().min(99.0))
+        }
+        (
+            ScanState::Running {
+                fraction: Some(f), ..
+            },
+            None,
+        ) => {
+            format!("Stop · {}%", (*f as f64 * 100.0).floor().min(99.0))
+        }
+        (ScanState::Running { .. }, None) => "Stop".into(),
+        _ => "Scan now".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_ports_and_sizes_read_in_plain_words() {
+        assert_eq!(port_words(443), "443 · secure web");
+        assert_eq!(port_words(51413), "51413 · torrents");
+        assert_eq!(port_words(4711), "4711");
+        assert_eq!(bytes(68), "68 bytes");
+        assert_eq!(bytes(1), "1 byte");
+        assert_eq!(bytes(482_304), "482 KB");
+        assert_eq!(bytes(12_400_000), "12.4 MB");
+    }
+
+    #[test]
+    fn the_end_of_a_scan_says_what_it_left_out() {
+        let mut m = crate::model::demo();
+        m.scan_progress.unchanged_skipped = Some(8_210);
+        m.scan_progress.unreadable = Some(1);
+        assert_eq!(
+            scan_summary(&m),
+            "Scan finished: 11,641 files, nothing found. 8,210 files skipped as unchanged since the last scan; 1 file could not be read."
+        );
+        m.scan_progress.unchanged_skipped = Some(0);
+        assert_eq!(
+            scan_summary(&m),
+            "Scan finished: 11,641 files, nothing found. 1 file could not be read."
+        );
+    }
+
+    #[test]
+    fn a_running_scan_says_how_far_where_and_how_long_still() {
+        assert_eq!(time_left(20), "less than a minute left");
+        assert_eq!(time_left(118), "about 2 min left");
+        assert_eq!(time_left(4_200), "about 70 min left");
+        assert_eq!(time_left(7_200), "about 2 h left");
+        assert_eq!(time_left(9_000), "about 2 h 30 min left");
+        let m = super::super::demo::model("scan");
+        assert_eq!(scan_button(&m), "Stop · 34%");
+        assert_eq!(
+            scan_where(&m),
+            "~/Documents › projects/atlas/reports/2024-q3-final-draft (copy).pdf"
+        );
+        assert!(files_summary(&m).starts_with("scanning ~/Documents · 34% · "));
+        // Idle: the button scans, and there is nowhere to name.
+        let m = crate::model::demo();
+        assert_eq!(scan_button(&m), "Scan now");
+        assert_eq!(scan_where(&m), "");
+    }
+
+    #[test]
+    fn a_long_value_is_quoted_by_its_ends() {
+        assert_eq!(quote("203.0.113.9"), "203.0.113.9");
+        let q = quote("/home/demo/Downloads/installers/a-very-long-name/invoice.pdf.exe");
+        assert!(q.starts_with("/home/demo/Downloads/installer"), "{q}");
+        assert!(q.ends_with("invoice.pdf.exe"), "{q}");
+        assert_eq!(quote("two\nlines"), "two lines");
+    }
+
+    #[test]
+    fn the_end_of_a_scan_says_what_it_found() {
+        assert_eq!(
+            scan_summary(&crate::model::demo()),
+            "Scan finished: 11,641 files, nothing found."
+        );
+        assert_eq!(
+            scan_summary(&super::super::demo::model("threats")),
+            "Scan finished: 3 threats found in 11,641 files."
+        );
+    }
 
     #[test]
     fn numbers_read_naturally() {

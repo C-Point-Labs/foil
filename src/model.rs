@@ -40,6 +40,26 @@ pub struct Place {
     /// Connections per program, parallel to `programs`.
     pub program_connections: Vec<u32>,
     pub connections: usize,
+    /// Every connection to this place, most-used address first.
+    pub peers: Vec<Peer>,
+}
+
+/// One connection from a program on this machine to an address of a place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Peer {
+    /// The remote address, "203.0.113.9" or "2001:db8::7".
+    pub address: String,
+    /// The remote port, 443 for most web traffic.
+    pub port: u16,
+    /// "tcp" or "udp".
+    pub proto: &'static str,
+    /// The local program, "system" when Foil may not look (another user's).
+    pub program: String,
+    pub pid: Option<u32>,
+    /// The program's executable, when Foil may read it.
+    pub exe: Option<String>,
+    /// Seconds since Foil, in this run, first saw a connection to this address.
+    pub seen_secs: u64,
 }
 
 /// A program with connections to the internet now or on the timeline.
@@ -72,6 +92,14 @@ pub struct OpenPort {
     pub open_for_secs: u64,
     /// One plain sentence about what this program usually is, when known.
     pub hint: Option<String>,
+    /// The process listening, when Foil may see it (not for other users').
+    pub pid: Option<u32>,
+    /// Its executable, when Foil may read it.
+    pub exe: Option<String>,
+    /// The local address it listens on: "0.0.0.0" or "::" for every one.
+    pub bound: String,
+    /// The user it runs as: "mtolhuijs", "root".
+    pub user: String,
 }
 
 /// A scanned folder and its first level of subfolders.
@@ -102,6 +130,10 @@ pub struct Threat {
     pub path: String,
     pub signature: String,
     pub quarantined: bool,
+    /// Bytes, when the scanner reported it.
+    pub size: Option<u64>,
+    /// SHA-256 of the file, when the scanner reported it.
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +147,91 @@ pub enum ScanState {
         fraction: Option<f32>,
         current: String,
     },
+}
+
+/// What a scan is doing and how far it got, as far as Foil knows. While a
+/// scan runs it is that scan's; after it ends it keeps the last scan's
+/// totals (for the summary) until the next one starts. Every count may be
+/// unknown (`None`): the window then leaves it out rather than guess, and
+/// shows no time estimate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScanProgress {
+    pub phase: ScanPhase,
+    /// Files checked so far, and how many the scan will check.
+    pub files_done: Option<u64>,
+    pub files_total: Option<u64>,
+    /// Bytes checked so far, and how many in all.
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
+    /// The folder being scanned (its path, as in `Folder::path`).
+    pub folder: Option<String>,
+    /// The file being scanned (a full path).
+    pub file: Option<String>,
+    /// How fast it goes now.
+    pub files_per_sec: Option<f64>,
+    /// Seconds until it is done, once there is enough to tell.
+    pub secs_left: Option<u64>,
+    /// Threats found by this scan so far.
+    pub threats_found: Option<usize>,
+    /// Files left out because they did not change since the last scan.
+    pub unchanged_skipped: Option<u64>,
+    /// Files that could not be read (permissions, gone mid-scan).
+    pub unreadable: Option<u64>,
+    /// Each folder's own progress, in the order they are scanned.
+    pub folders: Vec<FolderProgress>,
+    pub scanner: ScannerKind,
+}
+
+/// The step a scan is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanPhase {
+    #[default]
+    Unknown,
+    /// Counting the files, before any is checked.
+    Counting,
+    Scanning,
+    /// Every file checked; writing the result.
+    Finishing,
+}
+
+/// Which scanner does the work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScannerKind {
+    #[default]
+    Unknown,
+    /// The ClamAV daemon: signatures stay loaded, fast.
+    Daemon,
+    /// Standalone `clamscan`: loads the signatures every run, slow.
+    Fallback,
+}
+
+/// One folder's part of a running scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderProgress {
+    /// As in `Folder::path`.
+    pub path: String,
+    pub files_done: u64,
+    /// `None` while its files are not counted yet.
+    pub files_total: Option<u64>,
+}
+
+impl ScanProgress {
+    /// 0.0..=1.0 of the files, when both counts are known.
+    pub fn fraction(&self) -> Option<f64> {
+        let (d, t) = (self.files_done?, self.files_total?);
+        (t > 0).then(|| (d as f64 / t as f64).min(1.0))
+    }
+
+    /// One folder's part, 0.0..=1.0, when known.
+    pub fn folder_fraction(&self, path: &str) -> Option<f64> {
+        let f = self.folders.iter().find(|f| f.path == path)?;
+        let t = f.files_total?;
+        Some(if t == 0 {
+            1.0
+        } else {
+            (f.files_done as f64 / t as f64).min(1.0)
+        })
+    }
 }
 
 /// One finished scan on the timeline.
@@ -153,6 +270,11 @@ pub struct Timeline {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub verdict: Verdict,
+    /// When this model was read, in seconds since 1970: the timeline's "now",
+    /// so a moment on it can be named by its time.
+    pub now: u64,
+    /// The city database is installed, so places can go on the globe.
+    pub geo_db: bool,
     /// Where this machine is, when known (from the system time zone, without
     /// any network request). `None` centres the globe on the busiest place.
     pub home: Option<GeoPoint>,
@@ -173,6 +295,8 @@ pub struct Model {
     /// The user changed the folder list (`Action::ResetFolders` undoes it).
     pub folders_customised: bool,
     pub scan: ScanState,
+    /// How far the running scan got (or the last one's totals).
+    pub scan_progress: ScanProgress,
     /// "clamd" / "clamscan"; `None` when no scanner is installed.
     pub scanner: Option<String>,
     pub signature_age_secs: Option<u64>,
@@ -242,6 +366,9 @@ pub enum AgentState {
 pub enum Action {
     /// Scan these paths; an empty list means the default folders.
     Scan(Vec<String>),
+    /// Scan these paths (empty: the default folders) and check every file,
+    /// also those the scanner would skip as unchanged since the last scan.
+    ScanEverything(Vec<String>),
     StopScan,
     /// Mark an open port as expected, or flag it again.
     SetExpected {
@@ -277,6 +404,8 @@ pub enum Action {
     ClearHistory,
     /// Forget every port marked as expected.
     ResetExpected,
+    /// Read the network and the firewall again now, not at the next interval.
+    Refresh,
     /// Block an address, close a port, turn the firewall on, stop a
     /// program, or take a block out again. Show `confirm` first: the user
     /// approves the plain-words consequence, and firewall changes then ask
@@ -288,9 +417,19 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Subject {
     Overview,
-    Port { key: String },
-    Place { label: String },
-    Threat { path: String },
+    Port {
+        key: String,
+    },
+    Place {
+        label: String,
+    },
+    /// One remote address (asked about as a place with only that address).
+    Address {
+        address: String,
+    },
+    Threat {
+        path: String,
+    },
 }
 
 /// The model of the live machine (`demo` when `FOIL_DEMO=1`). Reads /proc and
@@ -328,22 +467,47 @@ pub fn revision() -> u64 {
 
 /// The fixed model behind the design mock-up (`design/atlas-mockup.dc.html`).
 pub fn demo() -> Model {
-    let place = |label: &str, lat: f32, lon: f32, addr: &str, programs: &[&str], n: usize| Place {
-        label: label.into(),
-        at: Some(GeoPoint { lat, lon }),
-        addresses: vec![addr.into()],
-        programs: programs.iter().map(|s| s.to_string()).collect(),
-        // The first program has most; the others a third each.
-        program_connections: (0..programs.len())
-            .map(|i| match i {
-                0 => (n - n / 3 * (programs.len() - 1)) as u32,
-                _ => (n / 3) as u32,
-            })
-            .collect(),
-        connections: n,
+    // Documentation addresses only (RFC 5737, RFC 3849).
+    let exe = |program: &str| match program {
+        "firefox" => (Some(2817), Some("/usr/lib/firefox/firefox")),
+        "node" => (Some(40211), Some("/usr/bin/node")),
+        "transmission" => (Some(3302), Some("/usr/bin/transmission-gtk")),
+        "syncthing" => (Some(1544), Some("/usr/bin/syncthing")),
+        "ssh" => (Some(51022), Some("/usr/bin/ssh")),
+        _ => (None, None),
     };
-    let port =
-        |port: u16, proto: &'static str, program: &str, open_for_secs: u64, hint: &str| OpenPort {
+    let place = |label: &str, lat: f32, lon: f32, conns: &[(&str, u16, &str, usize, u64)]| {
+        let mut peers = Vec::new();
+        for (address, port, program, n, seen_secs) in conns {
+            let (pid, exe) = exe(program);
+            for _ in 0..*n {
+                peers.push(Peer {
+                    address: address.to_string(),
+                    port: *port,
+                    proto: "tcp",
+                    program: program.to_string(),
+                    pid,
+                    exe: exe.map(String::from),
+                    seen_secs: *seen_secs,
+                });
+            }
+        }
+        place_of(label, Some(GeoPoint { lat, lon }), peers)
+    };
+    let port = |port: u16,
+                proto: &'static str,
+                program: &str,
+                open_for_secs: u64,
+                hint: &str,
+                user: &str,
+                bound: &str| {
+        // Foil sees the process only for the user's own programs.
+        let (pid, exe) = match (user, program) {
+            ("demo", "node") => (Some(40377), Some("/usr/bin/node")),
+            ("demo", p) => exe(p),
+            _ => (None, None),
+        };
+        OpenPort {
             key: format!("{proto}/{port}/{program}"),
             port,
             proto,
@@ -351,7 +515,12 @@ pub fn demo() -> Model {
             expected: false,
             open_for_secs,
             hint: Some(hint.into()),
-        };
+            pid,
+            exe: exe.map(String::from),
+            bound: bound.into(),
+            user: user.into(),
+        }
+    };
     let folder = |label: &str, files: u64, children: &[(&str, u64)]| Folder {
         label: label.into(),
         path: label.replace('~', "/home/demo"),
@@ -393,6 +562,8 @@ pub fn demo() -> Model {
         })
         .collect();
     let mut m = Model {
+        now: DEMO_NOW,
+        geo_db: true,
         verdict: Verdict {
             level: Level::Warn,
             text: "Worth a look: 5 ports are open to your own network".into(),
@@ -406,37 +577,55 @@ pub fn demo() -> Model {
                 "London, GB",
                 51.5,
                 -0.1,
-                "cdn.example.org",
-                &["firefox", "node"],
-                18,
+                &[
+                    ("198.51.100.20", 443, "firefox", 8, 3 * 3600),
+                    ("198.51.100.21", 443, "firefox", 4, 50 * 60),
+                    ("198.51.100.35", 443, "node", 6, 41 * 60),
+                ],
             ),
             place(
                 "São Paulo, BR",
                 -23.5,
                 -46.6,
-                "203.0.113.9",
-                &["transmission", "syncthing"],
-                16,
+                &[
+                    ("203.0.113.9", 51413, "transmission", 6, 2 * 3600),
+                    ("203.0.113.44", 6881, "transmission", 4, 25 * 60),
+                    ("203.0.113.9", 22000, "syncthing", 6, 2 * 3600),
+                ],
             ),
-            place("Ashburn, US", 39.0, -77.5, "example.org", &["firefox"], 9),
-            place("Dublin, IE", 53.3, -6.3, "registry.example", &["node"], 8),
+            place(
+                "Ashburn, US",
+                39.0,
+                -77.5,
+                &[
+                    ("2001:db8:4::1a", 443, "firefox", 5, 3 * 3600),
+                    ("198.51.100.77", 443, "firefox", 4, 9 * 60),
+                ],
+            ),
+            place(
+                "Dublin, IE",
+                53.3,
+                -6.3,
+                &[("198.51.100.140", 443, "node", 8, 41 * 60)],
+            ),
             place(
                 "San Francisco, US",
                 37.8,
                 -122.4,
-                "api.example.com",
-                &["firefox"],
-                6,
+                &[("203.0.113.80", 443, "firefox", 6, 70 * 60)],
             ),
             place(
                 "Frankfurt, DE",
                 50.1,
                 8.7,
-                "relay.example.net",
-                &["syncthing"],
-                5,
+                &[("203.0.113.120", 22067, "syncthing", 5, 2 * 3600)],
             ),
-            place("Helsinki, FI", 60.2, 24.9, "192.0.2.14", &["ssh"], 1),
+            place(
+                "Helsinki, FI",
+                60.2,
+                24.9,
+                &[("198.51.100.201", 22, "ssh", 1, 12 * 60)],
+            ),
         ],
         connections: 63,
         local_connections: None,
@@ -447,6 +636,8 @@ pub fn demo() -> Model {
                 "sshd",
                 day,
                 "sshd lets you log in to this machine from another one.",
+                "root",
+                "0.0.0.0",
             ),
             port(
                 3000,
@@ -454,6 +645,8 @@ pub fn demo() -> Model {
                 "node",
                 41 * 60,
                 "A development server. It is usually meant for this machine only.",
+                "demo",
+                "0.0.0.0",
             ),
             port(
                 5432,
@@ -461,6 +654,8 @@ pub fn demo() -> Model {
                 "postgres",
                 day,
                 "A database. Other devices on your Wi-Fi can reach its login.",
+                "postgres",
+                "0.0.0.0",
             ),
             port(
                 8384,
@@ -468,6 +663,8 @@ pub fn demo() -> Model {
                 "syncthing",
                 2 * 3600,
                 "The syncthing settings page, reachable from your network.",
+                "demo",
+                "0.0.0.0",
             ),
             port(
                 51413,
@@ -475,6 +672,8 @@ pub fn demo() -> Model {
                 "transmission",
                 2 * 3600,
                 "Used for torrents. It is open on purpose while it runs.",
+                "demo",
+                "::",
             ),
         ],
         local_listeners: 50,
@@ -504,6 +703,7 @@ pub fn demo() -> Model {
             age_secs: 21 * 60,
             took_ms: 89_100,
         },
+        scan_progress: ScanProgress::default(),
         scanner: Some("clamd".into()),
         signature_age_secs: Some(77 * 60),
         timeline: Timeline {
@@ -561,6 +761,50 @@ pub fn demo() -> Model {
         p.slot = u8::try_from(i).ok().filter(|i| *i < PROGRAM_SLOTS);
     }
     m
+}
+
+/// The demo's "now": 15 December 2026, 16:00 UTC.
+pub const DEMO_NOW: u64 = 1_797_350_400;
+
+/// A place from its connections: addresses and programs ranked by how many
+/// connections each has (ties by name), as the data layer ranks them.
+pub fn place_of(label: &str, at: Option<GeoPoint>, peers: Vec<Peer>) -> Place {
+    fn ranked<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
+        let mut n: std::collections::HashMap<&str, usize> = Default::default();
+        for k in keys {
+            *n.entry(k).or_default() += 1;
+        }
+        let mut v: Vec<(String, usize)> = n.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
+    let addresses: Vec<String> = ranked(peers.iter().map(|p| p.address.as_str()))
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
+    let (programs, program_connections) = ranked(peers.iter().map(|p| p.program.as_str()))
+        .into_iter()
+        .map(|(k, n)| (k, n.min(u32::MAX as usize) as u32))
+        .unzip();
+    let mut peers = peers;
+    // Most-used address first, then by program and port, so the list and
+    // the pages built from it are stable.
+    peers.sort_by(|a, b| {
+        let rank = |x: &Peer| addresses.iter().position(|a| *a == x.address);
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.program.cmp(&b.program))
+            .then_with(|| a.port.cmp(&b.port))
+    });
+    Place {
+        label: label.into(),
+        at,
+        connections: peers.len(),
+        addresses,
+        programs,
+        program_connections,
+        peers,
+    }
 }
 
 /// Connections now per program over `places`, plus `also` (the timeline's

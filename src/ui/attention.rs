@@ -69,7 +69,8 @@ impl PortGroup {
 }
 
 /// The two choices for an open port, in one line.
-pub const PORT_CHOICES: &str = "Expected: Foil stops flagging it. It stays open.";
+pub const PORT_CHOICES: &str =
+    "“This is expected” only stops Foil flagging it: the port stays open.";
 
 /// Open ports grouped by program and port number, in port order.
 pub fn port_groups(m: &Model) -> Vec<PortGroup> {
@@ -135,6 +136,16 @@ pub enum Item {
 }
 
 impl Item {
+    /// The same thing, whatever changed about it since (how long a port
+    /// has been open).
+    pub fn same(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::Threat { path: a, .. }, Item::Threat { path: b, .. }) => a == b,
+            (Item::Port(a), Item::Port(b)) => a.keys[0] == b.keys[0],
+            _ => false,
+        }
+    }
+
     pub fn target(&self) -> Target {
         match self {
             Item::Threat { folder, .. } => Target::Folder(folder.clone()),
@@ -390,6 +401,20 @@ impl Triage {
         self.items.get(self.at)
     }
 
+    /// Drop the items still to come that are no longer there (`now`: what
+    /// needs attention now); decided ones stay, so Undo keeps its place.
+    /// Returns whether anything went.
+    pub fn prune(&mut self, now: &[Item]) -> bool {
+        let before = self.items.len();
+        let rest: Vec<Item> = self
+            .items
+            .drain(self.at.min(before)..)
+            .filter(|i| now.iter().any(|n| n.same(i)))
+            .collect();
+        self.items.extend(rest);
+        self.items.len() != before
+    }
+
     /// The last decision can be taken back (a quarantine cannot, from here).
     pub fn can_undo(&self) -> bool {
         matches!(
@@ -441,5 +466,30 @@ mod triage_tests {
             t.summary(),
             "1 moved to quarantine, 2 marked as expected, 1 skipped"
         );
+    }
+
+    #[test]
+    fn a_review_drops_items_that_went_but_keeps_what_was_decided() {
+        let m = super::super::demo::model("threat");
+        let mut t = Triage::new(items(&m));
+        t.log.push((0, Decision::Skipped));
+        t.at = 1;
+        // Port 3000 (item 2) closed; everything else is still there, with
+        // its open time grown.
+        let mut now = items(&m);
+        now.remove(2);
+        if let Item::Port(g) = &mut now[1] {
+            g.open_for_secs += 600;
+        }
+        assert!(t.prune(&now));
+        assert_eq!(t.items.len(), 5);
+        assert!(t.items[0].same(&items(&m)[0]), "the decided one stays");
+        assert!(!t.items.iter().any(|i| i.same(&items(&m)[2])));
+        assert!(!t.prune(&now), "nothing more to drop");
+        // The item shown goes too: the next one takes its place.
+        let shown = t.current().cloned().unwrap();
+        now.retain(|i| !i.same(&shown));
+        assert!(t.prune(&now));
+        assert!(!t.current().unwrap().same(&shown));
     }
 }

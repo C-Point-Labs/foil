@@ -46,13 +46,17 @@ pub enum Target {
     Place(String),
     /// A folder or subfolder, by path.
     Folder(String),
-    /// A timeline bucket, by index.
-    Bucket(usize),
+    /// A moment on the timeline, by its time (seconds since 1970): the
+    /// bucket that holds it, so a selection keeps its meaning while the
+    /// timeline slides on.
+    Bucket(u64),
     /// An open port, by key.
     Port(String),
-    /// A finished scan, by index in the timeline.
-    Scan(usize),
+    /// A finished scan, by when it ran (seconds since 1970).
+    Scan(u64),
     Signatures,
+    /// One remote address of a place, by address.
+    Address(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +99,8 @@ pub struct App {
     /// Colours for programs and folders, from the theme.
     pub cats: RefCell<theme::Categories>,
     /// The program picked in the legend: its arcs and its part of the
-    /// timeline stay, the rest dims.
+    /// timeline stay, the rest dims. Let go when the program leaves the
+    /// legend, and on Esc.
     pub hl: RefCell<Option<String>>,
     /// When each place's arc started drawing in.
     arcs: RefCell<HashMap<String, i64>>,
@@ -109,6 +114,27 @@ pub struct App {
     notice: RefCell<Option<Notice>>,
     /// The overview's "Folders (n)" list is open.
     folders_open: Cell<bool>,
+    /// The overview's "Places (n)" list is open.
+    places_open: Cell<bool>,
+    /// A model is being read off the main thread; another is wanted after it.
+    reloading: Cell<bool>,
+    reload_again: Cell<bool>,
+    /// Each read of the model is numbered; an older one never replaces a newer.
+    reload_seq: Cell<u64>,
+    applied_seq: Cell<u64>,
+    /// What the drawings' labels were last sized for (see `after_change`).
+    layout_key: RefCell<String>,
+    /// A scan was running at the last model: its end gets a notice.
+    scan_was_running: Cell<bool>,
+    /// The user stopped the scan (its end says so, not "finished").
+    scan_stopped: Cell<bool>,
+    /// The scan action failed with this sentence.
+    scan_error: RefCell<Option<String>>,
+    /// The Omarchy font and Hyprland's rounding, read off the main thread.
+    look: RefCell<(Option<String>, Option<u32>)>,
+    /// Keyboard focus is on a control in the inspector (Tab got there):
+    /// Enter and Space then press that control.
+    in_panel: Cell<bool>,
     /// Folders added in this run that no scan has looked at yet.
     unscanned: RefCell<std::collections::HashSet<String>>,
     ticking: Cell<bool>,
@@ -147,6 +173,12 @@ struct Widgets {
     review_label: gtk::Label,
     scan_label: gtk::Label,
     scan_btn: gtk::Button,
+    /// A thin bar along the Scan button's foot while a scan runs.
+    scan_bar: gtk::ProgressBar,
+    /// Under the disc: the folder and file being scanned, one line.
+    scan_where: gtk::Label,
+    /// Beside it, while the slow scanner does the work.
+    scan_slow: gtk::Label,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
     /// The attention list as part of the page, when everything is stacked.
@@ -158,6 +190,10 @@ struct Widgets {
     files_summary: fit::Facts,
     time_summary: fit::Facts,
     unplaced: gtk::FlowBox,
+    /// What `unplaced` shows now.
+    unplaced_key: RefCell<String>,
+    /// DB-IP's credit, shown while located places are.
+    credit: gtk::Label,
     canvases: Vec<Canvas>,
     inspector: inspector::Inspector,
     keys: gtk::Box,
@@ -245,6 +281,7 @@ impl App {
         let t = attention::canonical(&self.model.borrow(), t);
         let same = self.sel.borrow().as_ref() == Some(&t);
         self.picked_at.set(now_us());
+        self.in_panel.set(false);
         self.focus.replace(Some(t.clone()));
         self.focus_visible.set(false);
         // Picking something else leaves a review.
@@ -474,10 +511,15 @@ impl App {
             v.extend(f.children.iter().map(|c| Target::Folder(c.path.clone())));
         }
         if let Some(i) = timeline::peak(&m.timeline.connections) {
-            v.push(Target::Bucket(i));
+            v.push(Target::Bucket(timeline::bucket_time(&m.timeline, m.now, i)));
         }
         v.extend(attention::port_groups(&m).iter().map(|g| g.target()));
-        v.extend((0..m.timeline.scans.len()).map(Target::Scan));
+        v.extend(
+            m.timeline
+                .scans
+                .iter()
+                .map(|s| Target::Scan(timeline::scan_time(m.now, s))),
+        );
         if !m.timeline.signature_updates.is_empty() {
             v.push(Target::Signatures);
         }
@@ -489,12 +531,29 @@ impl App {
         let m = self.model.borrow();
         let mut d = inspector::describe(&m, t);
         // A bar names its programs.
-        if let Target::Bucket(i) = t {
-            for (p, n) in timeline::split(&m.timeline, *i) {
+        if let Target::Bucket(at) = t
+            && let Some(i) = timeline::bucket_at(&m.timeline, m.now, *at)
+        {
+            for (p, n) in timeline::split(&m.timeline, i) {
                 d.push_str(&format!("\n{p}  {n}"));
             }
         }
         d
+    }
+
+    /// The target for timeline bucket `i`: the selected, focused or hovered
+    /// moment when it falls in that bucket (it keeps its own time while the
+    /// buckets slide), else the bucket's middle.
+    pub fn bucket_target(&self, i: usize) -> Target {
+        let m = self.model.borrow();
+        for t in [&self.sel, &self.focus, &self.hover] {
+            if let Some(Target::Bucket(at)) = t.borrow().as_ref()
+                && timeline::bucket_at(&m.timeline, m.now, *at) == Some(i)
+            {
+                return Target::Bucket(*at);
+            }
+        }
+        Target::Bucket(timeline::bucket_time(&m.timeline, m.now, i))
     }
 
     // ------------------------------------------------------------ actions
@@ -517,8 +576,11 @@ impl App {
                 let result = gio::spawn_blocking(move || perform(action))
                     .await
                     .unwrap_or_else(|_| Err("Foil could not do that.".into()));
-                if let (Some(done), Some(app)) = (done, weak.upgrade()) {
-                    done(&app, result);
+                if let Some(app) = weak.upgrade() {
+                    match done {
+                        Some(done) => done(&app, result),
+                        None => app.failed(result),
+                    }
                 }
             }
         });
@@ -526,6 +588,35 @@ impl App {
 
     pub fn act(&self, action: Action) {
         self.act_then(action, None);
+    }
+
+    /// What every action without its own handler does with its answer: a
+    /// refusal or failure is shown, in the warning tone.
+    fn failed(&self, r: Result<Option<String>, String>) {
+        if let Err(e) = r {
+            self.fail(e);
+        }
+    }
+
+    /// Say what went wrong where the eye is: on the settings sheet when it
+    /// is open, else in the inspector.
+    fn fail(&self, e: String) {
+        if self.prefs_open() {
+            if let Some(w) = self.w.borrow().as_ref() {
+                w.prefs.say(&e);
+            }
+            return;
+        }
+        self.tell(e, Tone::Warn, None);
+    }
+
+    /// Put `text` on the clipboard and say so.
+    pub fn copy(&self, text: &str) {
+        let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
+            return;
+        };
+        window.clipboard().set_text(text);
+        self.tell(format!("Copied {}", text::quote(text)), Tone::Plain, None);
     }
 
     /// Carry out an action; `done` gets the data layer's answer.
@@ -551,7 +642,7 @@ impl App {
                     s
                 }
             };
-            if matches!(action, Action::Scan(_)) {
+            if matches!(action, Action::Scan(_) | Action::ScanEverything(_)) {
                 self.sweep.set(0.0);
                 demo::run_scan(self.self_weak());
             }
@@ -559,8 +650,9 @@ impl App {
                 demo::stream_answer(self.self_weak(), s);
             }
             self.after_change();
-            if let Some(done) = done {
-                done(self, result);
+            match done {
+                Some(done) => done(self, result),
+                None => self.failed(result),
             }
             return;
         }
@@ -586,17 +678,32 @@ impl App {
                 });
             }
             // These must not wait behind anything: a scan runs for minutes.
-            Action::Scan(_) | Action::StopScan | Action::CancelExplain => {
+            Action::Scan(_)
+            | Action::ScanEverything(_)
+            | Action::StopScan
+            | Action::CancelExplain => {
                 if matches!(action, Action::CancelExplain) {
                     self.model.borrow_mut().agent = AgentState::Idle;
                     self.render();
                 }
+                let scan = matches!(action, Action::Scan(_) | Action::ScanEverything(_));
                 let weak = self.self_weak();
                 glib::spawn_future_local(async move {
-                    let _ = gio::spawn_blocking(move || perform(action)).await;
-                    if let Some(app) = weak.upgrade() {
-                        app.reload();
+                    let result = gio::spawn_blocking(move || perform(action))
+                        .await
+                        .unwrap_or_else(|_| Err("Foil could not do that.".into()));
+                    let Some(app) = weak.upgrade() else { return };
+                    match (done, result) {
+                        (Some(done), r) => done(&app, r),
+                        // A scan that failed says why at its end (`after_change`
+                        // may already have said it finished: this replaces it).
+                        (None, Err(e)) if scan => {
+                            app.scan_error.replace(Some(e.clone()));
+                            app.tell(format!("The scan did not finish: {e}"), Tone::Warn, None);
+                        }
+                        (None, r) => app.failed(r),
                     }
+                    app.reload();
                 });
             }
             // One at a time, in order: two choices made in quick succession
@@ -726,12 +833,12 @@ impl App {
 
     /// The program legend: a square and a name per program with a colour.
     fn legend(&self, w: &Widgets, m: &Model) {
-        let items: Vec<(String, Rgb)> = m
-            .programs
-            .iter()
-            .filter(|p| p.connections > 0 && p.slot.is_some())
-            .take(theme::CAT_SLOTS)
-            .map(|p| (p.name.clone(), self.program_colour(m, &p.name)))
+        let items: Vec<(String, Rgb)> = legend_names(m)
+            .into_iter()
+            .map(|name| {
+                let c = self.program_colour(m, &name);
+                (name, c)
+            })
             .collect();
         let hl = self.hl.borrow().clone();
         let key = format!(
@@ -766,6 +873,11 @@ impl App {
                 glib::markup_escape_text(&name)
             ));
             b.set_child(Some(&l));
+            b.update_property(&[gtk::accessible::Property::Label(&if on {
+                format!("{name}, shown alone; show every program again")
+            } else {
+                format!("Show only {name}")
+            })]);
             b.set_tooltip_text(Some(&if on {
                 "Show every program again".to_string()
             } else {
@@ -884,56 +996,145 @@ impl App {
         gtk::FileLauncher::new(Some(&file)).launch(Some(&w.window), gio::Cancellable::NONE, |_| {});
     }
 
-    /// The model changed: keep the selection if its thing still exists.
+    /// The model changed: keep the selection if its thing still exists,
+    /// let go of a picked program that left the legend, drop review items
+    /// that went, and say when a scan ended.
     fn after_change(&self) {
-        let targets = self.targets();
-        let gone = |t: &Option<Target>| t.as_ref().is_some_and(|t| !targets.contains(t));
-        if gone(&self.sel.borrow()) {
+        let exists = |t: &Option<Target>| {
+            t.as_ref()
+                .is_none_or(|t| inspector::detail(&self.model.borrow(), t).is_some())
+        };
+        if !exists(&self.sel.borrow()) {
             self.sel.replace(None);
         }
-        if gone(&self.focus.borrow()) {
+        if !exists(&self.focus.borrow()) {
             self.focus.replace(None);
         }
-        // How many labels there are decides how tall the drawings are.
-        if let Some(w) = self.w.borrow().as_ref() {
-            for c in &w.canvases {
-                c.queue_resize();
+        {
+            let m = self.model.borrow();
+            let hl = self.hl.borrow().clone();
+            if hl.is_some_and(|h| !legend_names(&m).contains(&h)) {
+                self.hl.replace(None);
+            }
+        }
+        // A review goes on with what is still there.
+        let next = {
+            let now = attention::items(&self.model.borrow());
+            let mut tr = self.triage.borrow_mut();
+            match tr.as_mut() {
+                Some(t) => t.prune(&now).then(|| t.current().map(|i| i.target())),
+                None => None,
+            }
+        };
+        if let Some(next) = next {
+            self.sel.replace(next);
+        }
+        self.scan_ended();
+        // How many labels there are decides how tall the drawings are:
+        // measure again only when that changed.
+        let key = layout_key(&self.model.borrow());
+        if *self.layout_key.borrow() != key {
+            self.layout_key.replace(key);
+            if let Some(w) = self.w.borrow().as_ref() {
+                for c in &w.canvases {
+                    c.queue_resize();
+                }
             }
         }
         self.render();
         self.kick();
     }
 
-    /// Re-read the live model off the main thread.
+    /// A scan that was running has ended: say how it went, once.
+    fn scan_ended(&self) {
+        let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
+        let was = self.scan_was_running.replace(running);
+        if running && !was {
+            self.scan_error.replace(None);
+        }
+        if !was || running {
+            return;
+        }
+        // Added folders have now been looked at.
+        self.unscanned.borrow_mut().clear();
+        let text = if self.scan_stopped.replace(false) {
+            "Scan stopped. What was checked so far stays checked.".to_string()
+        } else if let Some(e) = self.scan_error.borrow().clone() {
+            format!("The scan did not finish: {e}")
+        } else {
+            text::scan_summary(&self.model.borrow())
+        };
+        let bad = self.scan_error.borrow().is_some()
+            || !disc::open_threats(&self.model.borrow()).is_empty();
+        self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
+    }
+
+    /// Re-read the live model off the main thread. One read at a time; a
+    /// request during one is done right after it, and a result older than
+    /// the one shown is dropped.
     fn reload(&self) {
         if self.demo {
             return;
         }
+        if self.reloading.replace(true) {
+            self.reload_again.set(true);
+            return;
+        }
+        let seq = self.reload_seq.get() + 1;
+        self.reload_seq.set(seq);
         let weak = self.self_weak();
         glib::spawn_future_local(async move {
-            let Ok(m) = gio::spawn_blocking(model::live).await else {
-                return;
-            };
+            let read = gio::spawn_blocking(model::live).await;
             let Some(app) = weak.upgrade() else { return };
-            if *app.model.borrow() != m {
-                // A scan finished: added folders have now been looked at.
-                let was = matches!(app.model.borrow().scan, ScanState::Running { .. });
-                if was && matches!(m.scan, ScanState::Done { .. }) {
-                    app.unscanned.borrow_mut().clear();
+            app.reloading.set(false);
+            if let Ok(m) = read
+                && seq > app.applied_seq.get()
+            {
+                app.applied_seq.set(seq);
+                if *app.model.borrow() != m {
+                    app.model.replace(m);
+                    app.after_change();
                 }
-                app.model.replace(m);
-                app.after_change();
+            }
+            if app.reload_again.replace(false) {
+                app.reload();
             }
         });
     }
 
     fn scan_toggle(&self) {
         let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
-        self.act(if running {
-            Action::StopScan
+        if running {
+            self.scan_stopped.set(true);
+            self.act(Action::StopScan);
         } else {
-            Action::Scan(Vec::new())
-        });
+            self.act(Action::Scan(Vec::new()));
+        }
+    }
+
+    /// q: quit, but ask first while a scan runs.
+    fn quit(&self) {
+        let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
+        if running && self.asked.borrow().is_none() {
+            self.ask_own(inspector::Ask::Quit);
+            return;
+        }
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.window.close();
+        }
+    }
+
+    /// Ctrl+C: the main value of what is shown (an address, a path, a
+    /// port), or the verdict on the overview. Nothing when text is selected:
+    /// then the selection is copied as usual.
+    fn copy_main(&self) {
+        let value = match self.page() {
+            Page::Detail(d) => d.main_copy(),
+            Page::Overview(_) => Some(self.model.borrow().verdict.text.clone()),
+        };
+        if let Some(v) = value {
+            self.copy(&v);
+        }
     }
 
     /// Enter: open the focused thing, or run the shown Enter action.
@@ -972,6 +1173,23 @@ impl App {
         }
     }
 
+    /// Mark as expected or flag again outside a review, and say so with an
+    /// Undo.
+    fn expect_with_undo(&self, keys: Vec<String>, on: bool) {
+        let name = attention::group_of(&self.model.borrow(), &keys[0])
+            .map_or_else(|| "this port".to_string(), |g| g.label());
+        self.set_expected(&keys, on);
+        self.tell(
+            if on {
+                format!("Marked {name} as expected. Foil no longer counts it.")
+            } else {
+                format!("Flagged {name} again. Foil counts it in the verdict.")
+            },
+            Tone::Plain,
+            Some(Cmd::Expect(keys, !on)),
+        );
+    }
+
     /// What the inspector shows now.
     fn page(&self) -> Page {
         let m = self.model.borrow();
@@ -994,19 +1212,24 @@ impl App {
                     && d.text.starts_with("Nothing found")
                 {
                     d.text = "Added after the last scan. Foil checks it on the next scan.".into();
-                    for (k, v) in d.facts.iter_mut() {
-                        if k == "Last scan" {
-                            *v = "not yet".into();
+                    for f in d.facts.iter_mut() {
+                        if f.key == "Last scan" {
+                            f.value = "not yet".into();
                         }
                     }
                 }
                 Page::Detail(d)
             }
-            None => Page::Overview(inspector::overview(
-                &m,
-                self.expected_open.get(),
-                self.folders_open.get(),
-            )),
+            None => Page::Overview(inspector::overview(&m, self.folds())),
+        }
+    }
+
+    /// The overview's folds as they are now.
+    fn folds(&self) -> inspector::Folds {
+        inspector::Folds {
+            expected: self.expected_open.get(),
+            folders: self.folders_open.get(),
+            places: self.places_open.get(),
         }
     }
 
@@ -1032,10 +1255,23 @@ impl App {
             .as_ref()
             .is_some_and(|t| t.current().is_some());
         match cmd {
-            Cmd::Do(Action::Quarantine { path }) if reviewing => {
-                self.act(Action::Quarantine { path: path.clone() });
-                self.decide(Decision::Quarantined(path));
+            Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
+                self.ask_own(inspector::Ask::Quarantine { path });
             }
+            Cmd::Copy(text) => self.copy(&text),
+            Cmd::Show(t) => {
+                self.picked_at.set(now_us());
+                self.select(Some(t));
+            }
+            Cmd::TogglePlaces => {
+                self.places_open.set(!self.places_open.get());
+                self.render();
+            }
+            Cmd::OpenPlaces => {
+                self.places_open.set(true);
+                self.open_overview();
+            }
+            Cmd::Reveal(p) => self.reveal_file(&p),
             Cmd::Do(Action::ResetFolders) => {
                 self.act_then(
                     Action::ResetFolders,
@@ -1047,9 +1283,11 @@ impl App {
             }
             Cmd::Do(a) => self.act(a),
             Cmd::Expect(keys, on) => {
-                self.set_expected(&keys, on);
                 if reviewing && on {
+                    self.set_expected(&keys, on);
                     self.decide(Decision::Expected(keys));
+                } else {
+                    self.expect_with_undo(keys, on);
                 }
             }
             Cmd::Skip => {
@@ -1080,7 +1318,7 @@ impl App {
             Cmd::Keep(keep) => {
                 let act = match self.asked.borrow().as_ref() {
                     Some(inspector::Asked {
-                        act: crate::protect::Act::Block { targets, .. },
+                        act: inspector::Ask::Protect(crate::protect::Act::Block { targets, .. }),
                         busy: false,
                         ..
                     }) => crate::protect::Act::Block {
@@ -1109,13 +1347,46 @@ impl App {
             let Some(app) = weak.upgrade() else { return };
             app.notice.replace(None);
             app.asked.replace(Some(inspector::Asked {
-                act,
+                act: inspector::Ask::Protect(act),
                 confirm,
                 busy: false,
             }));
             app.drawer.set(true);
             app.render();
         });
+    }
+
+    /// Ask before one of the window's own actions (quarantine, quit): the
+    /// same page as a firewall change, worded by the window itself.
+    fn ask_own(&self, act: inspector::Ask) {
+        if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        let confirm = match &act {
+            inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
+            inspector::Ask::Quit => Ok(inspector::quit_confirm()),
+            inspector::Ask::Protect(_) => return,
+        };
+        self.notice.replace(None);
+        self.asked.replace(Some(inspector::Asked {
+            act,
+            confirm,
+            busy: false,
+        }));
+        self.drawer.set(true);
+        self.render();
+    }
+
+    /// Show a file selected in its folder, in the file manager.
+    fn reveal_file(&self, path: &str) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        let file = gio::File::for_path(path);
+        gtk::FileLauncher::new(Some(&file)).open_containing_folder(
+            Some(&w.window),
+            gio::Cancellable::NONE,
+            |_| {},
+        );
     }
 
     /// The user said yes on the confirmation page.
@@ -1131,6 +1402,54 @@ impl App {
             }
         };
         self.render();
+        let act = match act {
+            inspector::Ask::Protect(act) => act,
+            inspector::Ask::Quit => {
+                self.asked.replace(None);
+                self.scan_stopped.set(true);
+                self.act(Action::StopScan);
+                if let Some(w) = self.w.borrow().as_ref() {
+                    w.window.close();
+                }
+                return;
+            }
+            inspector::Ask::Quarantine { path } => {
+                let reviewing = self
+                    .triage
+                    .borrow()
+                    .as_ref()
+                    .and_then(|t| t.current())
+                    .is_some_and(
+                        |i| matches!(i, attention::Item::Threat { path: p, .. } if *p == path),
+                    );
+                let name = text::quote(path.rsplit('/').next().unwrap_or(&path));
+                self.act_then(
+                    Action::Quarantine { path: path.clone() },
+                    Some(Box::new(move |app: &App, r| {
+                        app.asked.replace(None);
+                        match r {
+                            // The notice has room for an Undo once Foil can
+                            // put a file back (`Cmd::Restore`, next round).
+                            Ok(_) => {
+                                if reviewing {
+                                    app.decide(Decision::Quarantined(path.clone()));
+                                }
+                                app.tell(
+                                    format!(
+                                        "Moved {name} to quarantine, {}. It can be put back from there.",
+                                        inspector::quarantine_dir()
+                                    ),
+                                    Tone::Plain,
+                                    None,
+                                );
+                            }
+                            Err(e) => app.tell(e, Tone::Warn, None),
+                        }
+                    })),
+                );
+                return;
+            }
+        };
         let done = crate::protect::done(&act);
         let undo = crate::protect::undo(&act).map(Cmd::Ask);
         self.act_then(
@@ -1201,6 +1520,15 @@ impl App {
             self.render();
             return;
         }
+        // An address goes back to its place.
+        let parent = match self.page() {
+            Page::Detail(d) if self.triage.borrow().is_none() => d.parent.map(|p| p.1),
+            _ => None,
+        };
+        if let Some(p) = parent {
+            self.select(Some(p));
+            return;
+        }
         if self.triage.replace(None).is_none() {
             self.select(None);
         } else {
@@ -1244,11 +1572,85 @@ impl App {
         self.render();
     }
 
+    /// Tab: through the drawn things (places, folders, moments), then
+    /// through the side panel's buttons, then round again.
+    fn tab(&self, back: bool) {
+        let Some(panel) = self.panel_root() else {
+            self.cycle(back);
+            return;
+        };
+        let window = self.w.borrow().as_ref().map(|w| w.window.clone());
+        let dir = if back {
+            gtk::DirectionType::TabBackward
+        } else {
+            gtk::DirectionType::TabForward
+        };
+        let enter = |from_start: bool| {
+            if let Some(win) = &window {
+                if from_start {
+                    gtk::prelude::GtkWindowExt::set_focus(win, None::<&gtk::Widget>);
+                }
+                if panel.child_focus(dir) {
+                    win.set_focus_visible(true);
+                    self.in_panel.set(true);
+                    self.focus.replace(None);
+                    self.render();
+                    return true;
+                }
+            }
+            false
+        };
+        if self.in_panel.get() {
+            // On through the panel; past its last button, back to the drawings.
+            let inside = window
+                .as_ref()
+                .and_then(gtk::prelude::GtkWindowExt::focus)
+                .is_some_and(|f| f.is_ancestor(&panel));
+            if inside && enter(false) {
+                return;
+            }
+            self.in_panel.set(false);
+            if let Some(win) = &window {
+                gtk::prelude::GtkWindowExt::set_focus(win, None::<&gtk::Widget>);
+            }
+            self.focus.replace(None);
+            self.cycle(back);
+            return;
+        }
+        let all = self.targets();
+        let cur = self.focus.borrow().clone();
+        let i = cur.and_then(|c| all.iter().position(|t| *t == c));
+        let past_end = match (i, back) {
+            (Some(i), false) => i + 1 == all.len(),
+            (Some(0), true) => true,
+            (None, _) => all.is_empty(),
+            _ => false,
+        };
+        if past_end && enter(true) {
+            return;
+        }
+        self.cycle(back);
+    }
+
+    /// The side panel in use: the inspector column, the sliding one when
+    /// it is open, or the attention list on the page when stacked.
+    fn panel_root(&self) -> Option<gtk::Widget> {
+        let w = self.w.borrow();
+        let w = w.as_ref()?;
+        let stacked = w.mode.get().is_some_and(|m| m.stacked());
+        Some(if stacked && !w.drawer.reveals_child() {
+            w.list.root.clone().upcast()
+        } else {
+            w.inspector.root.clone().upcast()
+        })
+    }
+
     fn cycle(&self, back: bool) {
         let all = self.targets();
         if all.is_empty() {
             return;
         }
+        self.in_panel.set(false);
         let cur = self.focus.borrow().clone();
         let i = cur.and_then(|c| all.iter().position(|t| *t == c));
         let n = all.len();
@@ -1258,9 +1660,106 @@ impl App {
             (Some(i), false) => (i + 1) % n,
             (Some(i), true) => (i + n - 1) % n,
         };
-        self.focus.replace(Some(all[next].clone()));
+        let t = all[next].clone();
+        self.focus.replace(Some(t.clone()));
         self.focus_visible.set(true);
         self.render();
+        // The drawings have no widgets per thing: their focused thing is
+        // named on the drawing and said aloud.
+        if let Some(c) = self.canvas_of(&t) {
+            let what = self.describe(&t);
+            let what = what.lines().next().unwrap_or_default().to_string();
+            c.update_property(&[gtk::accessible::Property::Description(&what)]);
+            c.announce(&what, gtk::AccessibleAnnouncementPriority::Medium);
+        }
+    }
+
+    /// The drawing a thing is on.
+    fn canvas_of(&self, t: &Target) -> Option<Canvas> {
+        let w = self.w.borrow();
+        let w = w.as_ref()?;
+        Some(match t {
+            Target::Place(_) | Target::Address(_) => w.canvases[0].clone(),
+            Target::Folder(_) => w.canvases[1].clone(),
+            _ => w.canvases[2].clone(),
+        })
+    }
+
+    /// The secondary-click menu for `t`, at (x, y) of `w`.
+    pub fn menu_at(&self, w: &gtk::Widget, x: f64, y: f64, t: &Target) {
+        let entries = inspector::menu(&self.model.borrow(), t);
+        self.popup(w, x, y, entries);
+    }
+
+    /// Menu key: the menu of the thing with the focus ring, on its drawing.
+    fn menu_for_focus(&self) {
+        let Some(t) = self
+            .focus
+            .borrow()
+            .clone()
+            .or_else(|| self.sel.borrow().clone())
+        else {
+            return;
+        };
+        let Some(c) = self.canvas_of(&t) else { return };
+        let (x, y) = c
+            .spot_of(&t)
+            .unwrap_or((c.width() as f64 / 2.0, c.height() as f64 / 2.0));
+        self.menu_at(c.upcast_ref(), x, y, &t);
+    }
+
+    /// A small menu of rows at (x, y) of `w`.
+    fn popup(&self, w: &gtk::Widget, x: f64, y: f64, entries: Vec<(String, Cmd)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let pop = gtk::Popover::new();
+        pop.add_css_class("foil-menu");
+        pop.set_has_arrow(false);
+        pop.set_position(gtk::PositionType::Bottom);
+        pop.set_halign(gtk::Align::Start);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for (text, cmd) in entries {
+            let b = gtk::Button::new();
+            b.add_css_class("foil-row");
+            let l = label(&text, &[]);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.set_max_width_chars(40);
+            b.set_child(Some(&l));
+            let weak = self.self_weak();
+            let p = pop.clone();
+            b.connect_clicked(move |_| {
+                p.popdown();
+                let (weak, cmd) = (weak.clone(), cmd.clone());
+                glib::idle_add_local_once(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.run(cmd);
+                    }
+                });
+            });
+            list.append(&b);
+        }
+        pop.set_child(Some(&list));
+        pop.set_parent(w);
+        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    }
+
+    /// Ctrl+R, F5: read the network and the firewall again now.
+    fn refresh(&self) {
+        self.act_then(
+            Action::Refresh,
+            Some(Box::new(|app: &App, r| {
+                if let Err(e) = r {
+                    app.fail(e);
+                }
+                app.reload();
+            })),
+        );
     }
 
     // ------------------------------------------------------------ rendering
@@ -1279,6 +1778,19 @@ impl App {
         };
         w.mark.set_label(glyph);
         w.mark.set_css_classes(&["foil-mark", class]);
+        w.mark
+            .update_property(&[gtk::accessible::Property::Label(&format!(
+                "Verdict, {}: {}",
+                match m.verdict.level {
+                    Level::Ok => "protected",
+                    Level::Warn => "worth a look",
+                    Level::Bad => "action needed",
+                },
+                m.verdict.text
+            ))]);
+        // The credit is shown where located places are, and only then.
+        w.credit
+            .set_visible(m.geo_db && m.places.iter().any(|p| p.at.is_some()));
         let pieces = attention::verdict(&m);
         let markup = verdict_markup(&pieces);
         if w.verdict.label() != markup {
@@ -1293,9 +1805,22 @@ impl App {
         w.review.set_visible(n > 0);
         w.review_label.set_label(&format!("Review {n} ›"));
         let running = matches!(m.scan, ScanState::Running { .. });
-        w.scan_label
-            .set_label(if running { "Stop" } else { "Scan now" });
+        w.scan_label.set_label(&text::scan_button(&m));
         w.scan_btn.set_tooltip_text(Some(&text::scan_tip(&m)));
+        let fraction = m.scan_progress.fraction().or(match &m.scan {
+            ScanState::Running { fraction, .. } => fraction.map(f64::from),
+            _ => None,
+        });
+        w.scan_bar.set_visible(running && fraction.is_some());
+        w.scan_bar.set_fraction(fraction.unwrap_or(0.0));
+        let here = text::scan_where(&m);
+        if w.scan_where.label() != here {
+            w.scan_where.set_label(&here);
+            w.scan_where
+                .set_tooltip_text((!here.is_empty()).then_some(here.as_str()));
+        }
+        w.scan_slow
+            .set_visible(running && m.scan_progress.scanner == crate::model::ScannerKind::Fallback);
 
         w.net_summary.set_label(&text::net_summary(&m));
         w.files_summary.set_label(&text::files_summary(&m));
@@ -1304,29 +1829,60 @@ impl App {
             l.set_tooltip_text(Some(&l.label()));
         }
 
-        // Places that cannot be put on the map are listed under the globe.
-        while let Some(c) = w.unplaced.first_child() {
-            w.unplaced.remove(&c);
-        }
+        // Places that cannot be put on the map are listed under the globe;
+        // rebuilt only when they or the selection changed.
         let unplaced: Vec<_> = m.places.iter().filter(|p| p.at.is_none()).collect();
-        w.unplaced.set_visible(!unplaced.is_empty());
-        if !unplaced.is_empty() {
-            let note = gtk::Label::new(Some("Not on the map"));
-            note.add_css_class("foil-muted");
-            w.unplaced.append(&note);
-            for p in unplaced {
-                let t = Target::Place(p.label.clone());
-                let b = inspector::button(&format!("{} · {}", p.label, p.connections), None);
-                if self.is_sel(&t) || self.is_focus(&t) {
-                    b.add_css_class("focused");
-                }
-                let weak = self.self_weak();
-                b.connect_clicked(move |_| {
-                    if let Some(app) = weak.upgrade() {
-                        app.pick(t.clone());
+        let key = format!(
+            "{:?}|{}",
+            unplaced
+                .iter()
+                .map(|p| (&p.label, p.connections))
+                .collect::<Vec<_>>(),
+            unplaced
+                .iter()
+                .map(|p| {
+                    let t = Target::Place(p.label.clone());
+                    if self.is_sel(&t) || self.is_focus(&t) {
+                        '1'
+                    } else {
+                        '0'
                     }
-                });
-                w.unplaced.append(&b);
+                })
+                .collect::<String>()
+        );
+        if *w.unplaced_key.borrow() != key {
+            w.unplaced_key.replace(key);
+            while let Some(c) = w.unplaced.first_child() {
+                w.unplaced.remove(&c);
+            }
+            w.unplaced.set_visible(!unplaced.is_empty());
+            if !unplaced.is_empty() {
+                let note = gtk::Label::new(Some(if m.geo_db {
+                    "Not on the map"
+                } else {
+                    // HOOK(next round): a one-click download of the city
+                    // database goes here, beside these words.
+                    "Not on the map: places need the free city database"
+                }));
+                note.add_css_class("foil-muted");
+                note.set_wrap(true);
+                w.unplaced.append(&note);
+                for p in unplaced {
+                    let t = Target::Place(p.label.clone());
+                    let b = inspector::button(&format!("{} · {}", p.label, p.connections), None);
+                    if self.is_sel(&t) || self.is_focus(&t) {
+                        b.add_css_class("focused");
+                    }
+                    let weak = self.self_weak();
+                    let tt = t.clone();
+                    b.connect_clicked(move |_| {
+                        if let Some(app) = weak.upgrade() {
+                            app.pick(tt.clone());
+                        }
+                    });
+                    on_menu(&b, t);
+                    w.unplaced.append(&b);
+                }
             }
         }
         drop(m);
@@ -1355,11 +1911,7 @@ impl App {
         let stacked = w.mode.get().is_some_and(|m| m.stacked());
         if stacked {
             let m = self.model.borrow();
-            let ov = Page::Overview(inspector::overview(
-                &m,
-                self.expected_open.get(),
-                self.folders_open.get(),
-            ));
+            let ov = Page::Overview(inspector::overview(&m, self.folds()));
             let on_overview = matches!(page_now, Page::Overview(_));
             let extra = Extra {
                 opinion: self.opinion_for(&m, &Subject::Overview),
@@ -1391,23 +1943,44 @@ impl App {
             &w.drawer,
             stacked && self.drawer.get() && !matches!(page_now, Page::Overview(_)),
         );
+        // Redraw only; a drawing measures itself again when its labels
+        // need another height (`Canvas::snapshot`, `after_change`).
         for c in &w.canvases {
-            c.queue_resize();
             c.queue_draw();
         }
     }
 
+    /// The theme's colours at once; the Omarchy font and Hyprland's
+    /// rounding come from programs, so they are read off the main thread
+    /// (each with a time limit) and applied when they are in.
     fn apply_theme(&self) {
+        self.style();
+        let weak = self.self_weak();
+        glib::spawn_future_local(async move {
+            let Ok(look) = gio::spawn_blocking(|| (omarchy_font(), hypr_rounding())).await else {
+                return;
+            };
+            let Some(app) = weak.upgrade() else { return };
+            if *app.look.borrow() != look {
+                app.look.replace(look);
+                app.style();
+            }
+        });
+    }
+
+    /// Restyle from the active theme and the font and rounding last read.
+    fn style(&self) {
         let (palette, _) = theme::load_active();
         self.tones.set(Tones::from_palette(&palette));
         self.cats
             .replace(theme::Categories::new(&palette, &self.tones.get()));
+        let (font, rounding) = self.look.borrow().clone();
         if let Some(w) = self.w.borrow().as_ref() {
-            let mut css =
-                palette.to_css(theme::omarchy_font().as_deref(), gtk::minor_version() >= 16);
-            if let Some(r) = hypr_rounding() {
+            let mut css = palette.to_css(font.as_deref(), gtk::minor_version() >= 16);
+            if let Some(r) = rounding {
                 css.push_str(&format!("window.foil-window {{ border-radius: {r}px; }}\n"));
             }
+            css.push_str(EXTRA_CSS);
             w.css.load_from_string(&css);
         }
         adw::StyleManager::default().set_color_scheme(if palette.dark {
@@ -1455,10 +2028,18 @@ impl App {
         }
         if narrow {
             w.top_bar.append(&w.tools);
-            // Under the verdict's words; at the smallest size from the edge,
+            // Under the verdict's words (past the icon and the mark, as wide
+            // as their font makes them); at the smallest size from the edge,
             // so the row never needs more than the window has.
+            let indent = {
+                let icon = w.top.first_child();
+                let width = |x: Option<gtk::Widget>| {
+                    x.map_or(0, |x| x.measure(gtk::Orientation::Horizontal, -1).1)
+                };
+                width(icon) + width(Some(w.mark.clone().upcast())) + 2 * w.top.spacing()
+            };
             w.tools
-                .set_margin_start(if mode == Mode::Tiny { 0 } else { 61 });
+                .set_margin_start(if mode == Mode::Tiny { 0 } else { indent });
         } else {
             w.top.append(&w.tools);
             w.tools.set_margin_start(0);
@@ -1545,15 +2126,118 @@ fn perform(action: Action) -> Result<Option<String>, String> {
     model::perform(action)
 }
 
-/// Hyprland's window rounding, so Foil's corners match it.
-fn hypr_rounding() -> Option<u32> {
-    let out = std::process::Command::new("hyprctl")
-        .args(["getoption", "decoration:rounding", "-j"])
-        .output()
+/// A program's output, if it finishes within `limit`; it is killed if not.
+/// Blocking: call it off the main thread.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let end = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = Vec::new();
+                child.stdout.take()?.read_to_end(&mut out).ok()?;
+                return status.success().then_some(out);
+            }
+            Ok(None) if std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// How long a helper program (hyprctl, omarchy-font-current) may take.
+const HELPER_LIMIT: Duration = Duration::from_millis(1500);
+
+/// Hyprland's window rounding, so Foil's corners match it. Blocking.
+fn hypr_rounding() -> Option<u32> {
+    let out = output_within(
+        "hyprctl",
+        &["getoption", "decoration:rounding", "-j"],
+        HELPER_LIMIT,
+    )?;
+    let v: serde_json::Value = serde_json::from_slice(&out).ok()?;
     v.get("int")?.as_u64().map(|r| r.min(24) as u32)
 }
+
+/// The Omarchy font in use, when it is a name Foil may put in its style.
+/// Blocking.
+fn omarchy_font() -> Option<String> {
+    let out = output_within("omarchy-font-current", &[], HELPER_LIMIT)?;
+    let name = String::from_utf8_lossy(&out).trim().to_string();
+    theme::is_safe_font_name(&name).then_some(name)
+}
+
+/// Put `text` on the clipboard and say so (for widgets without the app).
+pub fn copy(text: &str) {
+    if let Some(app) = SELF.with(|s| s.borrow().upgrade()) {
+        app.copy(text);
+    }
+}
+
+/// A secondary click (or a long press) on `w` opens the menu for `t`.
+pub fn on_menu(w: &impl IsA<gtk::Widget>, t: Target) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    let weak = w.as_ref().downgrade();
+    click.connect_pressed(move |g, _, x, y| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        if let (Some(w), Some(app)) = (weak.upgrade(), SELF.with(|s| s.borrow().upgrade())) {
+            app.menu_at(&w, x, y, &t);
+        }
+    });
+    w.as_ref().add_controller(click);
+}
+
+/// The programs the legend shows: connected now, with a colour of their own.
+fn legend_names(m: &Model) -> Vec<String> {
+    m.programs
+        .iter()
+        .filter(|p| p.connections > 0 && p.slot.is_some())
+        .take(theme::CAT_SLOTS)
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// What decides the drawings' heights: how many labels each has.
+fn layout_key(m: &Model) -> String {
+    format!(
+        "{}/{}/{}/{}/{}",
+        m.places.len(),
+        m.places.iter().filter(|p| p.at.is_none()).count(),
+        m.folders
+            .iter()
+            .map(|f| 1 + f.children.len())
+            .sum::<usize>(),
+        attention::port_groups(m).len(),
+        m.timeline.programs.len(),
+    )
+}
+
+/// Rules for what this module adds to the window: Copy glyphs beside facts.
+const EXTRA_CSS: &str = "
+button.foil-b.pri progressbar.foil-scan-bar { margin: 0 -10px -5px -10px; }
+progressbar.foil-scan-bar > trough { min-height: 2px; background: transparent; border: none; }
+progressbar.foil-scan-bar > trough > progress { min-height: 2px; border-radius: 0; }
+button.foil-b.foil-square.foil-copy { min-width: 22px; min-height: 22px; }
+.foil-copy-gap { min-width: 22px; }
+.foil-fact { min-height: 22px; }
+.foil-sheet-said { padding: 8px 24px 0 24px; }
+popover.foil-menu > contents { padding: 4px 0; min-width: 200px; }
+popover.foil-menu button.foil-row { min-height: 30px; border-bottom: none; padding: 0 12px; }
+.foil-empty { margin-top: 4px; }
+";
 
 // ---------------------------------------------------------------- building
 
@@ -1619,6 +2303,17 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         asked: RefCell::new(None),
         notice: RefCell::new(None),
         folders_open: Cell::new(false),
+        places_open: Cell::new(false),
+        reloading: Cell::new(false),
+        reload_again: Cell::new(false),
+        reload_seq: Cell::new(0),
+        applied_seq: Cell::new(0),
+        layout_key: RefCell::new(String::new()),
+        scan_was_running: Cell::new(false),
+        scan_stopped: Cell::new(false),
+        scan_error: RefCell::new(None),
+        look: RefCell::new((None, None)),
+        in_panel: Cell::new(false),
         unscanned: RefCell::new(Default::default()),
         ticking: Cell::new(false),
         anim_until: Cell::new(0),
@@ -1696,7 +2391,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let weak = Rc::downgrade(&app);
     verdict.connect_activate_link(move |_, uri| {
         if let Some(app) = weak.upgrade() {
-            match parse_target(uri) {
+            let t = parse_target(uri, &app.model.borrow());
+            match t {
                 Some(t) => {
                     app.triage.replace(None);
                     app.picked_at.set(now_us());
@@ -1719,6 +2415,26 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         }
     });
     verdict.add_controller(click);
+    let menu = gtk::GestureClick::new();
+    menu.set_button(gtk::gdk::BUTTON_SECONDARY);
+    let weak = Rc::downgrade(&app);
+    let vl = verdict.clone();
+    menu.connect_pressed(move |g, _, x, y| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        if let Some(app) = weak.upgrade() {
+            let text = app.model.borrow().verdict.text.clone();
+            app.popup(
+                vl.upcast_ref(),
+                x,
+                y,
+                vec![
+                    ("Copy verdict".into(), Cmd::Copy(text)),
+                    ("Show what needs attention".into(), Cmd::Back),
+                ],
+            );
+        }
+    });
+    verdict.add_controller(menu);
     top.append(&verdict);
     let review = gtk::Button::new();
     review.add_css_class("foil-b");
@@ -1740,9 +2456,20 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_btn.set_valign(gtk::Align::Center);
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let scan_label = gtk::Label::new(Some("Scan now"));
+    // As wide as "Stop · 99%" always, so the top bar never shifts.
+    scan_label.set_width_chars(10);
+    scan_label.set_xalign(0.0);
     inner.append(&scan_label);
     inner.append(&inspector::keycap("Space"));
-    scan_btn.set_child(Some(&inner));
+    let scan_over = gtk::Overlay::new();
+    scan_over.set_child(Some(&inner));
+    let scan_bar = gtk::ProgressBar::new();
+    scan_bar.add_css_class("foil-scan-bar");
+    scan_bar.set_valign(gtk::Align::End);
+    scan_bar.set_visible(false);
+    scan_bar.set_can_target(false);
+    scan_over.add_overlay(&scan_bar);
+    scan_btn.set_child(Some(&scan_over));
     scan_btn.set_cursor_from_name(Some("pointer"));
     tools.append(&scan_btn);
     let help = glyph::button(Glyph::Help, "Keys and help", Some("?"));
@@ -1786,10 +2513,15 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     unplaced.set_max_children_per_line(12);
     unplaced.set_homogeneous(false);
     net_panel.append(&unplaced);
-    // DB-IP's CC BY 4.0 licence asks for this credit wherever places are shown.
-    let credit = label("Locations: DB-IP.com", &["foil-muted", "foil-small"]);
+    // DB-IP's CC BY 4.0 licence asks for this credit wherever places are
+    // shown; a click opens their site in the browser.
+    let credit = label("", &["foil-muted", "foil-small"]);
+    credit.set_markup("Locations: <a href=\"https://db-ip.com\">DB-IP.com</a>");
+    credit.set_tooltip_text(Some("Opens db-ip.com in your browser"));
     credit.set_xalign(1.0);
+    credit.set_halign(gtk::Align::End);
     credit.set_margin_top(6);
+    credit.set_visible(false);
     net_panel.append(&credit);
 
     let files_panel = panel(&["rule-left"]);
@@ -1830,6 +2562,23 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     });
     disc.add_controller(drop);
     files_panel.append(&disc);
+    // Where the scan is, on one line that never grows: long paths lose
+    // their middle. Empty (but there) when no scan runs.
+    let where_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let scan_where = label("", &["foil-muted", "foil-small"]);
+    scan_where.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    scan_where.set_width_chars(1);
+    scan_where.set_hexpand(true);
+    scan_where.set_xalign(0.0);
+    scan_where.set_single_line_mode(true);
+    let scan_slow = label("slow scanner", &["foil-muted", "foil-small"]);
+    scan_slow.set_tooltip_text(Some(
+        "The ClamAV service is not running, so Foil scans with clamscan, which loads every signature first and checks files more slowly.",
+    ));
+    scan_slow.set_visible(false);
+    where_row.append(&scan_where);
+    where_row.append(&scan_slow);
+    files_panel.append(&where_row);
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.set_homogeneous(true);
@@ -1948,6 +2697,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         review_label,
         scan_label,
         scan_btn: scan_btn.clone(),
+        scan_bar,
+        scan_where,
+        scan_slow,
         drawer,
         drawer_box,
         list,
@@ -1957,6 +2709,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         files_summary,
         time_summary,
         unplaced,
+        unplaced_key: RefCell::new(String::new()),
+        credit,
         canvases: vec![globe, disc, tl],
         inspector,
         scroll: scroll.clone(),
@@ -2186,7 +2940,7 @@ fn window_shot(app: &App, path: &str) {
 }
 
 fn demo_step(app: &Rc<App>, step: &str) {
-    let parse = parse_target;
+    let parse = |s: &str| parse_target(s, &app.model.borrow());
     {
         match step {
             "a" => app.explain(),
@@ -2207,7 +2961,18 @@ fn demo_step(app: &Rc<App>, step: &str) {
             }
             "esc" => escape(app),
             "verdict" => app.open_overview(),
-            "tab" => app.cycle(false),
+            "tab" => app.tab(false),
+            "copy" => app.copy_main(),
+            "places" => app.run(Cmd::OpenPlaces),
+            "quit-ask" => app.quit(),
+            s if s.starts_with("menu:") => {
+                if let Some(t) = parse(&s[5..])
+                    && let Some(c) = app.canvas_of(&t)
+                {
+                    let (x, y) = c.spot_of(&t).unwrap_or((40.0, 40.0));
+                    app.menu_at(c.upcast_ref(), x, y, &t);
+                }
+            }
             "enter" => app.enter(),
             "space" => app.scan_toggle(),
             "?" => {
@@ -2285,6 +3050,221 @@ fn demo_step(app: &Rc<App>, step: &str) {
     }
 }
 
+/// What a key does. One table (`KEYS`) binds keys to these, and both the
+/// key handler and the `?` overlay read it, so the overlay is complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCmd {
+    Move,
+    Enter,
+    Escape,
+    Scan,
+    Review,
+    Expected,
+    Skip,
+    Undo,
+    Ask,
+    AskAll,
+    Open,
+    Block,
+    Close,
+    Stop,
+    Keep,
+    Yes,
+    No,
+    Copy,
+    Menu,
+    Home,
+    AddFolder,
+    Refresh,
+    Settings,
+    Help,
+    Quit,
+}
+
+/// One line of the key table: the keys (with Ctrl or not), how the
+/// overlay and the README write them, and what they do.
+struct Binding {
+    cmd: KeyCmd,
+    keys: &'static [(gtk::gdk::Key, bool)],
+    shown: &'static str,
+    what: &'static str,
+}
+
+const KEYS: &[Binding] = {
+    use gtk::gdk::Key as K;
+    &[
+        Binding {
+            cmd: KeyCmd::Move,
+            keys: &[
+                (K::Tab, false),
+                (K::KP_Tab, false),
+                (K::ISO_Left_Tab, false),
+            ],
+            shown: "Tab  Shift+Tab",
+            what: "move between things, then through the side panel's buttons",
+        },
+        Binding {
+            cmd: KeyCmd::Enter,
+            keys: &[
+                (K::Return, false),
+                (K::KP_Enter, false),
+                (K::ISO_Enter, false),
+            ],
+            shown: "Enter",
+            what: "open, or do the first action",
+        },
+        Binding {
+            cmd: KeyCmd::Escape,
+            keys: &[(K::Escape, false)],
+            shown: "Esc",
+            what: "back, or close the side panel; also shows every program again",
+        },
+        Binding {
+            cmd: KeyCmd::Scan,
+            keys: &[(K::space, false), (K::s, true), (K::S, true)],
+            shown: "Space  Ctrl+S",
+            what: "scan now, or stop the scan",
+        },
+        Binding {
+            cmd: KeyCmd::Review,
+            keys: &[(K::r, false), (K::R, false)],
+            shown: "r",
+            what: "review what needs attention, one by one",
+        },
+        Binding {
+            cmd: KeyCmd::Expected,
+            keys: &[(K::e, false), (K::E, false)],
+            shown: "e",
+            what: "mark a port as expected, or flag it again",
+        },
+        Binding {
+            cmd: KeyCmd::Skip,
+            keys: &[(K::Right, false), (K::KP_Right, false)],
+            shown: "→",
+            what: "skip, during a review",
+        },
+        Binding {
+            cmd: KeyCmd::Undo,
+            keys: &[(K::u, false), (K::U, false)],
+            shown: "u",
+            what: "undo the last change, or the last decision of a review",
+        },
+        Binding {
+            cmd: KeyCmd::Ask,
+            keys: &[(K::a, false), (K::A, false)],
+            shown: "a",
+            what: "ask for a second opinion on what is shown",
+        },
+        Binding {
+            cmd: KeyCmd::AskAll,
+            keys: &[(K::e, true), (K::E, true)],
+            shown: "Ctrl+E",
+            what: "ask for a second opinion on everything",
+        },
+        Binding {
+            cmd: KeyCmd::Open,
+            keys: &[(K::o, false), (K::O, false)],
+            shown: "o",
+            what: "show the folder or program in the file manager",
+        },
+        Binding {
+            cmd: KeyCmd::Block,
+            keys: &[(K::b, false), (K::B, false)],
+            shown: "b",
+            what: "block an address or a place, or remove Foil's block",
+        },
+        Binding {
+            cmd: KeyCmd::Close,
+            keys: &[(K::c, false), (K::C, false)],
+            shown: "c",
+            what: "close a port to other computers",
+        },
+        Binding {
+            cmd: KeyCmd::Stop,
+            keys: &[(K::s, false), (K::S, false)],
+            shown: "s",
+            what: "stop the program shown",
+        },
+        Binding {
+            cmd: KeyCmd::Keep,
+            keys: &[(K::k, false), (K::K, false)],
+            shown: "k",
+            what: "keep a block until you remove it, or only until restart",
+        },
+        Binding {
+            cmd: KeyCmd::Yes,
+            keys: &[(K::y, false), (K::Y, false)],
+            shown: "y",
+            what: "yes, go ahead (when Foil asks first)",
+        },
+        Binding {
+            cmd: KeyCmd::No,
+            keys: &[(K::n, false), (K::N, false)],
+            shown: "n",
+            what: "no, leave everything as it is",
+        },
+        Binding {
+            cmd: KeyCmd::Copy,
+            keys: &[(K::c, true), (K::C, true)],
+            shown: "Ctrl+C",
+            what: "copy the address, path or port shown (the verdict on the overview)",
+        },
+        Binding {
+            cmd: KeyCmd::Menu,
+            keys: &[(K::Menu, false), (K::F10, false)],
+            shown: "Menu  Shift+F10",
+            what: "more for the thing with the focus ring: copy, block, stop…",
+        },
+        Binding {
+            cmd: KeyCmd::Home,
+            keys: &[(K::_0, false), (K::KP_0, false)],
+            shown: "0",
+            what: "globe back to its home view",
+        },
+        Binding {
+            cmd: KeyCmd::AddFolder,
+            keys: &[(K::f, false), (K::F, false)],
+            shown: "f",
+            what: "add a folder to scan",
+        },
+        Binding {
+            cmd: KeyCmd::Refresh,
+            keys: &[(K::r, true), (K::R, true), (K::F5, false)],
+            shown: "Ctrl+R  F5",
+            what: "look at the network and the firewall again now",
+        },
+        Binding {
+            cmd: KeyCmd::Settings,
+            keys: &[(K::comma, false)],
+            shown: ",",
+            what: "settings",
+        },
+        Binding {
+            cmd: KeyCmd::Help,
+            keys: &[(K::question, false)],
+            shown: "?",
+            what: "show or hide these keys",
+        },
+        Binding {
+            cmd: KeyCmd::Quit,
+            keys: &[(K::q, false), (K::Q, false), (K::q, true), (K::Q, true)],
+            shown: "q  Ctrl+Q",
+            what: "quit (asks first while a scan runs)",
+        },
+    ]
+};
+
+/// The command a key stands for, with or without Ctrl. Shift+F10 is the
+/// menu key; F10 alone is not bound.
+fn key_cmd(key: gtk::gdk::Key, ctrl: bool, shift: bool) -> Option<KeyCmd> {
+    if key == gtk::gdk::Key::F10 && !shift {
+        return None;
+    }
+    KEYS.iter()
+        .find(|b| b.keys.iter().any(|(k, c)| *k == key && *c == ctrl))
+        .map(|b| b.cmd)
+}
+
 fn keys_panel() -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
     b.add_css_class("foil-keys");
@@ -2295,29 +3275,23 @@ fn keys_panel() -> gtk::Box {
     let grid = gtk::Grid::new();
     grid.set_column_spacing(24);
     grid.set_row_spacing(4);
-    let keys = [
-        ("Tab  Shift+Tab", "move between things"),
-        ("Enter", "open, or do the first action"),
-        ("Esc", "back, or close the side panel"),
-        ("Space", "scan now, or stop the scan"),
-        ("r", "review what needs attention, one by one"),
-        ("e", "mark a port as expected, or flag it again"),
-        ("→", "skip, during a review"),
-        ("u", "undo the last decision of a review"),
-        ("a", "ask for a second opinion on the selection"),
-        ("0", "globe back to its home view"),
-        ("f", "add a folder to scan"),
-        (",", "settings"),
-        ("?", "show or hide these keys"),
-        ("q", "quit"),
-    ];
-    for (i, (k, what)) in keys.iter().enumerate() {
-        grid.attach(&label(k, &["foil-strong"]), 0, i as i32, 1, 1);
-        grid.attach(&label(what, &["foil-muted"]), 1, i as i32, 1, 1);
+    for (i, k) in KEYS.iter().enumerate() {
+        grid.attach(&label(k.shown, &["foil-strong"]), 0, i as i32, 1, 1);
+        let what = label(k.what, &["foil-muted"]);
+        what.set_wrap(true);
+        what.set_max_width_chars(48);
+        grid.attach(&what, 1, i as i32, 1, 1);
     }
-    b.append(&grid);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    scroll.set_propagate_natural_height(true);
+    scroll.set_propagate_natural_width(true);
+    scroll.set_max_content_height(640);
+    scroll.add_css_class("foil-page");
+    scroll.set_child(Some(&grid));
+    b.append(&scroll);
     let hint = label(
-        "Click a place on the globe, a slice of the disc or a moment on the timeline to see it in the side panel.",
+        "Click a place on the globe, a slice of the disc or a moment on the timeline to see it in the side panel. Right-click one for more.",
         &["foil-muted", "foil-small"],
     );
     hint.set_wrap(true);
@@ -2325,6 +3299,18 @@ fn keys_panel() -> gtk::Box {
     hint.set_margin_top(8);
     b.append(&hint);
     b
+}
+
+/// Keys go to a text field that has the focus, not to Foil's shortcuts.
+fn typing(window: &adw::ApplicationWindow) -> bool {
+    gtk::prelude::GtkWindowExt::focus(window).is_some_and(|f| f.is::<gtk::Editable>())
+}
+
+/// A label with selected text has the focus: Ctrl+C copies that.
+fn selecting(window: &adw::ApplicationWindow) -> bool {
+    gtk::prelude::GtkWindowExt::focus(window)
+        .and_then(|f| f.downcast::<gtk::Label>().ok())
+        .is_some_and(|l| l.selection_bounds().is_some())
 }
 
 fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -2354,47 +3340,69 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         if state.intersects(gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
         }
+        let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+        let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+        let cmd = key_cmd(key, ctrl, shift);
+        // Typing in a field: every key is the field's, Esc aside.
+        if typing(&win) && cmd != Some(KeyCmd::Escape) {
+            return glib::Propagation::Proceed;
+        }
         // The settings sheet has the keys while it is open: Tab, the arrows
         // and Space work its controls.
         if app.prefs_open() {
-            return match key {
-                Key::Escape | Key::comma => {
+            return match cmd {
+                Some(KeyCmd::Escape | KeyCmd::Settings) => {
                     app.close_prefs();
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
             };
         }
-        let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         let keys_open = app.w.borrow().as_ref().is_some_and(|w| w.keys.is_visible());
         let set_keys = |on: bool| {
             if let Some(w) = app.w.borrow().as_ref() {
                 w.keys.set_visible(on);
             }
         };
-        match key {
-            Key::q | Key::Q => win.close(),
-            Key::question => set_keys(!keys_open),
-            Key::comma => {
+        // On a button of the side panel that Tab reached, Enter and Space
+        // press that button.
+        if app.in_panel.get()
+            && (matches!(cmd, Some(KeyCmd::Enter)) || key == Key::space)
+            && gtk::prelude::GtkWindowExt::focus(&win).is_some_and(|f| f.is::<gtk::Button>())
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(cmd) = cmd else {
+            return glib::Propagation::Proceed;
+        };
+        match cmd {
+            KeyCmd::Quit => app.quit(),
+            KeyCmd::Help => set_keys(!keys_open),
+            KeyCmd::Settings => {
                 set_keys(false);
                 app.open_prefs();
             }
-            Key::Escape if keys_open => set_keys(false),
-            _ if ctrl => return glib::Propagation::Proceed,
-            Key::Tab | Key::KP_Tab => app.cycle(state.contains(gtk::gdk::ModifierType::SHIFT_MASK)),
-            Key::ISO_Left_Tab => app.cycle(true),
-            Key::Return | Key::KP_Enter | Key::ISO_Enter => app.enter(),
-            Key::Escape => escape(&app),
-            Key::space => app.scan_toggle(),
-            Key::a | Key::A => app.explain(),
-            Key::e | Key::E => {
+            KeyCmd::Escape if keys_open => set_keys(false),
+            KeyCmd::Move => {
+                let back = shift || key == Key::ISO_Left_Tab;
+                app.tab(back);
+            }
+            KeyCmd::Enter => app.enter(),
+            KeyCmd::Escape => {
+                app.in_panel.set(false);
+                escape(&app);
+            }
+            KeyCmd::Scan => app.scan_toggle(),
+            KeyCmd::Ask => app.explain(),
+            KeyCmd::AskAll => app.act(Action::Explain(Subject::Overview)),
+            KeyCmd::Expected => {
                 app.key_action("e");
             }
-            Key::r | Key::R => app.start_review(),
-            Key::Right | Key::KP_Right => {
+            KeyCmd::Review => app.start_review(),
+            KeyCmd::Skip => {
                 app.key_action("→");
             }
-            Key::u | Key::U => {
+            KeyCmd::Undo => {
                 let undo = app.notice.borrow().as_ref().and_then(|n| n.undo.clone());
                 match undo {
                     Some(cmd) => {
@@ -2408,34 +3416,41 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
                     }
                 }
             }
-            Key::f | Key::F => app.pick_folder(),
-            Key::_0 | Key::KP_0 => {
+            KeyCmd::AddFolder => app.pick_folder(),
+            KeyCmd::Home => {
                 app.globe_home.set(true);
                 app.kick();
             }
-            Key::o | Key::O => {
+            KeyCmd::Copy => {
+                if selecting(&win) {
+                    return glib::Propagation::Proceed;
+                }
+                app.copy_main();
+            }
+            KeyCmd::Menu => app.menu_for_focus(),
+            KeyCmd::Refresh => app.refresh(),
+            // Actions of the page shown, and its confirmation.
+            KeyCmd::Open => {
                 app.key_action("o");
             }
-            // Protective actions and their confirmation page.
-            Key::b | Key::B => {
+            KeyCmd::Block => {
                 app.key_action("b");
             }
-            Key::c | Key::C => {
+            KeyCmd::Close => {
                 app.key_action("c");
             }
-            Key::s | Key::S => {
+            KeyCmd::Stop => {
                 app.key_action("s");
             }
-            Key::k | Key::K => {
+            KeyCmd::Keep => {
                 app.key_action("k");
             }
-            Key::y | Key::Y => {
+            KeyCmd::Yes => {
                 app.key_action("y");
             }
-            Key::n | Key::N => {
+            KeyCmd::No => {
                 app.key_action("n");
             }
-            _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
     });
@@ -2472,31 +3487,51 @@ fn escape(app: &App) {
     } else if app.notice.borrow().is_some() {
         app.notice.replace(None);
         app.render();
-    } else if app.triage.borrow().is_some() {
+    } else if app.asked.borrow().is_some() || app.triage.borrow().is_some() {
         app.back();
     } else if app.sel.borrow().is_some() {
-        if app.sliding() {
+        let parent = matches!(app.page(), Page::Detail(d) if d.parent.is_some());
+        if parent {
+            app.back();
+        } else if app.sliding() {
             app.close_drawer();
         } else {
             app.select(None);
         }
     } else if app.sliding() && app.drawer.get() {
         app.close_drawer();
+    } else if app.hl.borrow().is_some() {
+        // Every program shows again.
+        app.hl.replace(None);
+        app.render();
+        app.queue_draw();
     } else {
         app.focus.replace(None);
         app.render();
     }
 }
 
-/// A target from a link or a check step: `port:<key>`, `folder:<path>`, …
-fn parse_target(s: &str) -> Option<Target> {
+/// A target from a link or a check step: `port:<key>`, `folder:<path>`,
+/// `address:<ip>`, `scan:<n>` / `bucket:<n>` (by index, for check steps),
+/// `scan-at:<time>` / `moment:<time>` (by time, as links write them).
+fn parse_target(s: &str, m: &Model) -> Option<Target> {
     let (kind, rest) = s.split_once(':').unwrap_or((s, ""));
     Some(match kind {
         "place" => Target::Place(rest.into()),
+        "address" => Target::Address(rest.into()),
         "port" => Target::Port(rest.into()),
         "folder" => Target::Folder(rest.into()),
-        "scan" => Target::Scan(rest.parse().ok()?),
-        "bucket" => Target::Bucket(rest.parse().ok()?),
+        "scan" => Target::Scan(timeline::scan_time(
+            m.now,
+            m.timeline.scans.get(rest.parse::<usize>().ok()?)?,
+        )),
+        "bucket" => Target::Bucket(timeline::bucket_time(
+            &m.timeline,
+            m.now,
+            rest.parse().ok()?,
+        )),
+        "scan-at" => Target::Scan(rest.parse().ok()?),
+        "moment" => Target::Bucket(rest.parse().ok()?),
         "sig" => Target::Signatures,
         _ => return None,
     })
@@ -2505,10 +3540,11 @@ fn parse_target(s: &str) -> Option<Target> {
 fn target_uri(t: &Target) -> String {
     match t {
         Target::Place(l) => format!("place:{l}"),
+        Target::Address(a) => format!("address:{a}"),
         Target::Port(k) => format!("port:{k}"),
         Target::Folder(p) => format!("folder:{p}"),
-        Target::Scan(i) => format!("scan:{i}"),
-        Target::Bucket(i) => format!("bucket:{i}"),
+        Target::Scan(at) => format!("scan-at:{at}"),
+        Target::Bucket(at) => format!("moment:{at}"),
         Target::Signatures => "sig".into(),
     }
 }
@@ -2727,5 +3763,102 @@ mod tests {
         gapp.run_with_args::<&str>(&[]);
         assert!(failures.borrow().is_empty(), "{:#?}", failures.borrow());
         assert!(checked.get() >= 21, "only {} checks ran", checked.get());
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use gtk::gdk::Key;
+
+    #[test]
+    fn each_key_does_one_thing_and_ctrl_makes_a_different_key() {
+        assert_eq!(key_cmd(Key::c, false, false), Some(KeyCmd::Close));
+        assert_eq!(key_cmd(Key::c, true, false), Some(KeyCmd::Copy));
+        assert_eq!(key_cmd(Key::s, false, false), Some(KeyCmd::Stop));
+        assert_eq!(key_cmd(Key::s, true, false), Some(KeyCmd::Scan));
+        assert_eq!(key_cmd(Key::r, true, false), Some(KeyCmd::Refresh));
+        assert_eq!(key_cmd(Key::F5, false, false), Some(KeyCmd::Refresh));
+        assert_eq!(key_cmd(Key::e, true, false), Some(KeyCmd::AskAll));
+        assert_eq!(key_cmd(Key::q, true, false), Some(KeyCmd::Quit));
+        assert_eq!(key_cmd(Key::F10, true, true), None);
+        assert_eq!(key_cmd(Key::F10, false, true), Some(KeyCmd::Menu));
+        assert_eq!(key_cmd(Key::F10, false, false), None);
+        assert_eq!(key_cmd(Key::x, false, false), None);
+        let mut seen = std::collections::HashSet::new();
+        for b in KEYS {
+            for k in b.keys {
+                assert!(seen.insert(*k), "{:?} is bound twice", k);
+            }
+        }
+    }
+
+    #[test]
+    fn the_readme_lists_every_key_the_window_knows() {
+        let readme = include_str!("../../README.md");
+        for b in KEYS {
+            let row = format!("| {} |", b.shown.replace("  ", ", "));
+            assert!(readme.contains(&row), "README misses {row}");
+        }
+    }
+
+    #[test]
+    fn a_helper_program_that_hangs_is_stopped_at_the_limit() {
+        let t = std::time::Instant::now();
+        assert_eq!(
+            output_within("sleep", &["5"], Duration::from_millis(200)),
+            None
+        );
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            output_within("echo", &["hi"], Duration::from_secs(2)).as_deref(),
+            Some(&b"hi\n"[..])
+        );
+        assert_eq!(output_within("false", &[], Duration::from_secs(2)), None);
+        assert_eq!(
+            output_within("no-such-program-foil", &[], HELPER_LIMIT),
+            None
+        );
+    }
+
+    #[test]
+    fn the_legend_names_only_connected_programs_with_a_colour() {
+        let mut m = demo::model("");
+        let names = legend_names(&m);
+        assert!(!names.is_empty());
+        assert!(names.len() <= theme::CAT_SLOTS);
+        let first = names[0].clone();
+        for p in &mut m.programs {
+            if p.name == first {
+                p.connections = 0;
+            }
+        }
+        // A highlighted program that left the legend is no longer kept.
+        assert!(!legend_names(&m).contains(&first));
+    }
+
+    #[test]
+    fn the_layout_is_measured_again_only_when_label_counts_change() {
+        let m = demo::model("");
+        let mut n = m.clone();
+        n.places[0].connections += 5;
+        n.verdict.text = "Something else".into();
+        assert_eq!(layout_key(&m), layout_key(&n));
+        n.places.pop();
+        assert_ne!(layout_key(&m), layout_key(&n));
+    }
+
+    #[test]
+    fn links_and_check_steps_name_moments_by_time_or_by_index() {
+        let m = demo::model("");
+        let at = timeline::bucket_time(&m.timeline, m.now, 212);
+        assert_eq!(parse_target("bucket:212", &m), Some(Target::Bucket(at)));
+        let t = Target::Bucket(at);
+        assert_eq!(parse_target(&target_uri(&t), &m), Some(t));
+        let t = Target::Address("2001:db8:4::1a".into());
+        assert_eq!(parse_target(&target_uri(&t), &m), Some(t));
+        let first = timeline::scan_time(m.now, &m.timeline.scans[0]);
+        assert_eq!(parse_target("scan:0", &m), Some(Target::Scan(first)));
+        assert_eq!(parse_target("scan:99", &m), None);
     }
 }

@@ -6,7 +6,7 @@
 #   bin/shots OUTDIR --icons
 #
 # States: overview, selected, review, opinion (a second opinion streaming
-# in; "claude" is the old name), scan, threat, settings (the settings sheet
+# in; "claude" is the old name), scan (scan-folder: one folder picked during it), threat, settings (the settings sheet
 # open), protect / confirm / changes (a port's protective rows, the page
 # that asks before a block, the overview listing what Foil changed; not
 # in the default set), agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
@@ -106,8 +106,13 @@ steps_for() {
     agents) echo "$settle;prefs;prefs-agents;wait:600;window:$png;quit" ;;
     agent-off) echo "$settle;agent:off;r;wait:900;window:$png;quit" ;;
     agent-terminal) echo "$settle;agent:omarchy;r;wait:600;a;wait:1500;window:$png;quit" ;;
-    # Stop the scan again before quitting.
-    scan) echo "$settle;space;wait:1800;window:$png;space;wait:500;quit" ;;
+    # The demo's scan stands a third of the way through a big folder; a
+    # live one is started, and stopped again before quitting.
+    scan)
+      if [[ $live == 1 ]]; then echo "$settle;space;wait:1800;window:$png;space;wait:500;quit"
+      else echo "$settle;window:$png;quit"; fi ;;
+    # A folder picked during that scan: its own progress.
+    scan-folder) echo "$settle;folder:/home/demo/Documents;wait:900;window:$png;quit" ;;
     settings) echo "$settle;prefs;wait:600;window:$png;quit" ;;
     opacity) echo "$settle;opacity:85;prefs;wait:600;window:$png;quit" ;;
     translucent) echo "$settle;opacity:80;wait:600;window:$png;quit" ;;
@@ -173,7 +178,8 @@ for w in $widths; do
     for attempt in 1 2; do
       rm -rf "$tmp/cfg" "$tmp/state"; mkdir -p "$tmp/cfg" "$tmp/state"
       demo=1
-      [[ $state == threat ]] && demo=threat
+      [[ $state == threat || $state == scan ]] && demo=$state
+      [[ $state == scan-folder ]] && demo=scan
       (
         [[ $live == 1 ]] && unset FOIL_DEMO || export FOIL_DEMO=$demo
         [[ -n $cell_theme ]] && export FOIL_THEME_DIR=$cell_theme
