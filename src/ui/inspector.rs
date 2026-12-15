@@ -682,17 +682,46 @@ fn block_rows(m: &Model, addresses: &[String], facts: &mut Vec<Fact>) -> Vec<Act
 }
 
 /// Rows for stopping the user's own programs, the first on the key `s`.
-fn stop_rows(programs: &[String]) -> Vec<Act> {
+/// With the processes known (`pids`), exactly those are stopped; otherwise
+/// the program's processes that hold a network socket.
+fn stop_rows(programs: &[(String, Vec<u32>)]) -> Vec<Act> {
     programs
         .iter()
-        .filter(|p| p.as_str() != "system" && !p.is_empty())
+        .filter(|(p, _)| p.as_str() != "system" && !p.is_empty())
         .take(3)
         .enumerate()
-        .map(|(i, p)| Act {
+        .map(|(i, (p, pids))| Act {
             label: format!("Stop {p}…"),
             key: if i == 0 { "s" } else { "" },
             tone: Tone::Plain,
-            cmd: Cmd::Ask(Act_::StopProgram { name: p.clone() }),
+            cmd: Cmd::Ask(if pids.is_empty() {
+                Act_::StopProgram { name: p.clone() }
+            } else {
+                Act_::Stop {
+                    name: p.clone(),
+                    pids: pids.clone(),
+                }
+            }),
+        })
+        .collect()
+}
+
+/// Each program with its processes among `peers`, in the order of `names`.
+fn with_pids<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    peers: &[&crate::model::Peer],
+) -> Vec<(String, Vec<u32>)> {
+    names
+        .into_iter()
+        .map(|name| {
+            let mut pids: Vec<u32> = peers
+                .iter()
+                .filter(|x| x.program == *name)
+                .filter_map(|x| x.pid)
+                .collect();
+            pids.sort_unstable();
+            pids.dedup();
+            (name.clone(), pids)
         })
         .collect()
 }
@@ -1029,7 +1058,7 @@ fn address_page(m: &Model, address: &str) -> Option<Detail> {
         })
         .collect();
     let mut actions = block_rows(m, &[address.to_string()], &mut facts);
-    actions.extend(stop_rows(&names));
+    actions.extend(stop_rows(&with_pids(&names, &peers)));
     actions.push(explain(Subject::Address {
         address: address.to_string(),
     }));
@@ -1097,7 +1126,10 @@ fn place_page(m: &Model, label: &str) -> Option<Detail> {
         })
         .collect();
     let mut actions = block_rows(m, &p.addresses, &mut facts);
-    actions.extend(stop_rows(&p.programs));
+    actions.extend(stop_rows(&with_pids(
+        &p.programs,
+        &p.peers.iter().collect::<Vec<_>>(),
+    )));
     actions.push(explain(Subject::Place {
         label: p.label.clone(),
     }));
@@ -1164,7 +1196,13 @@ fn port_page(m: &Model, key: &str) -> Option<Detail> {
             _ => {}
         }
     }
-    protect.extend(stop_rows(std::slice::from_ref(&g.program)));
+    let listeners: Vec<u32> = m
+        .open_ports
+        .iter()
+        .filter(|p| g.keys.contains(&p.key))
+        .filter_map(|p| p.pid)
+        .collect();
+    protect.extend(stop_rows(&[(g.program.clone(), listeners)]));
     // The listener behind the group: the first of its keys Foil knows.
     let open = m
         .open_ports
@@ -2925,7 +2963,10 @@ mod tests {
         let asks = asks(&d);
         assert!(matches!(&asks[0], (l, Act_::Block { keep: false, targets })
             if l.starts_with("Close this port") && !targets.is_empty()));
-        assert!(matches!(&asks[1], (_, Act_::StopProgram { name }) if *name == p.program));
+        assert!(matches!(
+            &asks[1],
+            (_, Act_::StopProgram { name } | Act_::Stop { name, .. }) if *name == p.program
+        ));
         // Nothing protective runs straight from a row: every one asks first.
         assert!(
             !d.actions
