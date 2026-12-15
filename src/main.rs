@@ -163,8 +163,11 @@ fn geoip_cli() -> std::process::ExitCode {
 
 fn scan_cli(args: &[String]) -> std::process::ExitCode {
     use std::io::{IsTerminal, Write};
-    let full = args.iter().any(|a| a == "--full");
-    let paths: Vec<&String> = args.iter().filter(|a| *a != "--full").collect();
+    // The same action as the window's "Scan now" / "Scan everything again".
+    let action = model::Action::scan_from_args(args);
+    let Some((paths, full)) = action.scan_request() else {
+        unreachable!("always a scan")
+    };
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let targets: Vec<std::path::PathBuf> = if paths.is_empty() {
         // The same folders as "Scan now" in the window.

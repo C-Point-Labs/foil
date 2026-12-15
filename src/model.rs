@@ -417,6 +417,29 @@ pub enum Action {
     Protect(crate::protect::Act),
 }
 
+impl Action {
+    /// `foil --scan [--full] [PATH…]` as the window's action: `--full` is
+    /// "Scan everything again".
+    pub fn scan_from_args(args: &[String]) -> Action {
+        let paths = args.iter().filter(|a| *a != "--full").cloned().collect();
+        if args.iter().any(|a| a == "--full") {
+            Action::ScanEverything(paths)
+        } else {
+            Action::Scan(paths)
+        }
+    }
+
+    /// For a scan: its paths (empty: the folder list) and whether it checks
+    /// every file again, ignoring the record of unchanged ones.
+    pub fn scan_request(&self) -> Option<(&[String], bool)> {
+        match self {
+            Action::Scan(p) => Some((p, false)),
+            Action::ScanEverything(p) => Some((p, true)),
+            _ => None,
+        }
+    }
+}
+
 /// What a question to Claude is about. Only names and numbers leave the machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Subject {
@@ -856,6 +879,17 @@ pub fn program_totals(places: &[Place], also: &[String]) -> Vec<ProgramTotal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_full_is_the_windows_scan_everything_again() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = Action::scan_from_args(&args(&["--full", "/x"]));
+        assert_eq!(a, Action::ScanEverything(args(&["/x"])));
+        assert_eq!(a.scan_request(), Some((&args(&["/x"])[..], true)));
+        let a = Action::scan_from_args(&[]);
+        assert_eq!(a.scan_request(), Some((&[][..], false)));
+        assert_eq!(Action::StopScan.scan_request(), None);
+    }
 
     #[test]
     fn foil_demo_means_the_same_to_the_window_and_to_a_confirmation() {

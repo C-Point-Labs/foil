@@ -369,6 +369,8 @@ pub struct Overview {
     pub expanded: bool,
     /// The scanned folders, under a collapsed "Folders (n)".
     pub folders: Vec<Row>,
+    /// What the last scan left out or could not read, under the folders.
+    pub scan_notes: Vec<String>,
     pub folders_open: bool,
     /// Every place connected to now, under a collapsed "Places (n)".
     pub places: Vec<Row>,
@@ -383,14 +385,21 @@ pub struct Overview {
     pub changes: Vec<Fixed>,
 }
 
-/// Scan every folder and check every file, also those unchanged since the
-/// last scan: the secondary scan, for when the last result is in doubt.
-pub fn scan_everything() -> Act {
+/// Check every file again, also those unchanged since they were last found
+/// clean: the secondary scan, for when the last result is in doubt. Every
+/// folder, or only `folder`.
+pub fn scan_everything(folder: Option<&str>) -> Act {
     Act {
-        label: "Scan everything again".into(),
+        label: match folder {
+            None => "Scan everything again",
+            Some(_) => "Scan every file here again",
+        }
+        .into(),
         key: "",
         tone: Tone::Plain,
-        cmd: Cmd::Do(Action::ScanEverything(Vec::new())),
+        cmd: Cmd::Do(Action::ScanEverything(
+            folder.map(str::to_string).into_iter().collect(),
+        )),
     }
 }
 
@@ -605,6 +614,11 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         expected,
         expanded: folds.expected,
         folders,
+        scan_notes: if matches!(m.scan, ScanState::Running { .. }) {
+            Vec::new()
+        } else {
+            m.scan_warnings.sentences()
+        },
         folders_open: folds.folders,
         places,
         places_open: folds.places,
@@ -1315,6 +1329,24 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
         )),
         None => facts.push(fact("Last scan", last_scan)),
     }
+    // What the last scan could not do here.
+    let w = &m.scan_warnings;
+    if w.missing.contains(&f.path) {
+        facts.push(fact("Left out", "the folder did not exist then"));
+    }
+    let unread: Vec<&String> = w
+        .unreadable
+        .iter()
+        .filter(|p| std::path::Path::new(p).starts_with(&f.path))
+        .collect();
+    match unread.as_slice() {
+        [] => {}
+        [one] => facts.push(copyable("Could not be read", one.to_string())),
+        many => facts.push(fact(
+            "Could not be read",
+            format!("{} files, e.g. {}", many.len(), file_name(many[0])),
+        )),
+    }
     let mut sections = Vec::new();
     let (text, mut actions) = match threats.as_slice() {
         [] if !f.counted => (
@@ -1372,7 +1404,7 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
             tone: Tone::Plain,
             cmd: Cmd::Do(Action::Scan(vec![f.path.clone()])),
         });
-        actions.push(scan_everything());
+        actions.push(scan_everything(Some(&f.path)));
     }
     if f.label != "other" {
         actions.push(Act {
@@ -2671,8 +2703,16 @@ impl Inspector {
                     cmd: Cmd::PickFolder,
                 },
             ));
+            if !o.scan_notes.is_empty() {
+                let notes = para(&o.scan_notes.join(" "), &["foil-muted", "foil-small"]);
+                notes.set_margin_start(12);
+                notes.set_margin_end(12);
+                notes.set_margin_top(6);
+                notes.set_margin_bottom(6);
+                rows.append(&notes);
+            }
             if !o.scanning {
-                rows.append(&self.act_row(app, &scan_everything()));
+                rows.append(&self.act_row(app, &scan_everything(None)));
             }
             if o.customised {
                 rows.append(&self.act_row(
@@ -3223,9 +3263,17 @@ mod tests {
         assert!(d.facts.iter().any(|f| f.key == "Last scan"));
         let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
         assert!(labels.contains(&"Scan only this folder"));
-        assert!(labels.contains(&"Scan everything again"));
+        assert!(labels.contains(&"Scan every file here again"));
+        let here = d
+            .actions
+            .iter()
+            .find(|a| a.label == "Scan every file here again");
         assert_eq!(
-            scan_everything().cmd,
+            here.unwrap().cmd,
+            Cmd::Do(Action::ScanEverything(vec![m.folders[0].path.clone()]))
+        );
+        assert_eq!(
+            scan_everything(None).cmd,
             Cmd::Do(Action::ScanEverything(Vec::new()))
         );
         assert!(!overview(&m, Folds::default()).scanning);

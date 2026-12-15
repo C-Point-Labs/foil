@@ -112,6 +112,16 @@ impl Warnings {
                 files(self.too_large)
             ));
         }
+        match self.special {
+            0 => {}
+            1 => {
+                out.push("1 socket, pipe or device file skipped: it holds nothing to scan.".into())
+            }
+            n => out.push(format!(
+                "{} sockets, pipes or device files skipped: they hold nothing to scan.",
+                thousands(n)
+            )),
+        }
         match self.unreadable_count {
             0 => {}
             1 => out.push(format!(
@@ -1766,12 +1776,14 @@ mod tests {
             unreadable_count: 900,
             missing: vec!["~/Old".into(), "~/Gone".into()],
             unchanged: 10_900,
+            special: 2,
             ..Default::default()
         };
         let s = w.sentences();
         assert!(s[0].starts_with("10,900 files unchanged"), "{s:?}");
-        assert!(s[1].starts_with("900 files could not be read"));
-        assert!(s[2].contains("no longer exist"));
+        assert!(s[1].starts_with("2 sockets, pipes or device files skipped"));
+        assert!(s[2].starts_with("900 files could not be read"));
+        assert!(s[3].contains("no longer exist"));
         assert!(Warnings::default().is_empty());
         assert!(
             !Warnings {

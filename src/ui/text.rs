@@ -281,33 +281,13 @@ pub fn scan_summary(m: &Model) -> String {
             plural(n, "threat", "threats")
         ),
     };
-    // What was not checked, when there was any.
-    let p = &m.scan_progress;
-    let mut more = Vec::new();
-    if let Some(n) = p.unchanged_skipped.filter(|n| *n > 0) {
-        more.push(format!(
-            "{} skipped as unchanged since the last scan",
-            plural_n(n, "file", "files")
-        ));
+    // What it left out or could not read, in the scanner's own words.
+    let mut out = head;
+    for w in m.scan_warnings.sentences() {
+        out.push(' ');
+        out.push_str(&w);
     }
-    if let Some(n) = p.unreadable.filter(|n| *n > 0) {
-        more.push(format!(
-            "{} could not be read",
-            plural_n(n, "file", "files")
-        ));
-    }
-    if more.is_empty() {
-        head
-    } else {
-        let mut tail = more.join("; ");
-        tail[..1].make_ascii_uppercase();
-        format!("{head} {tail}.")
-    }
-}
-
-/// "1 file", "8,210 files".
-fn plural_n(n: u64, one: &str, many: &str) -> String {
-    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+    out
 }
 
 /// How long a scan still needs, roughly: "about 2 min left".
@@ -402,16 +382,19 @@ mod tests {
     #[test]
     fn the_end_of_a_scan_says_what_it_left_out() {
         let mut m = crate::model::demo();
-        m.scan_progress.unchanged_skipped = Some(8_210);
-        m.scan_progress.unreadable = Some(1);
         assert_eq!(
             scan_summary(&m),
-            "Scan finished: 11,641 files, nothing found. 8,210 files skipped as unchanged since the last scan; 1 file could not be read."
+            "Scan finished: 11,641 files, nothing found."
         );
-        m.scan_progress.unchanged_skipped = Some(0);
+        m.scan_warnings = crate::scan::Warnings {
+            unchanged: 8_210,
+            unreadable: vec!["/home/demo/Downloads/a.part".into()],
+            unreadable_count: 1,
+            ..Default::default()
+        };
         assert_eq!(
             scan_summary(&m),
-            "Scan finished: 11,641 files, nothing found. 1 file could not be read."
+            "Scan finished: 11,641 files, nothing found. 8,210 files unchanged since they were last found clean, so not scanned again. 1 file could not be read: /home/demo/Downloads/a.part. It may have been removed during the scan, still be downloading, or belong to another user."
         );
     }
 

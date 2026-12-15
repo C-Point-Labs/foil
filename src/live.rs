@@ -266,8 +266,10 @@ impl Live {
     /// Carry out an action, blocking. See `model::perform`.
     pub fn perform(&self, action: Action) -> Result<Option<String>, String> {
         let result = match action {
-            Action::Scan(paths) => self.scan(paths, false).map(|()| None),
-            Action::ScanEverything(paths) => self.scan(paths, true).map(|()| None),
+            Action::Scan(_) | Action::ScanEverything(_) => {
+                let (paths, full) = action.scan_request().expect("a scan");
+                self.scan(paths.to_vec(), full).map(|()| None)
+            }
             Action::StopScan => {
                 lock(&self.shared).stop.store(true, Ordering::Relaxed);
                 Ok(None)

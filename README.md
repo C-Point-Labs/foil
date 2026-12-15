@@ -107,7 +107,9 @@ From a terminal:
 
 ```sh
 foil --self-check        # what Foil sees, no window; exit 1 if not fully protected
-foil --scan [PATH...]    # scan and save the result for the dashboard; exit 1 if infected
+foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; exit 1 if infected
+                         # unchanged files found clean before are skipped; --full checks them again
+foil --geoip             # download or refresh the city database for the map
 foil --firewall          # what the firewall does with each open port, and what Foil changed in it
 foil --block [--keep] ADDRESS|PORT/PROTO...   # block an address or close a port; shows the rule, then asks for your password
 foil --unblock ADDRESS|PORT/PROTO... | --all  # remove blocks Foil added
@@ -168,5 +170,5 @@ Overrides for testing: `FOIL_DEMO=1` (the fixed design model), `FOIL_GEOIP`, `FO
 
 ## Data and attribution
 
-- IP geolocation by [DB-IP](https://db-ip.com), "IP to City Lite", licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded on request by `bin/install --geoip`, not included in Foil.
+- IP geolocation by [DB-IP](https://db-ip.com), "IP to City Lite", licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded on request (from the window, `foil --geoip` or `bin/install --geoip`), not included in Foil.
 - Coastlines from [Natural Earth](https://www.naturalearthdata.com) 1:110m land, public domain, simplified by `design/land.py`.
