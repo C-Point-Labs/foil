@@ -1,5 +1,6 @@
 //! The one-glance verdict shown at the top of the window.
 
+use crate::firewall::Status as Firewall;
 use crate::net::Snapshot;
 use crate::scan::{Engine, Outcome, ScanReport};
 use std::collections::BTreeSet;
@@ -88,6 +89,7 @@ pub fn evaluate(
     signature_age: Option<Duration>,
     scan: Option<&ScanReport>,
     net: &Snapshot,
+    firewall: Firewall,
     now: u64,
 ) -> Verdict {
     evaluate_with(
@@ -95,9 +97,33 @@ pub fn evaluate(
         signature_age,
         scan,
         net,
+        firewall,
         now,
         &crate::expected::load(),
     )
+}
+
+/// The firewall, as one check: without a working firewall Foil cannot say
+/// the computer is protected, whatever else is fine.
+pub fn firewall_check(fw: Firewall) -> Check {
+    match fw {
+        Firewall::On => Check {
+            level: Level::Ok,
+            text: "Firewall on".into(),
+        },
+        Firewall::Off => Check {
+            level: Level::Warn,
+            text: "The firewall is off".into(),
+        },
+        Firewall::Missing => Check {
+            level: Level::Warn,
+            text: "No firewall is installed, so nothing keeps other computers out".into(),
+        },
+        Firewall::Unreadable => Check {
+            level: Level::Warn,
+            text: "Foil cannot read the firewall's settings, so it cannot tell what gets in".into(),
+        },
+    }
 }
 
 /// Join names as "a", "a and b", "a, b and c", "a, b, c and 2 more".
@@ -146,6 +172,7 @@ pub fn evaluate_with(
     signature_age: Option<Duration>,
     scan: Option<&ScanReport>,
     net: &Snapshot,
+    firewall: Firewall,
     now: u64,
     expected: &BTreeSet<String>,
 ) -> Verdict {
@@ -243,8 +270,12 @@ pub fn evaluate_with(
             text: format!("{} is open to your network", port_name(s)),
         },
         many => {
-            let mut names: Vec<String> = many.iter().map(|s| short_name(s)).collect();
-            names.dedup();
+            let mut names: Vec<String> = Vec::new();
+            for name in many.iter().map(|s| short_name(s)) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
             Check {
                 level: Level::Warn,
                 text: format!(
@@ -255,6 +286,8 @@ pub fn evaluate_with(
             }
         }
     });
+
+    checks.push(firewall_check(firewall));
 
     let level = checks.iter().map(|c| c.level).max().unwrap_or(Level::Ok);
     let headline = match level {
@@ -308,6 +341,7 @@ mod tests {
             Some(HOUR),
             Some(&r),
             &Snapshot::default(),
+            Firewall::On,
             NOW,
         );
         assert_eq!(v.level, Level::Ok);
@@ -323,6 +357,7 @@ mod tests {
             Some(HOUR),
             Some(&r),
             &Snapshot::default(),
+            Firewall::On,
             NOW,
         );
         assert_eq!(v.level, Level::Bad);
@@ -338,6 +373,7 @@ mod tests {
             Some(HOUR),
             Some(&r),
             &Snapshot::default(),
+            Firewall::On,
             NOW,
         );
         assert_eq!(v.level, Level::Ok);
@@ -345,7 +381,7 @@ mod tests {
 
     #[test]
     fn missing_clamav_and_stale_things() {
-        let v = evaluate(None, None, None, &Snapshot::default(), NOW);
+        let v = evaluate(None, None, None, &Snapshot::default(), Firewall::On, NOW);
         assert_eq!(v.level, Level::Bad);
         let old = scan(Outcome::Clean, vec![], NOW - 10 * 86_400);
         let v = evaluate(
@@ -353,6 +389,7 @@ mod tests {
             Some(HOUR * 100),
             Some(&old),
             &Snapshot::default(),
+            Firewall::On,
             NOW,
         );
         assert_eq!(v.level, Level::Warn);
@@ -373,6 +410,7 @@ mod tests {
             process: Some(process.into()),
             pid: Some(1),
             shielded: false,
+            server: false,
         }
     }
 
@@ -388,7 +426,15 @@ mod tests {
         };
         let eval = |exp: &[&str]| {
             let exp = exp.iter().map(|s| s.to_string()).collect();
-            evaluate_with(Some(Engine::Daemon), Some(HOUR), Some(&r), &net, NOW, &exp)
+            evaluate_with(
+                Some(Engine::Daemon),
+                Some(HOUR),
+                Some(&r),
+                &net,
+                Firewall::On,
+                NOW,
+                &exp,
+            )
         };
         let v = eval(&[]);
         assert_eq!(v.level, Level::Warn);
@@ -404,6 +450,76 @@ mod tests {
         let v = eval(&["tcp/22/sshd", "tcp/3000/node", "tcp/5432/postgres"]);
         assert_eq!(v.level, Level::Ok);
         assert_eq!(v.sentence(), "Protected: nothing needs your attention");
+    }
+
+    #[test]
+    fn without_a_working_firewall_the_computer_is_never_called_protected() {
+        let r = scan(Outcome::Clean, vec![], NOW - 600);
+        let eval = |fw| {
+            evaluate_with(
+                Some(Engine::Daemon),
+                Some(HOUR),
+                Some(&r),
+                &Snapshot::default(),
+                fw,
+                NOW,
+                &BTreeSet::new(),
+            )
+        };
+        assert_eq!(eval(Firewall::On).headline, "Protected");
+        for (fw, says) in [
+            (Firewall::Off, "Worth a look: The firewall is off"),
+            (
+                Firewall::Missing,
+                "Worth a look: No firewall is installed, so nothing keeps other computers out",
+            ),
+            (
+                Firewall::Unreadable,
+                "Worth a look: Foil cannot read the firewall's settings, so it cannot tell what gets in",
+            ),
+        ] {
+            let v = eval(fw);
+            assert_eq!(v.level, Level::Warn, "{fw:?}");
+            assert_eq!(v.sentence(), says);
+        }
+        // A threat still outranks the firewall, and both are named.
+        let bad = scan(Outcome::Infected, vec![eicar(false)], NOW);
+        let v = evaluate_with(
+            Some(Engine::Daemon),
+            Some(HOUR),
+            Some(&bad),
+            &Snapshot::default(),
+            Firewall::Off,
+            NOW,
+            &BTreeSet::new(),
+        );
+        assert_eq!(v.level, Level::Bad);
+        assert!(v.checks.iter().any(|c| c.text == "The firewall is off"));
+    }
+
+    #[test]
+    fn one_program_on_several_ports_is_named_once() {
+        let r = scan(Outcome::Clean, vec![], NOW - 600);
+        let net = Snapshot {
+            sockets: vec![
+                listener(3000, "node"),
+                listener(4000, "python3"),
+                listener(5000, "node"),
+            ],
+        };
+        let v = evaluate_with(
+            Some(Engine::Daemon),
+            Some(HOUR),
+            Some(&r),
+            &net,
+            Firewall::On,
+            NOW,
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            v.sentence(),
+            "Worth a look: 3 ports are open to your network: node and python3"
+        );
     }
 
     #[test]
