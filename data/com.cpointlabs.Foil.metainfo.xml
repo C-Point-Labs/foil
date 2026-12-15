@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.cpointlabs.Foil</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Foil</name>
+  <summary>Security at a glance for your desktop</summary>
+  <description>
+    <p>
+      Foil shows in one window whether your computer is in good shape: a virus
+      scan of the folders where downloads and startup programs live, every
+      connection to the internet on a map, the ports other devices can reach,
+      and the firewall.
+    </p>
+    <ul>
+      <li>Scans with ClamAV and moves threats to a quarantine you can undo</li>
+      <li>Shows where connections go, looked up offline</li>
+      <li>Blocks an address or closes a port with one click</li>
+      <li>Asks an AI agent of your choice for a second opinion, sending only metadata</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.cpointlabs.Foil.desktop</launchable>
+  <url type="homepage">https://github.com/C-Point-Labs/foil</url>
+  <developer id="com.cpointlabs">
+    <name>C-Point Labs</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Security</category>
+  </categories>
+  <keywords>
+    <keyword>antivirus</keyword>
+    <keyword>clamav</keyword>
+    <keyword>firewall</keyword>
+    <keyword>network</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-15"/>
+  </releases>
+</component>

@@ -3,6 +3,11 @@
 //! An append-only JSON-lines file, `$XDG_STATE_HOME/foil/history.jsonl`
 //! (directory 0700, file 0600). Each line is one record; unreadable lines
 //! are dropped. Records older than the kept window are pruned when writing.
+//!
+//! Several Foil processes may share the file (the window and `foil --scan`).
+//! Every write holds `history.jsonl.lock` and first reads again what another
+//! process added, so a prune never drops someone else's records; `refresh`
+//! picks up their records for the timeline.
 
 use crate::model::{ScanEvent, Timeline};
 use serde::{Deserialize, Serialize};
@@ -62,6 +67,34 @@ impl Record {
 pub struct History {
     path: PathBuf,
     records: Vec<Record>,
+    /// The file as this instance last read or wrote it; a different stamp
+    /// means another process changed it.
+    seen: Option<Stamp>,
+}
+
+/// One state of the file: size, modification time, inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp(u64, i64, i64, u64);
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp(m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
+    }
+}
+
+/// The records in `text`, oldest first, and whether the text holds a torn
+/// or foreign line that the next append would corrupt.
+fn parse(text: &str) -> (Vec<Record>, bool) {
+    let mut records: Vec<Record> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    records.sort_by_key(Record::t);
+    let dirty =
+        text.lines().count() != records.len() || (!text.is_empty() && !text.ends_with('\n'));
+    (records, dirty)
 }
 
 pub fn default_path() -> PathBuf {
@@ -83,23 +116,60 @@ impl History {
     }
 
     pub fn open(path: PathBuf) -> History {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut records: Vec<Record> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        records.sort_by_key(Record::t);
-        let h = History { path, records };
-        // A torn or foreign line would corrupt the next append: rewrite clean.
-        if text.lines().count() != h.records.len() || (!text.is_empty() && !text.ends_with('\n')) {
-            let _ = h.rewrite();
+        let mut h = History {
+            path,
+            records: Vec::new(),
+            seen: None,
+        };
+        if h.read() {
+            // A torn or foreign line would corrupt the next append: rewrite
+            // clean, under the lock.
+            let _ = h.locked(|h| {
+                h.read();
+                h.rewrite()
+            });
         }
         h
+    }
+
+    /// Read the file into memory; true when it needs a clean rewrite.
+    fn read(&mut self) -> bool {
+        self.seen = Stamp::of(&self.path);
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let (records, dirty) = parse(&text);
+        self.records = records;
+        dirty
+    }
+
+    /// Take in what another Foil process wrote since this one last read or
+    /// wrote the file (a scan from `foil --scan`, say). One `stat` when
+    /// nothing changed.
+    pub fn refresh(&mut self) {
+        if Stamp::of(&self.path) != self.seen {
+            self.read();
+        }
+    }
+
+    /// Run `f` holding the file's lock, after reading what others wrote
+    /// since; a torn file is rewritten clean first.
+    fn locked<R>(
+        &mut self,
+        f: impl FnOnce(&mut History) -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
+        let path = self.path.clone();
+        create_dir(&path)?;
+        crate::expected::with_lock(&path, || {
+            if Stamp::of(&path) != self.seen && self.read() {
+                self.rewrite()?;
+            }
+            f(self)
+        })
     }
 
     /// Forget everything recorded.
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.records.clear();
+        self.seen = None;
         match std::fs::remove_file(&self.path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -114,28 +184,35 @@ impl History {
     fn append(&mut self, r: Record, now: u64) -> std::io::Result<()> {
         let mut line = serde_json::to_string(&r)?;
         line.push('\n');
-        self.records.push(r);
-        let cutoff = now.saturating_sub(WINDOW_SECS);
-        if self.records.first().is_some_and(|r| r.t() < cutoff) {
-            self.records.retain(|r| r.t() >= cutoff);
-            return self.rewrite();
-        }
-        create_dir(&self.path)?;
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&self.path)?
-            .write_all(line.as_bytes())
+        self.locked(|h| {
+            h.records.push(r);
+            h.records.sort_by_key(Record::t);
+            let cutoff = now.saturating_sub(WINDOW_SECS);
+            if h.records.first().is_some_and(|r| r.t() < cutoff) {
+                h.records.retain(|r| r.t() >= cutoff);
+                return h.rewrite();
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&h.path)?
+                .write_all(line.as_bytes())?;
+            h.seen = Stamp::of(&h.path);
+            Ok(())
+        })
     }
 
-    fn rewrite(&self) -> std::io::Result<()> {
+    /// Write every record afresh. Call with the lock held.
+    fn rewrite(&mut self) -> std::io::Result<()> {
         let mut text = String::new();
         for r in &self.records {
             text.push_str(&serde_json::to_string(r)?);
             text.push('\n');
         }
-        crate::expected::write_private(&self.path, text.as_bytes())
+        crate::expected::write_private(&self.path, text.as_bytes())?;
+        self.seen = Stamp::of(&self.path);
+        Ok(())
     }
 
     /// Record the connection count, at most once a minute.
@@ -223,6 +300,15 @@ impl History {
             },
             now,
         )
+    }
+
+    /// Record a finished scan; a failed or stopped one is not recorded.
+    pub fn record_report(&mut self, r: &crate::scan::ScanReport) -> std::io::Result<()> {
+        if r.outcome == crate::scan::Outcome::Failed {
+            return Ok(());
+        }
+        let files = r.folders.iter().map(|f| f.files).sum();
+        self.record_scan(r.time, files, r.duration_ms, r.findings.len())
     }
 
     /// Note the signatures' modification time when it changed.
@@ -471,6 +557,78 @@ mod tests {
         let back = History::open(p);
         assert_eq!(back.records().len(), 2);
         assert_eq!(back.timeline(NOW).signature_updates, vec![600]);
+    }
+
+    #[test]
+    fn a_scan_recorded_by_another_instance_shows_and_survives_a_prune() {
+        let (_t, p) = fresh();
+        let mut window = History::open(p.clone());
+        window
+            .record_connections(NOW - WINDOW_SECS - 500, 3, &[])
+            .unwrap();
+        window.record_connections(NOW - 600, 4, &[]).unwrap();
+
+        // `foil --scan`, or the scan thread, with its own instance.
+        let mut other = History::open(p.clone());
+        other.record_scan(NOW - 300, 42, 900, 0).unwrap();
+
+        window.refresh();
+        assert_eq!(
+            window.timeline(NOW).scans.len(),
+            1,
+            "seen without a restart"
+        );
+
+        // The window's next write prunes the old sample; the scan stays.
+        let mut fresh_other = History::open(p.clone());
+        fresh_other.record_scan(NOW - 200, 7, 100, 1).unwrap();
+        window.record_connections(NOW, 5, &[]).unwrap();
+        let back = History::open(p);
+        let scans = back.timeline(NOW).scans;
+        assert_eq!(scans.len(), 2, "{:?}", back.records());
+        assert!(
+            back.records().iter().all(|r| r.t() >= NOW - WINDOW_SECS),
+            "old sample pruned"
+        );
+    }
+
+    #[test]
+    fn refresh_sees_a_clear_by_another_instance() {
+        let (_t, p) = fresh();
+        let mut a = History::open(p.clone());
+        a.record_scan(NOW, 1, 1, 0).unwrap();
+        History::open(p.clone()).clear().unwrap();
+        a.refresh();
+        assert!(a.records().is_empty());
+        a.record_scan(NOW + 1, 2, 1, 0).unwrap();
+        assert_eq!(History::open(p).records().len(), 1);
+    }
+
+    #[test]
+    fn failed_scans_are_not_recorded() {
+        let (_t, p) = fresh();
+        let mut h = History::open(p);
+        let mut r = crate::scan::ScanReport {
+            time: NOW,
+            paths: vec![],
+            engine: "clamd".into(),
+            outcome: crate::scan::Outcome::Failed,
+            findings: vec![],
+            errors: vec![],
+            duration_ms: 5,
+            folders: vec![crate::folders::FolderCount {
+                path: "/x".into(),
+                files: 12,
+                children: vec![],
+                capped: false,
+            }],
+            warnings: Default::default(),
+        };
+        h.record_report(&r).unwrap();
+        assert!(h.records().is_empty());
+        r.outcome = crate::scan::Outcome::Clean;
+        h.record_report(&r).unwrap();
+        assert_eq!(h.timeline(NOW).scans[0].files, 12);
     }
 
     #[test]

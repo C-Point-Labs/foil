@@ -180,8 +180,10 @@ fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
         _ => "Starting".into(),
     };
     let p = crate::scan::Progress {
+        phase: crate::scan::Phase::Scanning,
         fraction: Some(f),
         current: current.clone(),
+        ..crate::scan::Progress::starting()
     };
     m.scan = ScanState::Running {
         fraction: Some(f),

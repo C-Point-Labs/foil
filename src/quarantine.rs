@@ -1,0 +1,594 @@
+//! Foil's quarantine: detected files moved out of reach, read-only and
+//! never executable, with a private index so each one can be put back where
+//! it came from or deleted for good.
+//!
+//! The folder (`~/.local/share/foil/quarantine`, or `FOIL_QUARANTINE_DIR`)
+//! is 0700; every file in it is 0400. `index.json` (0600) records, per file,
+//! the original path (bytes-exact), SHA-256, signature, size, original mode
+//! and when it was quarantined. Changes to the index hold `index.json.lock`.
+//! Scans never look inside the folder (see `folders::count` and
+//! `scan::command_for`).
+
+use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const INDEX: &str = "index.json";
+
+/// One quarantined file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Its file name inside the quarantine; what `restore` and `delete` take.
+    pub id: String,
+    /// Where it came from, as shown. Empty when Foil does not know (a file
+    /// quarantined by a Foil from before the index).
+    pub original: String,
+    /// The exact bytes of the original path when they are not valid UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_raw: Option<Vec<u8>>,
+    pub signature: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    pub size: u64,
+    /// Unix seconds when it was quarantined.
+    pub time: u64,
+    /// Permission bits it had, given back on restore.
+    pub mode: u32,
+}
+
+impl Entry {
+    /// The original path, bytes-exact; `None` when unknown.
+    pub fn original_path(&self) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        match &self.original_raw {
+            Some(raw) => Some(PathBuf::from(std::ffi::OsString::from_vec(raw.clone()))),
+            None if self.original.is_empty() => None,
+            None => Some(PathBuf::from(&self.original)),
+        }
+    }
+
+    /// Whether `restore` can put it back (Foil knows where it came from).
+    #[allow(dead_code)] // for the window's quarantine list
+    pub fn can_restore(&self) -> bool {
+        !self.original.is_empty()
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Index {
+    #[serde(default)]
+    entries: Vec<Entry>,
+}
+
+/// The quarantine folder.
+#[derive(Debug, Clone)]
+pub struct Quarantine {
+    dir: PathBuf,
+}
+
+impl Default for Quarantine {
+    /// `FOIL_QUARANTINE_DIR`, or `~/.local/share/foil/quarantine`.
+    fn default() -> Quarantine {
+        let dir = std::env::var_os("FOIL_QUARANTINE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(".local/share/foil/quarantine")
+            });
+        Quarantine { dir }
+    }
+}
+
+/// Moves a file; `rename` is a parameter so tests can act as if the two
+/// places were on different filesystems.
+type Rename = dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+// `at`, `restore` and `delete` are for the window's quarantine list.
+#[allow(dead_code)]
+impl Quarantine {
+    pub fn at(dir: impl Into<PathBuf>) -> Quarantine {
+        Quarantine { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The folder as written and as resolved, for scans to leave out.
+    pub fn skip_paths(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.dir.clone()];
+        if let Ok(c) = self.dir.canonicalize()
+            && c != self.dir
+        {
+            v.push(c);
+        }
+        v
+    }
+
+    /// Whether `path` lies inside the quarantine.
+    pub fn holds(&self, path: &Path) -> bool {
+        self.skip_paths().iter().any(|d| path.starts_with(d))
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.dir.join(INDEX)
+    }
+
+    fn load(&self) -> Index {
+        std::fs::read(self.index_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, index: &Index) -> std::io::Result<()> {
+        crate::expected::write_private(&self.index_path(), &serde_json::to_vec_pretty(index)?)
+    }
+
+    fn create_dir(&self) -> std::io::Result<()> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
+    }
+
+    /// Every quarantined file, newest first. Files without an index entry
+    /// (from an older Foil) are listed too, with an unknown origin.
+    pub fn list(&self) -> Vec<Entry> {
+        let index = self.load();
+        let mut out: Vec<Entry> = index
+            .entries
+            .into_iter()
+            .filter(|e| self.dir.join(&e.id).is_file())
+            .collect();
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !plain_id(&name) || out.iter().any(|e| e.id == name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            out.push(Entry {
+                id: name,
+                original: String::new(),
+                original_raw: None,
+                signature: String::new(),
+                sha256: None,
+                size: meta.len(),
+                time: meta.mtime().max(0) as u64,
+                mode: 0o600,
+            });
+        }
+        out.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Move `path` (a regular file, never a link) into the quarantine,
+    /// read-only, and record it. `sha256` is computed when not given.
+    pub fn add(
+        &self,
+        path: &Path,
+        signature: &str,
+        sha256: Option<String>,
+    ) -> std::io::Result<Entry> {
+        self.add_with(path, signature, sha256, &|a, b| std::fs::rename(a, b))
+    }
+
+    fn add_with(
+        &self,
+        path: &Path,
+        signature: &str,
+        sha256: Option<String>,
+        rename: &Rename,
+    ) -> std::io::Result<Entry> {
+        use std::os::unix::ffi::OsStrExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(
+                "only regular files can be quarantined",
+            ));
+        }
+        self.create_dir()?;
+        crate::expected::with_lock(&self.index_path(), || {
+            let sha256 = sha256.or_else(|| crate::scan::sha256_file(path));
+            let mode = meta.mode() & 0o7777;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into());
+            let time = crate::scan::now();
+            let dest = reserve(&self.dir, time, &name)?;
+            // Strip execute and write bits before moving, so it is never runnable.
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
+            if let Err(e) = move_into(path, &dest, rename) {
+                let _ = std::fs::remove_file(&dest);
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+                return Err(e);
+            }
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o400))?;
+            let raw = path.as_os_str().as_bytes();
+            let entry = Entry {
+                id: dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                original: path.to_string_lossy().into_owned(),
+                original_raw: std::str::from_utf8(raw).is_err().then(|| raw.to_vec()),
+                signature: signature.to_string(),
+                sha256,
+                size: meta.len(),
+                time,
+                mode,
+            };
+            let mut index = self.load();
+            index.entries.retain(|e| e.id != entry.id);
+            index.entries.push(entry.clone());
+            if let Err(e) = self.save(&index) {
+                // Unrecorded, it could never be restored: put it back.
+                if move_into(&dest, path, rename).is_ok() {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+                }
+                return Err(e);
+            }
+            Ok(entry)
+        })
+    }
+
+    /// Put a quarantined file back where it came from, with its old
+    /// permissions. Refuses when something already exists there or its
+    /// folder is gone; nothing is overwritten. Returns where it went.
+    pub fn restore(&self, id: &str) -> std::io::Result<PathBuf> {
+        self.restore_with(id, &|a, b| std::fs::rename(a, b))
+    }
+
+    fn restore_with(&self, id: &str, rename: &Rename) -> std::io::Result<PathBuf> {
+        crate::expected::with_lock(&self.index_path(), || {
+            let mut index = self.load();
+            let entry = index
+                .entries
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::other(if plain_id(id) && self.dir.join(id).is_file() {
+                        "Foil does not know where this file came from, so it cannot put it back."
+                    } else {
+                        "That file is not in the quarantine."
+                    })
+                })?;
+            let Some(original) = entry.original_path() else {
+                return Err(std::io::Error::other(
+                    "Foil does not know where this file came from, so it cannot put it back.",
+                ));
+            };
+            let held = self.dir.join(&entry.id);
+            if !held.is_file() {
+                return Err(std::io::Error::other("The quarantined file is gone."));
+            }
+            if let Some(parent) = original.parent()
+                && !parent.is_dir()
+            {
+                return Err(std::io::Error::other(format!(
+                    "The folder {} no longer exists, so Foil cannot put the file back.",
+                    parent.display()
+                )));
+            }
+            // Claim the name first, so nothing that appears meanwhile is
+            // overwritten.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&original)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    return Err(std::io::Error::other(format!(
+                        "There is already a file at {}; Foil does not overwrite it.",
+                        original.display()
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+            if let Err(e) = move_into(&held, &original, rename) {
+                let _ = std::fs::remove_file(&original);
+                return Err(e);
+            }
+            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(entry.mode))?;
+            index.entries.retain(|e| e.id != entry.id);
+            self.save(&index)?;
+            Ok(original)
+        })
+    }
+
+    /// Delete a quarantined file for good.
+    pub fn delete(&self, id: &str) -> std::io::Result<()> {
+        if !plain_id(id) {
+            return Err(std::io::Error::other("That file is not in the quarantine."));
+        }
+        crate::expected::with_lock(&self.index_path(), || {
+            let mut index = self.load();
+            let known = index.entries.iter().any(|e| e.id == id);
+            match std::fs::remove_file(self.dir.join(id)) {
+                Err(e) if e.kind() == ErrorKind::NotFound && !known => {
+                    return Err(std::io::Error::other("That file is not in the quarantine."));
+                }
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            if known {
+                index.entries.retain(|e| e.id != id);
+                self.save(&index)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A quarantined file's name: `{time}-…`, no folders (so never the index,
+/// its lock or a temporary file).
+fn plain_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_digit()) && !id.contains('/')
+}
+
+/// Claim a new name `{time}-{name}` (or `{time}-{n}-{name}` when taken) in
+/// `dir` by creating it empty, so two files never land on one name.
+fn reserve(dir: &Path, time: u64, name: &str) -> std::io::Result<PathBuf> {
+    // Keep within the 255-byte name limit.
+    let mut name = name.to_string();
+    while name.len() > 200 {
+        name.pop();
+    }
+    for n in 0..10_000u32 {
+        let candidate = if n == 0 {
+            dir.join(format!("{time}-{name}"))
+        } else {
+            dir.join(format!("{time}-{n}-{name}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free name in the quarantine"))
+}
+
+/// Move `from` onto `to` (a placeholder this module created). Across
+/// filesystems: copy, flush, then remove the original; when the original
+/// cannot be removed, the copy is taken back and the move fails.
+fn move_into(from: &Path, to: &Path, rename: &Rename) -> std::io::Result<()> {
+    match rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) => {
+            std::fs::copy(from, to)?;
+            std::fs::File::open(to)?.sync_all()?;
+            if let Err(e) = std::fs::remove_file(from) {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(to);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn setup() -> (tempfile::TempDir, Quarantine) {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = Quarantine::at(tmp.path().join("q"));
+        (tmp, q)
+    }
+
+    fn cross_device(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(18))
+    }
+
+    #[test]
+    fn quarantine_moves_locks_and_records_the_file() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("bad.sh");
+        std::fs::write(&f, "echo hi").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = q.add(&f, "Eicar", None).unwrap();
+        assert!(!f.exists());
+        let held = q.dir().join(&e.id);
+        assert_eq!(mode(&held), 0o400);
+        assert_eq!(mode(q.dir()), 0o700);
+        assert_eq!(mode(&q.dir().join(INDEX)), 0o600);
+        assert_eq!(e.original_path(), Some(f.clone()));
+        assert_eq!(e.mode, 0o755);
+        assert_eq!(e.size, 7);
+        assert_eq!(e.signature, "Eicar");
+        assert_eq!(e.sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(q.list(), vec![e]);
+    }
+
+    #[test]
+    fn two_files_with_one_name_in_one_second_both_survive() {
+        let (tmp, q) = setup();
+        let mut ids = Vec::new();
+        for (dir, body) in [("a", "first"), ("b", "second"), ("c", "third")] {
+            let f = tmp.path().join(dir).join("setup.exe");
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, body).unwrap();
+            ids.push(q.add(&f, "X", Some("h".into())).unwrap().id);
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "unique names: {ids:?}");
+        let mut bodies: Vec<String> = ids
+            .iter()
+            .map(|id| std::fs::read_to_string(q.dir().join(id)).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, ["first", "second", "third"]);
+        assert_eq!(q.list().len(), 3);
+    }
+
+    #[test]
+    fn restore_puts_it_back_with_its_mode_and_never_overwrites() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("tool");
+        std::fs::write(&f, "#!/bin/sh").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+
+        std::fs::write(&f, "a new file with that name").unwrap();
+        let err = q.restore(&e.id).unwrap_err().to_string();
+        assert!(err.contains("already a file"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "a new file with that name"
+        );
+        assert!(q.dir().join(&e.id).exists(), "still quarantined");
+
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(q.restore(&e.id).unwrap(), f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "#!/bin/sh");
+        assert_eq!(mode(&f), 0o750);
+        assert!(q.list().is_empty());
+        assert!(q.restore(&e.id).is_err(), "only once");
+    }
+
+    #[test]
+    fn restore_refuses_when_the_folder_is_gone() {
+        let (tmp, q) = setup();
+        let d = tmp.path().join("gone");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f"), "x").unwrap();
+        let e = q.add(&d.join("f"), "X", None).unwrap();
+        std::fs::remove_dir(&d).unwrap();
+        let err = q.restore(&e.id).unwrap_err().to_string();
+        assert!(err.contains("no longer exists"), "{err}");
+        assert_eq!(q.list().len(), 1);
+    }
+
+    #[test]
+    fn delete_removes_for_good() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+        q.delete(&e.id).unwrap();
+        assert!(!q.dir().join(&e.id).exists());
+        assert!(q.list().is_empty());
+        assert!(q.delete(&e.id).is_err());
+        for bad in ["../f", "index.json", ".index.json.lock", ""] {
+            assert!(q.delete(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn across_filesystems_it_copies_then_removes_both_ways() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("far");
+        std::fs::write(&f, "payload").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = q.add_with(&f, "X", None, &cross_device).unwrap();
+        assert!(!f.exists());
+        let held = q.dir().join(&e.id);
+        assert_eq!(std::fs::read_to_string(&held).unwrap(), "payload");
+        assert_eq!(mode(&held), 0o400);
+        assert_eq!(q.restore_with(&e.id, &cross_device).unwrap(), f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "payload");
+        assert_eq!(mode(&f), 0o644);
+        assert!(!held.exists());
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_file_where_it_was() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("stay");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let refuse = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::from(ErrorKind::PermissionDenied))
+        };
+        assert!(q.add_with(&f, "X", None, &refuse).is_err());
+        assert_eq!(mode(&f), 0o640, "mode given back");
+        assert!(q.list().is_empty(), "no placeholder left: {:?}", q.list());
+    }
+
+    #[test]
+    fn a_real_second_filesystem_when_there_is_one() {
+        // /dev/shm is tmpfs on most systems; skip when it is the same
+        // filesystem as the temporary folder.
+        let shm = Path::new("/dev/shm");
+        let (tmp, _) = setup();
+        let Ok(far) = tempfile::tempdir_in(shm) else {
+            return;
+        };
+        if std::fs::metadata(far.path()).unwrap().dev()
+            == std::fs::metadata(tmp.path()).unwrap().dev()
+        {
+            return;
+        }
+        let q = Quarantine::at(tmp.path().join("q"));
+        let f = far.path().join("x");
+        std::fs::write(&f, "far away").unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+        assert!(!f.exists());
+        assert_eq!(q.restore(&e.id).unwrap(), f);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "far away");
+    }
+
+    #[test]
+    fn non_utf8_paths_are_kept_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        let (tmp, q) = setup();
+        let f = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.exe"));
+        std::fs::write(&f, "x").unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+        assert_eq!(e.original_raw.as_deref(), Some(f.as_os_str().as_bytes()));
+        assert_eq!(q.restore(&e.id).unwrap(), f);
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn files_from_before_the_index_are_listed_but_not_restorable() {
+        let (_tmp, q) = setup();
+        q.create_dir().unwrap();
+        std::fs::write(q.dir().join("1700000000-old.exe"), "x").unwrap();
+        let l = q.list();
+        assert_eq!(l.len(), 1);
+        assert!(!l[0].can_restore());
+        let err = q.restore("1700000000-old.exe").unwrap_err().to_string();
+        assert!(err.contains("does not know"), "{err}");
+        q.delete("1700000000-old.exe").unwrap();
+        assert!(q.list().is_empty());
+    }
+
+    #[test]
+    fn refuses_links_and_folders() {
+        let (tmp, q) = setup();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        assert!(q.add(&link, "X", None).is_err());
+        assert!(q.add(tmp.path(), "X", None).is_err());
+    }
+}

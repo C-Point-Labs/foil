@@ -4,18 +4,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The helper first: Foil is built with its SHA-256, as bin/install does.
-(cd helper && cargo build --release --quiet)
+(cd helper && cargo build --release --locked --quiet)
 FOIL_HELPER_SHA256=$(sha256sum helper/target/release/foil-helper | cut -d' ' -f1)
 export FOIL_HELPER_SHA256
 
 cargo fmt --check
-cargo clippy --all-targets --quiet -- -D warnings
-cargo test --quiet
-cargo build --release --quiet
+cargo clippy --locked --all-targets --quiet -- -D warnings
+cargo test --locked --quiet
+cargo build --release --locked --quiet
 
 # The firewall helper is a package of its own (helper/).
-(cd helper && cargo fmt --check && cargo clippy --all-targets --quiet -- -D warnings \
-  && cargo test --quiet && cargo build --release --quiet)
+(cd helper && cargo fmt --check && cargo clippy --locked --all-targets --quiet -- -D warnings \
+  && cargo test --locked --quiet && cargo build --release --locked --quiet)
+
+# The launcher entry and the AppStream metadata, when the tools are there.
+if command -v desktop-file-validate >/dev/null; then
+  desktop-file-validate data/com.cpointlabs.Foil.desktop
+fi
+if command -v appstreamcli >/dev/null; then
+  appstreamcli validate --no-net --explain data/com.cpointlabs.Foil.metainfo.xml
+fi
 
 echo "--- self-check"
 ./target/release/foil --self-check || true   # exit 1 just means "not fully protected"

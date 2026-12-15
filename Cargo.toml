@@ -2,9 +2,14 @@
 name = "foil"
 version = "0.1.0"
 edition = "2024"
+description = "Security at a glance for Omarchy: virus scan, network monitor, firewall and an AI second opinion"
+repository = "https://github.com/C-Point-Labs/foil"
+# let-chains need 1.88; File::lock (history, quarantine and report locks) 1.89.
+rust-version = "1.89"
 
 [dependencies]
 adw = { version = "0.8", package = "libadwaita", features = ["v1_5"] }
+flate2 = "1"
 gtk = { version = "0.10", package = "gtk4", features = ["v4_14"] }
 maxminddb = { version = "0.34.0", features = ["mmap"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -14,3 +19,10 @@ ureq = { version = "2", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+strip = true
+# Panics stay unwinding (the default): the window catches them in worker
+# threads instead of closing.
+panic = "unwind"

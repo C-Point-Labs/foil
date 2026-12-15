@@ -41,7 +41,8 @@ pub struct Live {
     history: Mutex<History>,
     expected: Mutex<BTreeSet<String>>,
     folders: Mutex<Option<(Saved, Option<String>)>>,
-    geo: Option<GeoDb>,
+    /// Follows the database file, so a download shows without a restart.
+    geo: GeoDb,
     home: Option<GeoPoint>,
     revision: AtomicU64,
     /// The last network reading and when it was taken; reused until it is
@@ -89,7 +90,7 @@ pub fn get() -> &'static Live {
         history: Mutex::new(History::open_default()),
         expected: Mutex::new(expected::load()),
         folders: Mutex::default(),
-        geo: GeoDb::open(&geo::db_path()),
+        geo: GeoDb::at(geo::db_path()),
         home: geo::home(),
         revision: AtomicU64::new(0),
         net: Mutex::default(),
@@ -119,7 +120,7 @@ impl Live {
     }
 
     pub fn geo_db(&self) -> Option<&GeoDb> {
-        self.geo.as_ref()
+        self.geo.is_loaded().then_some(&self.geo)
     }
 
     /// Read the machine and build the model. Records the connection count,
@@ -195,7 +196,7 @@ impl Live {
         drop(shared);
         m.protection = crate::protect::protection(&fw);
         lock(&self.slots).assign(&mut m.programs);
-        m.geo_db = self.geo.is_some();
+        m.geo_db = self.geo.is_loaded();
         enrich(&mut m, now, &mut lock(&self.seen));
         let elapsed = lock(&self.scan_started).map(|t| t.elapsed());
         m.scan_progress = scan_progress(running.as_ref(), &m.folders, engine, elapsed);
@@ -212,7 +213,7 @@ impl Live {
             return (snap.clone(), places.clone(), false);
         }
         let snap = crate::net::snapshot();
-        let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+        let places = geo::places(&snap, Some(&self.geo as &dyn Locate));
         *g = Some((Instant::now(), snap.clone(), places.clone()));
         (snap, places, true)
     }
@@ -270,10 +271,8 @@ impl Live {
     /// Carry out an action, blocking. See `model::perform`.
     pub fn perform(&self, action: Action) -> Result<Option<String>, String> {
         let result = match action {
-            Action::Scan(paths) => self.scan(paths).map(|()| None),
-            // Today's scanner keeps no list of unchanged files: every scan
-            // checks every file already.
-            Action::ScanEverything(paths) => self.scan(paths).map(|()| None),
+            Action::Scan(paths) => self.scan(paths, false).map(|()| None),
+            Action::ScanEverything(paths) => self.scan(paths, true).map(|()| None),
             Action::StopScan => {
                 lock(&self.shared).stop.store(true, Ordering::Relaxed);
                 Ok(None)
@@ -334,20 +333,26 @@ impl Live {
         result
     }
 
-    fn scan(&self, paths: Vec<String>) -> Result<(), String> {
+    fn scan(&self, paths: Vec<String>, full: bool) -> Result<(), String> {
         let stop = {
             let mut s = lock(&self.shared);
             if s.scan.is_some() {
                 return Err("A scan is already running.".into());
             }
-            s.scan = Some(Progress {
-                fraction: None,
-                current: "Starting".into(),
-            });
+            s.scan = Some(Progress::starting());
             s.stop = Arc::new(AtomicBool::new(false));
             s.stop.clone()
         };
         *lock(&self.scan_started) = None;
+        // Whatever happens below, even a panic, the scan is over after it.
+        struct Running<'a>(&'a Live);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.shared).scan = None;
+                self.0.changed();
+            }
+        }
+        let running = Running(self);
         self.changed();
         let targets: Vec<PathBuf> = if paths.is_empty() {
             self.targets(&home_dir())
@@ -360,13 +365,14 @@ impl Live {
         let last = Mutex::new(Instant::now() - Duration::from_secs(1));
         let report = scan::run_with(
             &targets,
+            full,
             &|p| {
                 if p.fraction.is_some() {
                     lock(&self.scan_started).get_or_insert_with(Instant::now);
                 }
                 lock(&self.shared).scan = Some(p);
                 let mut l = lock(&last);
-                if l.elapsed() >= Duration::from_millis(150) {
+                if l.elapsed() >= Duration::from_millis(100) {
                     *l = Instant::now();
                     drop(l);
                     self.changed();
@@ -374,9 +380,19 @@ impl Live {
             },
             &stop,
         );
-        lock(&self.shared).scan = None;
+        drop(running);
         if stop.load(Ordering::Relaxed) {
+            // A stopped scan replaces the last result only when it found
+            // something; what it found must show.
+            if !report.findings.is_empty() {
+                scan::save_report(&report)
+                    .map_err(|e| format!("Could not save the scan result: {e}"))?;
+            }
             return Ok(());
+        }
+        if crate::settings::current().keep_history {
+            // Through the window's own history, so the timeline shows it now.
+            let _ = lock(&self.history).record_report(&report);
         }
         scan::save_report(&report).map_err(|e| format!("Could not save the scan result: {e}"))?;
         match report.outcome {
@@ -479,7 +495,7 @@ impl Live {
                 f(&ai::Topic::Socket { socket: &s })
             }
             Subject::Place { label } => {
-                let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+                let places = geo::places(&snap, Some(&self.geo as &dyn Locate));
                 let place = places
                     .iter()
                     .find(|p| p.label == *label)
@@ -487,7 +503,7 @@ impl Live {
                 f(&ai::Topic::Place { place })
             }
             Subject::Address { address } => {
-                let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+                let places = geo::places(&snap, Some(&self.geo as &dyn Locate));
                 let place = places
                     .iter()
                     .find_map(|p| only_address(p, address))
@@ -701,6 +717,8 @@ fn observe(
     port_keys: &[String],
     sig_age: Option<Duration>,
 ) -> (Timeline, Vec<u64>) {
+    // Take in what another Foil (`foil --scan`) recorded meanwhile.
+    h.refresh();
     if record {
         let _ = h.record_connections(now, connections, by_program);
         let _ = h.record_ports(now, port_keys);
@@ -924,10 +942,20 @@ pub fn facts() -> Vec<String> {
             geo::db_path().display()
         ),
         None => format!(
-            "geoip:    not installed ({}; run bin/install --geoip)",
+            "geoip:    {} ({}; foil --geoip downloads it)",
+            match geo::db_state() {
+                geo::DbState::Unreadable => "cannot be read",
+                _ => "not installed",
+            },
             geo::db_path().display()
         ),
     });
+    let held = crate::quarantine::Quarantine::default();
+    out.push(format!(
+        "quarantine: {} file(s) in {}",
+        held.list().len(),
+        held.dir().display()
+    ));
     out.push(match m.home {
         Some(h) => format!("home:     {:.1}, {:.1} (from the time zone)", h.lat, h.lon),
         None => "home:     unknown".into(),
@@ -1041,6 +1069,7 @@ mod tests {
         let p = Progress {
             fraction: Some(0.34),
             current: "/home/demo/Documents/notes/a.md".into(),
+            ..Progress::starting()
         };
         let s = scan_progress(
             Some(&p),
@@ -1065,6 +1094,7 @@ mod tests {
         let p = Progress {
             fraction: Some(0.95),
             current: "/tmp/build/x.o".into(),
+            ..Progress::starting()
         };
         let s = scan_progress(Some(&p), &m.folders, Some(Engine::Daemon), None);
         assert_eq!(s.folders[0].files_done, 9_880);
@@ -1076,6 +1106,7 @@ mod tests {
         let p = Progress {
             fraction: None,
             current: "Counting files".into(),
+            ..Progress::starting()
         };
         let s = scan_progress(Some(&p), &m.folders, None, Some(Duration::from_secs(30)));
         assert_eq!(s.phase, ScanPhase::Counting);
@@ -1084,6 +1115,7 @@ mod tests {
         let p = Progress {
             fraction: Some(1.0),
             current: "/home/demo/Desktop/z".into(),
+            ..Progress::starting()
         };
         let s = scan_progress(Some(&p), &m.folders, None, None);
         assert_eq!(s.phase, ScanPhase::Finishing);
@@ -1238,6 +1270,7 @@ mod tests {
                     sha256: None,
                     size: None,
                     quarantined: false,
+                    raw_path: None,
                 },
                 Finding {
                     path: "/home/me/Downloads/eicar.com".into(),
@@ -1245,6 +1278,7 @@ mod tests {
                     sha256: None,
                     size: None,
                     quarantined: true,
+                    raw_path: None,
                 },
             ],
             errors: vec![],
@@ -1255,6 +1289,7 @@ mod tests {
                 children: vec![("pdf".into(), 6), (LOOSE.into(), 4)],
                 capped: false,
             }],
+            warnings: Default::default(),
         };
         let expected: BTreeSet<String> = ["tcp/22/sshd".to_string()].into();
         let target = |p: &str, default| Target {
