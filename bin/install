@@ -75,6 +75,11 @@ if ((geoip)); then
 fi
 
 if ((build)); then
+  # The helper first: Foil carries its SHA-256 and only ever sets up a copy
+  # of the helper with exactly that digest.
+  (cd helper && cargo build --release --quiet)
+  FOIL_HELPER_SHA256=$(sha256sum helper/target/release/foil-helper | cut -d' ' -f1)
+  export FOIL_HELPER_SHA256
   cargo build --release --quiet
   install -Dm755 target/release/foil "$bin_dir/foil"
 
