@@ -1185,7 +1185,9 @@ fn run_in(
                 // or still loading its signatures): scan without it.
                 engine = Engine::Standalone;
                 meter.set_engine(engine);
-                meter.p.current = "Starting the slow scanner: clamd does not answer".into();
+                // Shown in the window: plain words.
+                meter.p.current =
+                    "Starting the slower scanner: the fast one does not answer".into();
                 progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
             Ok(Some(codes)) => break (tally, merge_codes(&codes), false),

@@ -2956,9 +2956,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_where.set_hexpand(true);
     scan_where.set_xalign(0.0);
     scan_where.set_single_line_mode(true);
-    let scan_slow = label("slow scanner", &["foil-muted", "foil-small"]);
+    let scan_slow = label("slower scanner", &["foil-muted", "foil-small"]);
     scan_slow.set_tooltip_text(Some(
-        "The ClamAV service is not running, so Foil scans with clamscan, which loads every signature first and checks files more slowly.",
+        "The fast scanner is not running, so Foil uses the slower one, which loads every virus signature first and checks files more slowly.",
     ));
     scan_slow.set_visible(false);
     where_row.append(&scan_where);

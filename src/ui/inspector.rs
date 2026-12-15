@@ -1775,8 +1775,8 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     None => "Not updated".into(),
                 },
                 text: match &m.scanner {
-                    Some(s) => format!(
-                        "{s} checks files against these signatures. Foil saw {} in the last 24 hours.",
+                    Some(_) => format!(
+                        "The virus scanner checks files against these signatures. Foil saw {} in the last 24 hours.",
                         plural(n, "update", "updates")
                     ),
                     None => "No virus scanner is installed, so nothing uses them.".into(),
@@ -1784,7 +1784,9 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                 facts: vec![
                     fact(
                         "Scanner",
-                        m.scanner.clone().unwrap_or_else(|| "none".into()),
+                        m.scanner
+                            .as_deref()
+                            .map_or("none", super::text::scanner_name),
                     ),
                     fact("Updates in 24 hours", n.to_string()),
                 ],

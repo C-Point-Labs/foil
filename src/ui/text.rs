@@ -349,6 +349,15 @@ pub fn scan_where(m: &Model) -> String {
     }
 }
 
+/// The scanner as the window names it: never the program's own name.
+pub fn scanner_name(program: &str) -> &str {
+    match program {
+        "clamd" => "ClamAV, the fast scanner",
+        "clamscan" => "ClamAV, the slower scanner",
+        _ => "ClamAV",
+    }
+}
+
 /// Files a running scan left out so far because there is nothing to
 /// scan in them or they are too large: "3 skipped". Empty when none.
 pub fn scan_skipped(m: &Model) -> String {
@@ -441,6 +450,13 @@ mod tests {
         let mut idle = crate::model::demo();
         idle.scan_progress.skipped = Some(5);
         assert_eq!(scan_skipped(&idle), "");
+    }
+
+    #[test]
+    fn the_scanner_is_named_in_plain_words() {
+        assert_eq!(scanner_name("clamd"), "ClamAV, the fast scanner");
+        assert_eq!(scanner_name("clamscan"), "ClamAV, the slower scanner");
+        assert_eq!(scanner_name("anything"), "ClamAV");
     }
 
     #[test]
