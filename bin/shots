@@ -10,7 +10,14 @@
 # open), protect / confirm / changes (a port's protective rows, the page
 # that asks before a block, the overview listing what Foil changed; not
 # in the default set), agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
-# backdrop), translucent (the window at 80 % over that backdrop). At one
+# backdrop), translucent (the window at 80 % over that backdrop),
+# quarantine (the overview's Quarantine list open), quarantined (one file in
+# quarantine), restore (the page that asks before putting one back), first
+# (the very first window: no scan, no history, no city database), warnings
+# (a last scan that skipped files and could not read two: the Folders list
+# open), unreadable (a folder page naming a file that could not be read),
+# search (the side panel's search with results), about (the About dialog).
+# At one
 # width (--extra-at, default 1440) also: keyboard focus stepping through the
 # page and the sheet (f-page-N, f-sheet-N), Alt held (alt), one program
 # picked in the legend (highlight; HL_PROGRAM, default firefox), second
@@ -40,7 +47,7 @@ out=${1:?usage: bin/shots OUTDIR [--live] [--widths "800 1100"]}
 shift
 live=0
 widths="800 1100 1250 1440 1760 2000"
-states="overview selected review opinion scan threat settings agents opacity translucent"
+states="overview selected review opinion scan threat settings agents opacity translucent quarantine quarantined restore first warnings unreadable search about"
 extra_at=1440
 extra="highlight agent-off agent-terminal f-page-1 f-page-2 f-page-3 f-sheet-0 f-sheet-2 f-sheet-4 f-sheet-6 f-sheet-9 f-sheet-13 alt"
 theme=""
@@ -114,6 +121,14 @@ steps_for() {
     # A folder picked during that scan: its own progress.
     scan-folder) echo "$settle;folder:/home/demo/Documents;wait:900;window:$png;quit" ;;
     settings) echo "$settle;prefs;wait:600;window:$png;quit" ;;
+    quarantine) echo "$settle;quarantine-fold;wait:900;window:$png;quit" ;;
+    quarantined) echo "$settle;quarantine:0;wait:900;window:$png;quit" ;;
+    restore) echo "$settle;quarantine:0;wait:500;p;wait:900;window:$png;quit" ;;
+    first) echo "$settle;window:$png;quit" ;;
+    warnings) echo "$settle;folders-fold;wait:900;window:$png;quit" ;;
+    unreadable) echo "$settle;folder:/home/demo/Downloads;wait:900;window:$png;quit" ;;
+    search) echo "$settle;search:fire;wait:900;window:$png;quit" ;;
+    about) echo "$settle;about;wait:1200;window:$png;quit" ;;
     opacity) echo "$settle;opacity:85;prefs;wait:600;window:$png;quit" ;;
     translucent) echo "$settle;opacity:80;wait:600;window:$png;quit" ;;
     # Protective actions: a port's page with its rows, the page that asks
@@ -178,7 +193,8 @@ for w in $widths; do
     for attempt in 1 2; do
       rm -rf "$tmp/cfg" "$tmp/state"; mkdir -p "$tmp/cfg" "$tmp/state"
       demo=1
-      [[ $state == threat || $state == scan ]] && demo=$state
+      [[ $state == threat || $state == scan || $state == first || $state == warnings ]] && demo=$state
+      [[ $state == unreadable ]] && demo=warnings
       [[ $state == scan-folder ]] && demo=scan
       (
         [[ $live == 1 ]] && unset FOIL_DEMO || export FOIL_DEMO=$demo

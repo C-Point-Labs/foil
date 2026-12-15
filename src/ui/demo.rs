@@ -2,14 +2,19 @@
 //! every interaction can be tried without touching the machine.
 //!
 //! `FOIL_DEMO=1` is the mock-up; `threat` adds a threat in
-//! ~/Downloads/installers; `scan` shows a scan at 34 %; `gaps` has hours
-//! when Foil was not running. `FOIL_DEMO_AGENT=fail` makes the agent's
-//! answer fail (not signed in) instead of streaming a canned answer.
+//! ~/Downloads/installers, `threats` three; `scan` shows a scan at 34 %;
+//! `gaps` has hours when Foil was not running; `uncounted` is right after
+//! start, before the folders are counted; `warnings` has a last scan that
+//! skipped and could not read files; `first` is the very first window: no
+//! scan, no history, no city database, nothing in quarantine. Every other
+//! variant has two files in quarantine, one of which cannot go back.
+//! `FOIL_DEMO_AGENT=fail` makes the agent's answer fail (not signed in)
+//! instead of streaming a canned answer.
 
 use super::App;
 use crate::model::{
-    self, Action, AgentState, Folder, Model, ScanEvent, ScanState, Subject, Threat, Timeline,
-    Verdict,
+    self, Action, AgentState, Folder, Model, Quarantined, ScanEvent, ScanState, Subject, Threat,
+    Timeline, Verdict,
 };
 use crate::status::Level;
 use gtk::glib;
@@ -18,6 +23,7 @@ use std::time::Duration;
 
 pub fn model(variant: &str) -> Model {
     let mut m = model::demo();
+    quarantine(&mut m);
     match variant {
         "threat" => {
             let installers = m
@@ -95,6 +101,21 @@ pub fn model(variant: &str) -> Model {
                 }
             }
         }
+        "warnings" => {
+            // The last scan left files out and could not read two.
+            m.scan_warnings = crate::scan::Warnings {
+                unchanged: 8_210,
+                too_large: 2,
+                special: 3,
+                unreadable: vec![
+                    "/home/demo/Downloads/ubuntu-26.04-desktop-amd64.iso.part".into(),
+                    "/home/demo/Downloads/installers/driver-backup.bin".into(),
+                ],
+                unreadable_count: 2,
+                missing: Vec::new(),
+            };
+        }
+        "first" => first_run(&mut m),
         // A third through, in the biggest folder, with a time estimate and
         // a threat found on the way.
         "scan" => {
@@ -106,6 +127,64 @@ pub fn model(variant: &str) -> Model {
     agents(&mut m);
     m.verdict = verdict(&m);
     m
+}
+
+/// The very first window: Foil was just installed. No scan yet, no history
+/// but the last minutes, no city database (every connection is in one
+/// "Unknown location"), nothing in quarantine.
+fn first_run(m: &mut Model) {
+    m.scan = ScanState::Never;
+    m.scan_progress = Default::default();
+    m.scan_warnings = Default::default();
+    m.quarantine.clear();
+    let tl = &mut m.timeline;
+    tl.scans.clear();
+    tl.signature_updates.clear();
+    let n = tl.connections.len();
+    for i in 0..n.saturating_sub(1) {
+        tl.connections[i] = None;
+        tl.by_program[i] = Vec::new();
+    }
+    m.geo_db = false;
+    let peers: Vec<model::Peer> = m.places.drain(..).flat_map(|p| p.peers).collect();
+    m.places = vec![model::place_of("Unknown location", None, peers)];
+    // Foil saw every port open for the first time a minute ago.
+    for p in &mut m.open_ports {
+        p.open_for_secs = 60;
+    }
+}
+
+/// Two files Foil moved to quarantine before: one can go back, one cannot
+/// (a new file has its name).
+fn quarantine(m: &mut Model) {
+    let day = 24 * 3600;
+    m.quarantine = vec![
+        Quarantined {
+            id: format!("{}-old-invoice.pdf.exe", m.now - 3 * day),
+            original: "/home/demo/Downloads/old-invoice.pdf.exe".into(),
+            signature: "Eicar-Test".into(),
+            sha256: Some(
+                "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".into(),
+            ),
+            size: 68,
+            time: m.now - 3 * day,
+            blocked: None,
+        },
+        Quarantined {
+            id: format!("{}-keygen.exe", m.now - 9 * day),
+            original: "/home/demo/Downloads/installers/keygen.exe".into(),
+            signature: "Win.Trojan.Agent-1234".into(),
+            sha256: Some(
+                "8d3f6a0c1e5b7d9f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f".into(),
+            ),
+            size: 482_304,
+            time: m.now - 9 * day,
+            blocked: Some(
+                "There is already a file at /home/demo/Downloads/installers/keygen.exe; Foil does not overwrite it."
+                    .into(),
+            ),
+        },
+    ];
 }
 
 /// After a question: when the agent in use answers in a terminal, the
@@ -205,8 +284,10 @@ fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
         bytes_total: Some(total * 420_000),
         files_per_sec: (f > 0.0).then_some(rate),
         eta_secs: (f > 0.02).then(|| (total.saturating_sub(done) as f32 / rate) as u64),
-        // Most files are unchanged since the last scan.
+        // Most files are unchanged since the last scan; a few hold nothing
+        // to scan.
         unchanged: done * 7 / 10,
+        skipped: done / 2500,
         folders,
         ..Progress::starting()
     };
@@ -270,6 +351,7 @@ pub fn empty() -> Model {
         agents: Vec::new(),
         folders_customised: false,
         answers: Vec::new(),
+        quarantine: Vec::new(),
     }
 }
 
@@ -295,9 +377,13 @@ fn verdict(m: &Model) -> Verdict {
         )),
         many => parts.push(format!("{} ports are open to your network", many.len())),
     }
+    // Before the first scan, like the live verdict.
+    if matches!(m.scan, ScanState::Never) {
+        parts.push("no scan yet".into());
+    }
     let level = if !threats.is_empty() {
         Level::Bad
-    } else if !ports.is_empty() {
+    } else if !ports.is_empty() || matches!(m.scan, ScanState::Never) {
         Level::Warn
     } else {
         Level::Ok
@@ -335,18 +421,45 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             }
         }
         Action::Quarantine { path } => {
-            for f in m.folders.iter_mut() {
-                for t in f
-                    .threats
-                    .iter_mut()
-                    .chain(f.children.iter_mut().flat_map(|c| c.threats.iter_mut()))
-                {
-                    if t.path == *path {
-                        t.quarantined = true;
-                    }
-                }
+            let Some(t) = set_quarantined(m, path, true) else {
+                return Err(format!(
+                    "Could not quarantine {path}: not a finding of the last scan"
+                ));
+            };
+            let id = format!("{}-{}", m.now, super::attention::file_name(path));
+            m.quarantine.insert(
+                0,
+                Quarantined {
+                    id: id.clone(),
+                    original: path.clone(),
+                    signature: t.signature,
+                    sha256: t.sha256,
+                    size: t.size.unwrap_or(0),
+                    time: m.now,
+                    blocked: None,
+                },
+            );
+            answer = Ok(Some(id));
+        }
+        Action::Restore { id } => {
+            let Some(i) = m.quarantine.iter().position(|q| q.id == *id) else {
+                return Err("That file is not in the quarantine.".into());
+            };
+            if let Some(why) = &m.quarantine[i].blocked {
+                return Err(why.clone());
+            }
+            let q = m.quarantine.remove(i);
+            set_quarantined(m, &q.original, false);
+            answer = Ok(Some(q.original));
+        }
+        Action::DeleteQuarantined { id } => {
+            let before = m.quarantine.len();
+            m.quarantine.retain(|q| q.id != *id);
+            if m.quarantine.len() == before {
+                return Err("That file is not in the quarantine.".into());
             }
         }
+        Action::DeleteAllQuarantined => m.quarantine.clear(),
         Action::CancelExplain => m.agent = AgentState::Idle,
         Action::Refresh => {}
         Action::Explain(subject) if m.settings.agent == crate::model::AgentChoice::Off => {
@@ -428,6 +541,25 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
     answer
 }
 
+/// Mark a threat of the last scan as quarantined, or as back; the threat
+/// as it was, when there is one at `path`.
+fn set_quarantined(m: &mut Model, path: &str, on: bool) -> Option<Threat> {
+    let mut found = None;
+    for f in m.folders.iter_mut() {
+        for t in f
+            .threats
+            .iter_mut()
+            .chain(f.children.iter_mut().flat_map(|c| c.threats.iter_mut()))
+        {
+            if t.path == path && t.quarantined != on {
+                found = Some(t.clone());
+                t.quarantined = on;
+            }
+        }
+    }
+    found
+}
+
 /// The demo's checks for an added folder, worded like the data layer's.
 fn add_folder(m: &mut Model, path: &str) -> Result<Option<String>, String> {
     let path = path.trim_end_matches('/');
@@ -474,6 +606,15 @@ fn canned(m: &Model, subject: &Subject) -> String {
              - If you expected an invoice, ask the sender another way than email.\n\
              - Check where else it went: `find ~ -name '*.pdf.exe'`",
             path.rsplit('/').next().unwrap_or(path)
+        ),
+        Subject::Quarantined { id } => format!(
+            "Keep it where it is. **{}** is in quarantine, where it cannot run.\n\
+             - Put it back only if you are sure the scanner is wrong about it.\n\
+             - If you do not need it, delete it for good.",
+            m.quarantine
+                .iter()
+                .find(|q| q.id == *id)
+                .map_or("This file", |q| q.name())
         ),
         Subject::Port { key } => {
             let p = m.open_ports.iter().find(|p| p.key == *key);
@@ -596,6 +737,35 @@ pub fn run_scan(weak: Weak<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quarantined_demo_file_can_be_put_back_and_one_that_is_in_the_way_cannot() {
+        let mut t = model("threat");
+        let path = super::super::disc::open_threats(&t)[0].path.clone();
+        let id = apply(&mut t, &Action::Quarantine { path: path.clone() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.quarantine[0].id, id);
+        assert_eq!(t.quarantine[0].name(), "invoice.pdf.exe");
+        assert!(super::super::disc::open_threats(&t).is_empty());
+        assert_eq!(
+            apply(&mut t, &Action::Restore { id: id.clone() }),
+            Ok(Some(path))
+        );
+        assert_eq!(super::super::disc::open_threats(&t).len(), 1);
+        let blocked = t.quarantine.iter().find(|q| q.blocked.is_some()).unwrap();
+        let err = apply(
+            &mut t.clone(),
+            &Action::Restore {
+                id: blocked.id.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("There is already a file"), "{err}");
+        apply(&mut t, &Action::DeleteAllQuarantined).unwrap();
+        assert!(t.quarantine.is_empty());
+        assert!(model("first").quarantine.is_empty());
+    }
 
     #[test]
     fn demo_verdicts_follow_the_mockup() {

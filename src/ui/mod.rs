@@ -57,6 +57,8 @@ pub enum Target {
     Signatures,
     /// One remote address of a place, by address.
     Address(String),
+    /// A file in quarantine, by its id.
+    Quarantined(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +118,8 @@ pub struct App {
     folders_open: Cell<bool>,
     /// The overview's "Places (n)" list is open.
     places_open: Cell<bool>,
+    /// The overview's "Quarantine (n)" list is open.
+    quarantine_open: Cell<bool>,
     /// A model is being read off the main thread; another is wanted after it.
     reloading: Cell<bool>,
     reload_again: Cell<bool>,
@@ -179,6 +183,8 @@ struct Widgets {
     scan_where: gtk::Label,
     /// Beside it, while the slow scanner does the work.
     scan_slow: gtk::Label,
+    /// Beside it, while files are left out ("3 skipped").
+    scan_skipped: gtk::Label,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
     /// The attention list as part of the page, when everything is stacked.
@@ -1220,8 +1226,16 @@ impl App {
                 }
                 Page::Detail(d)
             }
-            None => Page::Overview(inspector::overview(&m, self.folds())),
+            None => Page::Overview(self.overview(&m)),
         }
+    }
+
+    /// The overview as the side panel shows it: with the folds as they
+    /// are, and before the first scan, an invitation to make it.
+    fn overview(&self, m: &Model) -> inspector::Overview {
+        let mut o = inspector::overview(m, self.folds());
+        inspector::invite_first_scan(m, &mut o);
+        o
     }
 
     /// The overview's folds as they are now.
@@ -1230,6 +1244,7 @@ impl App {
             expected: self.expected_open.get(),
             folders: self.folders_open.get(),
             places: self.places_open.get(),
+            quarantine: self.quarantine_open.get(),
         }
     }
 
@@ -1303,6 +1318,14 @@ impl App {
                 self.folders_open.set(!self.folders_open.get());
                 self.render();
             }
+            Cmd::ToggleQuarantine => {
+                self.quarantine_open.set(!self.quarantine_open.get());
+                self.render();
+            }
+            Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),
+            Cmd::Restore(id) => self.restore(id),
+            Cmd::DeleteForGood(id) => self.ask_own(inspector::Ask::Delete { id }),
+            Cmd::DeleteAllQuarantined => self.ask_own(inspector::Ask::DeleteAll),
             Cmd::PickFolder => self.pick_folder(),
             Cmd::AddFolder(p) => self.add_folder(p),
             Cmd::RemoveFolder(p) => self.remove_folder(p),
@@ -1362,10 +1385,22 @@ impl App {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
             return;
         }
-        let confirm = match &act {
-            inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
-            inspector::Ask::Quit => Ok(inspector::quit_confirm()),
-            inspector::Ask::Protect(_) => return,
+        let confirm = {
+            let m = self.model.borrow();
+            let held = |id: &str| m.quarantine.iter().find(|q| q.id == id).cloned();
+            let gone = || "That file is no longer in the quarantine.".to_string();
+            match &act {
+                inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
+                inspector::Ask::Quit => Ok(inspector::quit_confirm()),
+                inspector::Ask::Restore { id } => {
+                    held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
+                }
+                inspector::Ask::Delete { id } => {
+                    held(id).map_or_else(|| Err(gone()), |q| Ok(inspector::delete_confirm(&q)))
+                }
+                inspector::Ask::DeleteAll => Ok(inspector::delete_all_confirm(m.quarantine.len())),
+                inspector::Ask::Protect(_) => return,
+            }
         };
         self.notice.replace(None);
         self.asked.replace(Some(inspector::Asked {
@@ -1413,6 +1448,18 @@ impl App {
                 }
                 return;
             }
+            inspector::Ask::Restore { id } => {
+                self.restore(id);
+                return;
+            }
+            inspector::Ask::Delete { id } => {
+                self.delete_quarantined(Some(id));
+                return;
+            }
+            inspector::Ask::DeleteAll => {
+                self.delete_quarantined(None);
+                return;
+            }
             inspector::Ask::Quarantine { path } => {
                 let reviewing = self
                     .triage
@@ -1428,19 +1475,17 @@ impl App {
                     Some(Box::new(move |app: &App, r| {
                         app.asked.replace(None);
                         match r {
-                            // The notice has room for an Undo once Foil can
-                            // put a file back (`Cmd::Restore`, next round).
-                            Ok(_) => {
+                            // Undo puts it back at once.
+                            Ok(id) => {
                                 if reviewing {
                                     app.decide(Decision::Quarantined(path.clone()));
                                 }
                                 app.tell(
                                     format!(
-                                        "Moved {name} to quarantine, {}. It can be put back from there.",
-                                        inspector::quarantine_dir()
+                                        "Moved {name} to quarantine, where it cannot run. It is listed under Quarantine in the overview."
                                     ),
                                     Tone::Plain,
-                                    None,
+                                    id.map(Cmd::Restore),
                                 );
                             }
                             Err(e) => app.tell(e, Tone::Warn, None),
@@ -1463,6 +1508,91 @@ impl App {
                 }
             })),
         );
+    }
+
+    /// Put a quarantined file back where it was, and say so; a refusal is
+    /// shown in the warning tone.
+    fn restore(&self, id: String) {
+        let name = self
+            .model
+            .borrow()
+            .quarantine
+            .iter()
+            .find(|q| q.id == id)
+            .map_or("the file".to_string(), |q| text::quote(q.name()));
+        self.act_then(
+            Action::Restore { id },
+            Some(Box::new(move |app: &App, r| {
+                app.asked.replace(None);
+                match r {
+                    Ok(back) => {
+                        let place = back
+                            .as_deref()
+                            .and_then(|p| p.rsplit_once('/'))
+                            .map_or(String::new(), |(d, _)| {
+                                format!(" in {}", text::home_short(d))
+                            });
+                        app.leave_quarantined();
+                        app.tell(
+                            format!("Put {name} back{place}. Foil shows it as a threat again."),
+                            Tone::Warn,
+                            None,
+                        );
+                    }
+                    Err(e) => app.tell(e, Tone::Warn, None),
+                }
+            })),
+        );
+    }
+
+    /// Delete one quarantined file for good, or every one (`None`).
+    fn delete_quarantined(&self, id: Option<String>) {
+        let (action, done) = {
+            let m = self.model.borrow();
+            match id {
+                Some(id) => {
+                    let name = m
+                        .quarantine
+                        .iter()
+                        .find(|q| q.id == id)
+                        .map_or("the file".to_string(), |q| text::quote(q.name()));
+                    (
+                        Action::DeleteQuarantined { id },
+                        format!("Deleted {name} for good."),
+                    )
+                }
+                None => (
+                    Action::DeleteAllQuarantined,
+                    format!(
+                        "Deleted {} in quarantine for good.",
+                        match m.quarantine.len() {
+                            1 => "the file".to_string(),
+                            n => format!("all {n} files"),
+                        }
+                    ),
+                ),
+            }
+        };
+        self.act_then(
+            action,
+            Some(Box::new(move |app: &App, r| {
+                app.asked.replace(None);
+                match r {
+                    Ok(_) => {
+                        app.leave_quarantined();
+                        app.tell(done, Tone::Plain, None);
+                    }
+                    Err(e) => app.tell(e, Tone::Warn, None),
+                }
+            })),
+        );
+    }
+
+    /// The page of a file that left the quarantine goes with it.
+    fn leave_quarantined(&self) {
+        if matches!(self.sel.borrow().as_ref(), Some(Target::Quarantined(_))) {
+            self.sel.replace(None);
+        }
     }
 
     /// Start walking through everything that needs attention.
@@ -1821,6 +1951,11 @@ impl App {
         }
         w.scan_slow
             .set_visible(running && m.scan_progress.scanner == crate::model::ScannerKind::Fallback);
+        let skipped = text::scan_skipped(&m);
+        w.scan_skipped.set_visible(!skipped.is_empty());
+        if w.scan_skipped.label() != skipped {
+            w.scan_skipped.set_label(&skipped);
+        }
 
         w.net_summary.set_label(&text::net_summary(&m));
         w.files_summary.set_label(&text::files_summary(&m));
@@ -1911,7 +2046,7 @@ impl App {
         let stacked = w.mode.get().is_some_and(|m| m.stacked());
         if stacked {
             let m = self.model.borrow();
-            let ov = Page::Overview(inspector::overview(&m, self.folds()));
+            let ov = Page::Overview(self.overview(&m));
             let on_overview = matches!(page_now, Page::Overview(_));
             let extra = Extra {
                 opinion: self.opinion_for(&m, &Subject::Overview),
@@ -2304,6 +2439,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         notice: RefCell::new(None),
         folders_open: Cell::new(false),
         places_open: Cell::new(false),
+        quarantine_open: Cell::new(false),
         reloading: Cell::new(false),
         reload_again: Cell::new(false),
         reload_seq: Cell::new(0),
@@ -2577,6 +2713,12 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     ));
     scan_slow.set_visible(false);
     where_row.append(&scan_where);
+    let scan_skipped = label("", &["foil-muted", "foil-small", "foil-tnum"]);
+    scan_skipped.set_tooltip_text(Some(
+        "Files left out of this scan: sockets, pipes and device files, which hold nothing to scan, and files over the scanner's size limit.",
+    ));
+    scan_skipped.set_visible(false);
+    where_row.append(&scan_skipped);
     where_row.append(&scan_slow);
     files_panel.append(&where_row);
 
@@ -2700,6 +2842,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         scan_bar,
         scan_where,
         scan_slow,
+        scan_skipped,
         drawer,
         drawer_box,
         list,
@@ -2803,7 +2946,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
-/// `sig`, `focus:<same forms>`, `shot:<png path>` (the whole page),
+/// `sig`, `quarantine:<n>`, `quarantine-fold`, `focus:<same forms>`,
+/// `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
 /// `right`, `esc`, `?`, `tab`, `enter`.
@@ -2964,6 +3108,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
             "tab" => app.tab(false),
             "copy" => app.copy_main(),
             "places" => app.run(Cmd::OpenPlaces),
+            "quarantine-fold" => app.run(Cmd::ToggleQuarantine),
+            "folders-fold" => app.run(Cmd::ToggleFolders),
+            "p" | "Delete" => {
+                app.key_action(step);
+            }
             "quit-ask" => app.quit(),
             s if s.starts_with("menu:") => {
                 if let Some(t) = parse(&s[5..])
@@ -3075,6 +3224,8 @@ enum KeyCmd {
     Menu,
     Home,
     AddFolder,
+    PutBack,
+    Delete,
     Refresh,
     Settings,
     Help,
@@ -3226,6 +3377,18 @@ const KEYS: &[Binding] = {
             keys: &[(K::f, false), (K::F, false)],
             shown: "f",
             what: "add a folder to scan",
+        },
+        Binding {
+            cmd: KeyCmd::PutBack,
+            keys: &[(K::p, false), (K::P, false)],
+            shown: "p",
+            what: "put a file in quarantine back where it was",
+        },
+        Binding {
+            cmd: KeyCmd::Delete,
+            keys: &[(K::Delete, false), (K::KP_Delete, false)],
+            shown: "Delete",
+            what: "delete a file in quarantine for good (asks first)",
         },
         Binding {
             cmd: KeyCmd::Refresh,
@@ -3448,6 +3611,12 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::Yes => {
                 app.key_action("y");
             }
+            KeyCmd::PutBack => {
+                app.key_action("p");
+            }
+            KeyCmd::Delete => {
+                app.key_action("Delete");
+            }
             KeyCmd::No => {
                 app.key_action("n");
             }
@@ -3533,6 +3702,11 @@ fn parse_target(s: &str, m: &Model) -> Option<Target> {
         "scan-at" => Target::Scan(rest.parse().ok()?),
         "moment" => Target::Bucket(rest.parse().ok()?),
         "sig" => Target::Signatures,
+        "quarantined" => Target::Quarantined(rest.into()),
+        // By place in the list, for check steps.
+        "quarantine" => {
+            Target::Quarantined(m.quarantine.get(rest.parse::<usize>().ok()?)?.id.clone())
+        }
         _ => return None,
     })
 }
@@ -3546,6 +3720,7 @@ fn target_uri(t: &Target) -> String {
         Target::Scan(at) => format!("scan-at:{at}"),
         Target::Bucket(at) => format!("moment:{at}"),
         Target::Signatures => "sig".into(),
+        Target::Quarantined(id) => format!("quarantined:{id}"),
     }
 }
 

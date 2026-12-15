@@ -151,7 +151,11 @@ pub fn time_summary(m: &Model) -> String {
         let ago = (t.connections.len() - 1 - i) as u64 * t.bucket_secs;
         parts.push(format!("busiest at {}", clock(ago)));
     }
-    parts.push(plural(t.scans.len(), "scan", "scans"));
+    parts.push(match t.scans.len() {
+        // Nothing to count yet is not a zero.
+        0 => "no scans yet".into(),
+        n => plural(n, "scan", "scans"),
+    });
     let opened = m
         .open_ports
         .iter()
@@ -345,6 +349,15 @@ pub fn scan_where(m: &Model) -> String {
     }
 }
 
+/// Files a running scan left out so far because there is nothing to
+/// scan in them or they are too large: "3 skipped". Empty when none.
+pub fn scan_skipped(m: &Model) -> String {
+    match (&m.scan, m.scan_progress.skipped) {
+        (ScanState::Running { .. }, Some(n)) if n > 0 => format!("{} skipped", thousands(n)),
+        _ => String::new(),
+    }
+}
+
 /// The Scan button while a scan runs: "Stop · 34%".
 pub fn scan_button(m: &Model) -> String {
     match (&m.scan, m.scan_progress.fraction()) {
@@ -416,6 +429,30 @@ mod tests {
         let m = crate::model::demo();
         assert_eq!(scan_button(&m), "Scan now");
         assert_eq!(scan_where(&m), "");
+    }
+
+    #[test]
+    fn files_left_out_show_quietly_only_while_a_scan_runs_and_only_when_there_are_some() {
+        let mut m = super::super::demo::model("scan");
+        m.scan_progress.skipped = Some(0);
+        assert_eq!(scan_skipped(&m), "");
+        m.scan_progress.skipped = Some(1_204);
+        assert_eq!(scan_skipped(&m), "1,204 skipped");
+        let mut idle = crate::model::demo();
+        idle.scan_progress.skipped = Some(5);
+        assert_eq!(scan_skipped(&idle), "");
+    }
+
+    #[test]
+    fn before_the_first_scan_nothing_reads_as_zero() {
+        let m = super::super::demo::model("first");
+        assert!(
+            time_summary(&m).contains("no scans yet"),
+            "{}",
+            time_summary(&m)
+        );
+        assert!(!time_summary(&m).contains("0 scans"));
+        assert!(files_summary(&m).contains("not scanned yet"));
     }
 
     #[test]

@@ -96,6 +96,8 @@ Keys, read only, never written by Foil:
 | Menu, Shift+F10 | More for the thing with the focus ring: copy, block, stop… |
 | 0 | Globe back to its home view |
 | f | Add a folder to scan |
+| p | Put a file in quarantine back where it was |
+| Delete | Delete a file in quarantine for good (asks first) |
 | Ctrl+R, F5 | Look at the network and the firewall again now |
 | , | Settings |
 | ? | Show or hide these keys |

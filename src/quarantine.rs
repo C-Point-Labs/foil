@@ -49,7 +49,7 @@ impl Entry {
     }
 
     /// Whether `restore` can put it back (Foil knows where it came from).
-    #[allow(dead_code)] // for the window's quarantine list
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_restore(&self) -> bool {
         !self.original.is_empty()
     }
@@ -86,9 +86,8 @@ impl Default for Quarantine {
 /// places were on different filesystems.
 type Rename = dyn Fn(&Path, &Path) -> std::io::Result<()>;
 
-// `at`, `restore` and `delete` are for the window's quarantine list.
-#[allow(dead_code)]
 impl Quarantine {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn at(dir: impl Into<PathBuf>) -> Quarantine {
         Quarantine { dir: dir.into() }
     }
@@ -260,15 +259,13 @@ impl Quarantine {
                 .cloned()
                 .ok_or_else(|| {
                     std::io::Error::other(if plain_id(id) && self.dir.join(id).is_file() {
-                        "Foil does not know where this file came from, so it cannot put it back."
+                        UNKNOWN_ORIGIN
                     } else {
                         "That file is not in the quarantine."
                     })
                 })?;
             let Some(original) = entry.original_path() else {
-                return Err(std::io::Error::other(
-                    "Foil does not know where this file came from, so it cannot put it back.",
-                ));
+                return Err(std::io::Error::other(UNKNOWN_ORIGIN));
             };
             let held = self.dir.join(&entry.id);
             if !held.is_file() {
@@ -277,10 +274,7 @@ impl Quarantine {
             if let Some(parent) = original.parent()
                 && !parent.is_dir()
             {
-                return Err(std::io::Error::other(format!(
-                    "The folder {} no longer exists, so Foil cannot put the file back.",
-                    parent.display()
-                )));
+                return Err(std::io::Error::other(folder_gone(parent)));
             }
             // Claim the name first, so nothing that appears meanwhile is
             // overwritten.
@@ -292,10 +286,7 @@ impl Quarantine {
             {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    return Err(std::io::Error::other(format!(
-                        "There is already a file at {}; Foil does not overwrite it.",
-                        original.display()
-                    )));
+                    return Err(std::io::Error::other(already_there(&original)));
                 }
                 Err(e) => return Err(e),
             }
@@ -308,6 +299,34 @@ impl Quarantine {
             self.save(&index)?;
             Ok(original)
         })
+    }
+
+    /// Why `restore` would refuse `entry` now, in the sentence it would
+    /// use: Foil does not know where it came from, its folder is gone, or
+    /// something else is at its old place. `None` when it can go back.
+    pub fn restore_blocker(&self, entry: &Entry) -> Option<String> {
+        let Some(original) = entry.original_path() else {
+            return Some(UNKNOWN_ORIGIN.into());
+        };
+        if let Some(parent) = original.parent()
+            && !parent.is_dir()
+        {
+            return Some(folder_gone(parent));
+        }
+        if std::fs::symlink_metadata(&original).is_ok() {
+            return Some(already_there(&original));
+        }
+        None
+    }
+
+    /// Delete every quarantined file for good; how many went. Stops at the
+    /// first that cannot be deleted.
+    pub fn delete_all(&self) -> std::io::Result<usize> {
+        let ids: Vec<String> = self.list().into_iter().map(|e| e.id).collect();
+        for id in &ids {
+            self.delete(id)?;
+        }
+        Ok(ids.len())
     }
 
     /// Delete a quarantined file for good.
@@ -332,6 +351,23 @@ impl Quarantine {
             Ok(())
         })
     }
+}
+
+const UNKNOWN_ORIGIN: &str =
+    "Foil does not know where this file came from, so it cannot put it back.";
+
+fn folder_gone(parent: &Path) -> String {
+    format!(
+        "The folder {} no longer exists, so Foil cannot put the file back.",
+        parent.display()
+    )
+}
+
+fn already_there(original: &Path) -> String {
+    format!(
+        "There is already a file at {}; Foil does not overwrite it.",
+        original.display()
+    )
 }
 
 /// A quarantined file's name: `{time}-…`, no folders (so never the index,
@@ -581,6 +617,42 @@ mod tests {
         assert!(err.contains("does not know"), "{err}");
         q.delete("1700000000-old.exe").unwrap();
         assert!(q.list().is_empty());
+    }
+
+    #[test]
+    fn the_window_learns_why_a_file_cannot_go_back_before_it_tries() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("doc.exe");
+        std::fs::write(&f, "x").unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+        assert_eq!(q.restore_blocker(&e), None);
+        std::fs::write(&f, "another file with that name").unwrap();
+        let why = q.restore_blocker(&e).unwrap();
+        assert!(why.starts_with("There is already a file at"), "{why}");
+        // The same sentence restore itself refuses with.
+        assert_eq!(q.restore(&e.id).unwrap_err().to_string(), why);
+        let unknown = Entry {
+            original: String::new(),
+            ..e.clone()
+        };
+        assert!(
+            q.restore_blocker(&unknown)
+                .unwrap()
+                .contains("does not know")
+        );
+    }
+
+    #[test]
+    fn delete_all_empties_the_quarantine_and_says_how_many() {
+        let (tmp, q) = setup();
+        for n in ["a", "b", "c"] {
+            let f = tmp.path().join(n);
+            std::fs::write(&f, n).unwrap();
+            q.add(&f, "X", Some("h".into())).unwrap();
+        }
+        assert_eq!(q.delete_all().unwrap(), 3);
+        assert!(q.list().is_empty());
+        assert_eq!(q.delete_all().unwrap(), 0);
     }
 
     #[test]
