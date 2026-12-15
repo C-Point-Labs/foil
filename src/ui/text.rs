@@ -72,11 +72,13 @@ pub fn total_files(m: &Model) -> u64 {
 }
 
 pub fn net_summary(m: &Model) -> String {
-    format!(
-        "{} · {}",
-        plural(m.connections, "connection", "connections"),
-        plural(m.places.len(), "place", "places")
-    )
+    let mut parts = vec![plural(m.connections, "connection", "connections")];
+    // Counted only when the setting is on; never placed on the globe.
+    if let Some(n) = m.local_connections {
+        parts.push(format!("{n} local"));
+    }
+    parts.push(plural(m.places.len(), "place", "places"));
+    parts.join(" · ")
 }
 
 /// Files per tick on the disc's outer ring: about 20, rounded to a nice
@@ -132,6 +134,9 @@ pub fn files_summary(m: &Model) -> String {
 pub fn time_summary(m: &Model) -> String {
     let t = &m.timeline;
     let mut parts = Vec::new();
+    if !t.recording {
+        parts.push("History is off".to_string());
+    }
     if let Some(i) = super::timeline::peak(&t.connections) {
         let ago = (t.connections.len() - 1 - i) as u64 * t.bucket_secs;
         parts.push(format!("busiest at {}", clock(ago)));
@@ -222,6 +227,11 @@ mod tests {
     fn demo_summaries_match_the_mockup() {
         let m = crate::model::demo();
         assert_eq!(net_summary(&m), "63 connections · 7 places");
+        let mut l = m.clone();
+        l.local_connections = Some(4);
+        assert_eq!(net_summary(&l), "63 connections · 4 local · 7 places");
+        l.timeline.recording = false;
+        assert!(time_summary(&l).starts_with("History is off · "));
         assert_eq!(
             files_summary(&m),
             "11,641 files · clean · 1 tick ≈ 20 files"

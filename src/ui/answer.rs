@@ -1,8 +1,8 @@
-//! Claude's answer as readable text: the verdict first, with the app's own
+//! A second opinion as readable text: the verdict first, with the app's own
 //! marker; bullets with a hanging indent; commands in a box you can copy.
 //! The answer may still be growing, so every prefix must parse sensibly.
 
-/// How serious Claude thinks it is, from the answer's first line.
+/// How serious the agent thinks it is, from the answer's first line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Safe,

@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Install Foil for the current user (no root needed): binary, launcher, icon.
+# Install Foil for the current user: binary, launcher, icon, and the small
+# helper that lets Foil block things in the firewall. Foil itself never runs
+# as root; only putting the helper in place asks for your password (sudo),
+# once. Decline it and Foil sets the helper up from its window the first time
+# you block something. --no-helper skips it; --remove-helper takes it away
+# again, with every block Foil added.
 # Safe to run again. --no-build installs only the launcher entry and icon.
 # --geoip also downloads DB-IP's free city database (CC BY 4.0, ~125 MB) so
 # Foil can show where connections go; run it again monthly to refresh.
@@ -13,12 +18,24 @@ data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 icons="$data_home/icons/hicolor"
 apps="$data_home/applications"
 
-build=1 geoip=0
+helper_staged="$data_home/foil/foil-helper"
+helper_installed=/usr/local/lib/foil/foil-helper
+
+build=1 geoip=0 helper=1
 for arg in "$@"; do
   case $arg in
     --no-build) build=0 ;;
     --geoip) geoip=1 ;;
-    *) echo "usage: bin/install [--no-build] [--geoip]" >&2; exit 2 ;;
+    --no-helper) helper=0 ;;
+    --remove-helper)
+      if [[ -x $helper_installed ]]; then
+        sudo "$helper_installed" uninstall
+        echo "Removed Foil's helper and every block Foil added to the firewall."
+      else
+        echo "Foil's helper is not installed."
+      fi
+      exit 0 ;;
+    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--remove-helper]" >&2; exit 2 ;;
   esac
 done
 
@@ -60,10 +77,34 @@ fi
 if ((build)); then
   cargo build --release --quiet
   install -Dm755 target/release/foil "$bin_dir/foil"
+
+  # The helper: a copy Foil can set up from its window, and (with your
+  # password) the root-owned one the firewall changes go through.
+  (cd helper && cargo build --release --quiet)
+  install -dm700 "$data_home/foil"
+  install -m755 helper/target/release/foil-helper "$helper_staged.new"
+  mv -f "$helper_staged.new" "$helper_staged"
+  if ((helper)) && ! cmp -s "$helper_staged" "$helper_installed"; then
+    echo "Foil's firewall helper needs your password once (it is the only part that runs as root):"
+    if sudo "$helper_staged" install; then
+      echo "Installed Foil's firewall helper."
+    else
+      echo "Skipped. Foil will ask for it in its window the first time you block something."
+    fi
+  fi
 fi
 
 # Icon first: a new desktop entry makes launchers rescan icons.
-install -Dm644 "data/$app.svg" "$icons/scalable/apps/$app.svg"
+icon="$icons/scalable/apps/$app.svg"
+# On Omarchy the Papercraft icon set draws app icons in the theme's colors.
+# Give it Foil's template and step aside, so it links its own drawing here.
+if command -v omarchy-theme-set-icons >/dev/null; then
+  install -Dm644 "data/$app.svg.tpl" "$HOME/.config/omarchy/icons/papercraft/$app.svg.tpl"
+  [[ -L $icon ]] || rm -f "$icon"
+  omarchy-theme-set-icons || true
+fi
+# Anywhere else, or under an icon set that draws nothing: the plain icon.
+[[ -e $icon ]] || install -Dm644 "data/$app.svg" "$icon"
 touch "$icons"
 gtk-update-icon-cache -qtf "$icons" 2>/dev/null || true
 

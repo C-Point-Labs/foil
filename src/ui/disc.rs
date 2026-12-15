@@ -3,7 +3,7 @@
 //! about one tick per 20 files, bright where the last scan checked.
 
 use super::canvas::{Out, Painter, Shape, pen};
-use super::labels::{self, Below, GAP, LINES, PAD, STEP, Sides, below, busiest, stack};
+use super::labels::{self, Below, Cut, GAP, Grow, LINES, PAD, Sides, busiest, stack};
 use super::text::{files_per_tick, thousands, total_files};
 use super::{App, Target};
 use crate::model::{Folder, Model, ScanState, Threat};
@@ -31,7 +31,13 @@ pub fn has_threat(f: &Folder) -> bool {
     f.threats.iter().any(|t| !t.quarantined) || f.children.iter().any(has_threat)
 }
 
-pub struct Disc;
+#[derive(Default)]
+pub struct Disc {
+    /// Label column widths, grown with the set of folders.
+    cols: Grow,
+    /// What the label columns needed at the last draw, for `height_for`.
+    need: std::cell::Cell<[f64; 2]>,
+}
 
 /// An annular sector; angles clockwise from twelve o'clock, in radians.
 fn sector(cr: &cairo::Context, cx: f64, cy: f64, r0: f64, r1: f64, a0: f64, a1: f64) {
@@ -78,7 +84,7 @@ impl Painter for Disc {
             .with(|s| s.borrow().upgrade())
             .map_or(0, |a| a.model.borrow().folders.len());
         let (bh, lh) = LINES.with(|l| l.get());
-        labels::height(width as f64, n, bh, lh)
+        labels::height(width as f64, n, bh, lh, self.need.get())
     }
 
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out) {
@@ -125,15 +131,21 @@ impl Painter for Disc {
                 .iter()
                 .zip(&on_right)
                 .filter(|(_, r)| **r == right)
-                .map(|((a, b), _)| pen::size(a).0.max(pen::size(b).0))
+                .map(|((a, b), _)| pen::size(a).0.max(pen::size(b).0 + pen::SWATCH + 4.0))
                 .fold(0.0f64, f64::max)
         };
-        let under = below(w);
+        let need = self
+            .cols
+            .get(w, [widest(false).ceil(), widest(true).ceil()]);
+        self.need.set(need);
+        // Columns that do not fit beside the disc become a legend under it.
+        let under = labels::under(w, need);
+        let row = labels::legend_row(bh, lh);
         let (outer, cx, cy, cols) = if under {
-            let b = Below::new(w);
+            let b = Below::new(w, h, segs.len(), row);
             (b.r, b.cx, b.cy, [0.0, 0.0])
         } else {
-            let sd = Sides::new(w, (h / 2.0 - pad).max(30.0), [widest(false), widest(true)]);
+            let sd = Sides::new(w, (h / 2.0 - pad).max(30.0), need);
             (sd.r, sd.cx, h / 2.0, sd.col)
         };
         // Geometry is in units of the mock-up, where the tick ring ends at 241.
@@ -173,21 +185,24 @@ impl Painter for Disc {
         let hit_sector = |out: &mut Out, tg: Target, r0: f64, r1: f64, a0: f64, a1: f64| {
             out.hit(tg, Shape::Sector(cx, cy, r(r0), r(r1), a0, a1));
         };
-        for seg in &segs {
+        for (fi, seg) in segs.iter().enumerate() {
             let f = seg.folder;
             let ft = Target::Folder(f.path.clone());
             let bad = has_threat(f);
+            // Each folder its own tint; threats keep the status colour.
+            let tint = app.folder_colour(fi, 0);
+            let mark = app.folder_colour(fi, 2);
             let mut fill = app.blend(|sel| match sel {
-                Some(Target::Folder(p)) if *p == f.path => t.fg,
                 _ if bad => t.bad_dim,
+                Some(Target::Folder(p)) if *p == f.path => mark,
                 _ if uncounted => t.sub,
-                _ => t.seg,
+                _ => tint,
             });
             if app.is_hover(&ft) && !app.is_sel(&ft) {
                 fill = fill.mix(t.fg, 0.18);
             }
             sector(cr, cx, cy, r(98.0), r(150.0), seg.a0, seg.a1);
-            pen::set(cr, fill);
+            pen::area(cr, fill);
             let _ = cr.fill();
 
             let kids: Vec<(&Folder, f64, f64)> = if uncounted {
@@ -214,15 +229,15 @@ impl Painter for Disc {
                 let cbad = has_threat(c);
                 let mut fill = app.blend(|sel| match sel {
                     _ if cbad => t.bad,
-                    Some(Target::Folder(p)) if own && *p == c.path => t.fg,
-                    Some(Target::Folder(p)) if *p == f.path => t.seg_hi,
-                    _ => t.sub,
+                    Some(Target::Folder(p)) if own && *p == c.path => mark,
+                    Some(Target::Folder(p)) if *p == f.path => tint,
+                    _ => app.folder_colour(fi, 1),
                 });
                 if app.is_hover(&ct) && !app.is_sel(&ct) {
                     fill = fill.mix(t.fg, 0.18);
                 }
                 sector(cr, cx, cy, r(155.0), r(206.0), *a0, *a1);
-                pen::set(cr, fill);
+                pen::area(cr, fill);
                 let _ = cr.fill();
                 // Selected: an outline too, so even a red slice shows it.
                 if own && app.is_sel(&ct) {
@@ -252,17 +267,19 @@ impl Painter for Disc {
         // never touching; or listed under the disc when it is narrow.
         let mut shown: Vec<(usize, f64, f64, bool, f64)> = Vec::new();
         let mut mores: Vec<(usize, f64, f64, bool)> = Vec::new();
+        let mut nums: Vec<Option<usize>> = vec![None; segs.len()];
         if under {
-            let b = Below::new(w);
+            let b = Below::new(w, h, segs.len(), row);
             let weights: Vec<u64> = segs.iter().map(|sg| sg.folder.files).collect();
             let (order, hidden) = busiest(&weights);
             for (k, &i) in order.iter().enumerate() {
-                let (x, y) = b.cell(k, bh);
+                let (x, y) = b.cell(k, row);
                 shown.push((i, x, y, false, b.col_w));
+                nums[i] = Some(k + 1);
             }
             if hidden > 0 {
                 let rows = order.len().div_ceil(b.cols) as f64;
-                mores.push((hidden, PAD, b.top + rows * (bh + STEP), false));
+                mores.push((hidden, PAD, b.top + rows * row, false));
             }
         } else {
             for right in [false, true] {
@@ -299,14 +316,52 @@ impl Painter for Disc {
             let f = sg.folder;
             let ft = Target::Folder(f.path.clone());
             let (a, b) = &labels[i];
-            pen::cap(a, lw);
-            pen::cap(b, lw);
+            if under {
+                // One legend line, and its number just outside the slice.
+                let lit = app.is_sel(&ft) || app.is_hover(&ft);
+                let ink = if lit { t.strong } else { t.fg };
+                let n = nums[i].unwrap_or(0);
+                let used = labels::legend_line(
+                    out,
+                    x,
+                    top,
+                    lw,
+                    n,
+                    a,
+                    // The panel header says these are files.
+                    b.text().trim_end_matches(" files"),
+                    Cut::Path,
+                    ink,
+                    t.muted,
+                );
+                let (sx, sy) = labels::legend_swatch(out, x, top, a);
+                pen::swatch(cr, sx, sy, app.folder_colour(i, 2));
+                let (mx, my) = polar(cx, cy, r(262.0), segs_mid[i]);
+                labels::legend_mark(out, mx, my, n, if lit { t.strong } else { t.muted });
+                let rect = (x - 4.0, top - 2.0, used + 8.0, row);
+                out.hit(ft.clone(), Shape::Rect(rect.0, rect.1, rect.2, rect.3));
+                if app.is_focus(&ft) {
+                    pen::focus_rect(cr, rect.0, rect.1, rect.2, rect.3, t.accent);
+                }
+                continue;
+            }
+            pen::fit(a, lw, Cut::Path);
+            pen::fit(b, lw - pen::SWATCH - 4.0, Cut::End);
             let (aw, ah) = pen::size(a);
             let (bw, _) = pen::size(b);
             let x_of = |tw: f64| if flush_right { x - tw } else { x };
             let lit = app.is_sel(&ft) || app.is_hover(&ft);
             out.text(a, x_of(aw), top, if lit { t.strong } else { t.fg });
             out.text(b, x_of(bw), top + ah, t.muted);
+            // The folder's colour, on the label's outer side.
+            let (_, bh2) = pen::size(b);
+            let sy = top + ah + bh2 / 2.0 - pen::SWATCH / 2.0;
+            let sx = if flush_right {
+                x_of(bw) - pen::SWATCH - 4.0
+            } else {
+                x + bw + 4.0
+            };
+            pen::swatch(cr, sx, sy, app.folder_colour(i, 2));
             if !under {
                 let (lx0, ly0) = polar(cx, cy, r(246.0), segs_mid[i]);
                 pen::set(cr, if lit { t.fg } else { t.mid });

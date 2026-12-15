@@ -174,16 +174,23 @@ pub fn places(snap: &Snapshot, db: Option<&dyn Locate>) -> Vec<Place> {
     let ranked = |m: HashMap<String, usize>| {
         let mut v: Vec<(String, usize)> = m.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        v.into_iter().map(|(k, _)| k).collect()
+        v
     };
     let mut out: Vec<Place> = by_label
         .into_iter()
-        .map(|(label, a)| Place {
-            label,
-            at: a.at,
-            addresses: ranked(a.addresses),
-            programs: ranked(a.programs),
-            connections: a.n,
+        .map(|(label, a)| {
+            let (programs, program_connections) = ranked(a.programs)
+                .into_iter()
+                .map(|(k, n)| (k, n.min(u32::MAX as usize) as u32))
+                .unzip();
+            Place {
+                label,
+                at: a.at,
+                addresses: ranked(a.addresses).into_iter().map(|(k, _)| k).collect(),
+                programs,
+                program_connections,
+                connections: a.n,
+            }
         })
         .collect();
     out.sort_by(|a, b| {
@@ -263,6 +270,7 @@ mod tests {
             inode: 1,
             process: Some(process.into()),
             pid: Some(1),
+            shielded: false,
         }
     }
 
@@ -337,6 +345,7 @@ mod tests {
         assert_eq!(p[0].connections, 3);
         assert_eq!(p[0].addresses, ["8.8.8.8", "8.8.4.4"]);
         assert_eq!(p[0].programs, ["firefox", "node"]);
+        assert_eq!(p[0].program_connections.len(), 2);
         assert_eq!(p[1].label, "Frankfurt am Main, DE");
         assert_eq!(
             p[1].addresses,

@@ -372,6 +372,7 @@ mod tests {
             inode: port as u64,
             process: Some(process.into()),
             pid: Some(1),
+            shielded: false,
         }
     }
 

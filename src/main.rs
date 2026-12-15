@@ -2,6 +2,7 @@
 
 mod ai;
 mod expected;
+mod firewall;
 mod folders;
 mod geo;
 mod history;
@@ -10,7 +11,9 @@ mod land;
 mod live;
 mod model;
 mod net;
+mod protect;
 mod scan;
+mod settings;
 mod status;
 mod theme;
 mod ui;
@@ -22,6 +25,12 @@ Usage:
   foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
   foil --scan [PATH…]  Scan PATHs (default: Downloads, Documents, Desktop, autostart)
                        and save the result for the dashboard (exit 1 if infected)
+  foil --firewall      Show what the firewall does and what Foil changed in it
+  foil --block [--keep] ADDRESS|PORT/PROTO…
+                       Block an address or close a port (until restart, or --keep);
+                       shows the rule, then asks for your password
+  foil --unblock ADDRESS|PORT/PROTO… | --all
+                       Remove blocks Foil added
   foil --version
 ";
 
@@ -38,6 +47,7 @@ fn main() -> std::process::ExitCode {
         }
         Some("--self-check") => self_check(),
         Some("--scan") => scan_cli(&args[1..]),
+        Some("--firewall" | "--block" | "--unblock") => firewall::cli(&args),
         Some("--version") => {
             println!("foil {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
@@ -95,7 +105,12 @@ fn self_check() -> std::process::ExitCode {
     for line in live::facts() {
         println!("{line}");
     }
-    println!("claude:   {}", ai::describe_backend());
+    for line in firewall::facts(&snap) {
+        println!("{line}");
+    }
+    for line in ai::describe_agents() {
+        println!("{line}");
+    }
     if verdict.level == status::Level::Ok {
         std::process::ExitCode::SUCCESS
     } else {

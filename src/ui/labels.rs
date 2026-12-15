@@ -7,9 +7,11 @@
 use std::cmp::Reverse;
 
 /// The smallest diameter a drawing is shown at, in pixels.
-pub const MIN_D: f64 = 280.0;
+pub const MIN_D: f64 = 250.0;
 /// The narrowest label column worth showing beside a drawing.
 pub const MIN_COL: f64 = 80.0;
+/// The widest a label column may be, as a share of the pane.
+pub const MAX_COL: f64 = 0.38;
 /// Between the drawing's edge and a label column.
 pub const GAP: f64 = 24.0;
 pub const PAD: f64 = 6.0;
@@ -23,29 +25,107 @@ thread_local! {
     pub static LINES: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((34.0, 15.0)) };
 }
 
-/// Too narrow for columns beside the drawing: labels go underneath.
-pub fn below(w: f64) -> bool {
-    w < MIN_D + 2.0 * (MIN_COL + GAP + PAD)
+/// The narrowest pane that holds the drawing at its minimum with label
+/// columns as wide as `need` (each capped at `MAX_COL` of the pane).
+pub fn beside_from(need: [f64; 2]) -> f64 {
+    let sides = need.iter().filter(|c| **c > 0.0).count() as f64;
+    let total = need[0].max(MIN_COL) + need[1].max(MIN_COL);
+    // Solve w = MIN_D + 2 PAD + gaps + min(total, 2 MAX_COL w) for w.
+    let fixed = MIN_D + 2.0 * PAD + sides.max(1.0) * GAP;
+    let at_cap = fixed / (1.0 - 2.0 * MAX_COL);
+    (fixed + total)
+        .min(at_cap)
+        .max(MIN_D + 2.0 * (MIN_COL + GAP + PAD))
+}
+
+/// Labels go in a legend under the drawing: the columns they need do not
+/// fit beside it.
+pub fn under(w: f64, need: [f64; 2]) -> bool {
+    w < beside_from(need)
+}
+
+/// One legend row: a name line and a little air.
+pub fn legend_row(bh: f64, lh: f64) -> f64 {
+    (bh - lh).max(lh) + 2.0
+}
+
+/// One legend line under a drawing: its number, the name (cut to fit) and
+/// the count, in a column `w` wide. Returns the width it took.
+#[allow(clippy::too_many_arguments)]
+pub fn legend_line(
+    out: &mut super::canvas::Out,
+    x: f64,
+    y: f64,
+    w: f64,
+    n: usize,
+    name: &gtk::pango::Layout,
+    count: &str,
+    cut: Cut,
+    ink: crate::theme::Rgb,
+    muted: crate::theme::Rgb,
+) -> f64 {
+    use super::canvas::pen;
+    let num = pen::text(&out.pc, &n.to_string(), 0.6, false);
+    let numw = pen::size(&pen::text(&out.pc, "00", 0.6, false)).0 + 6.0;
+    let c = pen::text(&out.pc, count, 0.6, false);
+    let cw = pen::size(&c).0;
+    let (_, nh) = pen::size(name);
+    let (_, ch) = pen::size(&c);
+    pen::fit(name, (w - numw - cw - 8.0).max(24.0), cut);
+    let aw = pen::size(name).0;
+    let base = y + nh - ch;
+    out.text(&num, x, base, muted);
+    out.text(name, x + numw, y, ink);
+    out.text(&c, x + numw + aw + 8.0, base, muted);
+    numw + aw + 8.0 + cw
+}
+
+/// Where a legend line's colour square goes: between number and name
+/// (legend numbers have one digit, so the second digit's room is free).
+pub fn legend_swatch(
+    out: &super::canvas::Out,
+    x: f64,
+    y: f64,
+    name: &gtk::pango::Layout,
+) -> (f64, f64) {
+    use super::canvas::pen;
+    let numw = pen::size(&pen::text(&out.pc, "00", 0.6, false)).0 + 6.0;
+    let (_, nh) = pen::size(name);
+    (
+        x + numw - pen::SWATCH - 3.0,
+        y + nh / 2.0 - pen::SWATCH / 2.0,
+    )
+}
+
+/// A drawing's mark for legend entry `n`, beside its point.
+pub fn legend_mark(out: &mut super::canvas::Out, x: f64, y: f64, n: usize, ink: crate::theme::Rgb) {
+    use super::canvas::pen;
+    let l = pen::text(&out.pc, &n.to_string(), 0.58, true);
+    let (w, h) = pen::size(&l);
+    out.text(&l, x - w / 2.0, y - h / 2.0, ink);
 }
 
 /// Panel height for a drawing `w` wide with `n` labels of `bh` (two lines)
 /// and a small line of `lh`.
-pub fn height(w: f64, n: usize, bh: f64, lh: f64) -> i32 {
-    let under = |w: f64| {
-        let b = Below::new(w);
-        let shown = n.min(MAX_BELOW);
-        let rows = shown.div_ceil(b.cols) as f64;
-        let more = if n > shown { lh + 4.0 } else { 0.0 };
-        b.top + rows * (bh + STEP) + more + PAD
+pub fn height(w: f64, n: usize, bh: f64, lh: f64, need: [f64; 2]) -> i32 {
+    let row = legend_row(bh, lh);
+    let under_h = |w: f64| {
+        let b = Below::new(w, f64::INFINITY, n, row);
+        b.top + b.rows as f64 * row + PAD
     };
-    if below(w) {
-        return under(w).ceil() as i32;
+    let edge = beside_from(need);
+    if w < edge {
+        return under_h(w).ceil() as i32;
     }
-    // Never shorter than just below the switch: GTK needs the height to grow
-    // (or stay) as the width grows.
-    let beside = (w * 0.6).clamp(MIN_D + 2.0 * PAD + 24.0, 480.0);
-    let edge = MIN_D + 2.0 * (MIN_COL + GAP + PAD) - 1.0;
-    beside.max(under(edge)).ceil() as i32
+    // As tall as the drawing the columns leave room for, so there is no
+    // empty band above and below it. Never shorter than just below the
+    // switch: GTK needs the height to grow (or stay) as the width grows.
+    let cap = w * MAX_COL;
+    let sides = need.iter().filter(|c| **c > 0.0).count() as f64;
+    let room = w - 2.0 * PAD - sides * GAP - need[0].min(cap) - need[1].min(cap);
+    let r = (room / 2.0).clamp(MIN_D / 2.0, MAX_R);
+    let beside = 2.0 * r + 2.0 * PAD + 24.0;
+    beside.max(under_h(edge - 1.0)).ceil() as i32
 }
 
 /// Labels beside the drawing: its radius and centre, and each column's width
@@ -60,6 +140,8 @@ impl Sides {
     /// `r_fit` is the largest radius the height allows; `natural` the widest
     /// label on each side.
     pub fn new(w: f64, r_fit: f64, natural: [f64; 2]) -> Sides {
+        let cap = w * MAX_COL;
+        let natural = natural.map(|c| c.min(cap));
         let gaps = natural.iter().filter(|c| **c > 0.0).count() as f64 * GAP;
         let min_r = (MIN_D / 2.0).min(r_fit);
         let r = r_fit
@@ -89,66 +171,159 @@ impl Sides {
     }
 }
 
-/// A drawing whose labels must not move it (the globe turns under them):
-/// radius, centre x and the width of each label column depend only on the
-/// pane, never on the labels.
-pub struct Fixed {
-    pub r: f64,
-    pub cx: f64,
-    pub col: f64,
+/// Label column widths that only grow while the pane keeps its width, so a
+/// label coming and going (or a count changing) never moves the drawing.
+/// A new pane width starts over from what the labels need now.
+#[derive(Default)]
+pub struct Grow {
+    at: std::cell::Cell<f64>,
+    need: std::cell::Cell<[f64; 2]>,
 }
 
-impl Fixed {
-    pub fn new(w: f64, r_fit: f64) -> Fixed {
-        let col = (w * 0.2).clamp(MIN_COL, 220.0);
-        let r = r_fit
-            .min((w - 2.0 * PAD - 2.0 * GAP - 2.0 * col) / 2.0)
-            .max((MIN_D / 2.0).min(r_fit));
-        let col = ((w - 2.0 * PAD - 2.0 * GAP - 2.0 * r) / 2.0).clamp(0.0, 260.0);
-        Fixed {
-            r,
-            cx: w / 2.0,
-            col,
-        }
+impl Grow {
+    pub fn get(&self, w: f64, need: [f64; 2]) -> [f64; 2] {
+        let had = self.need.get();
+        let now = if self.at.replace(w) == w {
+            [had[0].max(need[0]), had[1].max(need[1])]
+        } else {
+            need
+        };
+        self.need.set(now);
+        now
     }
 }
 
-/// Labels under the drawing, in a grid of one or two columns.
+/// How a label too long for its column is cut.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cut {
+    /// From the end: "counting…".
+    End,
+    /// The name's long middle, keeping the country: "San Franc…, US".
+    Place,
+    /// The words, keeping the count: "transmissi… · 16".
+    Count,
+    /// A path: its last folder first ("…/applications"), then its end.
+    Path,
+}
+
+/// The longest form of `s`, cut as `how` says, for which `fits` holds; the
+/// shortest form when none does.
+pub fn shorten(s: &str, how: Cut, fits: &dyn Fn(&str) -> bool) -> String {
+    if fits(s) {
+        return s.to_string();
+    }
+    let split = |sep: &str| s.rfind(sep).map(|i| (&s[..i], &s[i..]));
+    let (prefix, head, tail): (&str, &str, &str) = match how {
+        Cut::End => ("", s, ""),
+        Cut::Place => split(", ").map_or(("", s, ""), |(h, t)| ("", h, t)),
+        Cut::Count => split(" · ").map_or(("", s, ""), |(h, t)| ("", h, t)),
+        Cut::Path => {
+            let body = s.trim_end_matches('/');
+            match body.rfind('/') {
+                // More than "~/name": try "…/last" whole first.
+                Some(i) if body[..i].contains('/') => {
+                    let last = &body[i + 1..];
+                    let whole = format!("…/{last}");
+                    if fits(&whole) {
+                        return whole;
+                    }
+                    ("…/", last, "")
+                }
+                _ => ("", body, ""),
+            }
+        }
+    };
+    let chars: Vec<char> = head.chars().collect();
+    let make = |k: usize| {
+        let mut out = String::from(prefix);
+        let kept: String = chars[..k].iter().collect();
+        out.push_str(kept.trim_end());
+        out.push('…');
+        out.push_str(tail);
+        out
+    };
+    // The longest cut that fits; at least one letter of the name.
+    let (mut lo, mut hi) = (1usize, chars.len().saturating_sub(1).max(1));
+    if !fits(&make(lo)) {
+        return make(lo);
+    }
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(&make(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    make(lo)
+}
+
+/// Labels under the drawing: a numbered legend, one line each, in one or
+/// two columns. The drawing keeps its minimum unless the height cannot
+/// hold it and the legend; then it gives way rather than be cut.
 pub struct Below {
     pub r: f64,
     pub cx: f64,
     pub cy: f64,
     pub cols: usize,
     pub col_w: f64,
-    /// Where the first row of labels starts.
+    /// Where the first row of the legend starts.
     pub top: f64,
+    /// Legend rows, a "+N more" line included.
+    pub rows: usize,
 }
 
+/// The largest radius a drawing is shown at.
+pub const MAX_R: f64 = 230.0;
+/// Between the drawing and its legend.
+pub const LEGEND_GAP: f64 = 10.0;
+
 impl Below {
-    pub fn new(w: f64) -> Below {
-        let r = (MIN_D / 2.0).min((w - 2.0 * PAD) / 2.0).max(20.0);
+    /// `n` labels in rows `row` high, in a pane `w` by `h`.
+    pub fn new(w: f64, h: f64, n: usize, row: f64) -> Below {
         let cols = if w >= 2.0 * MIN_COL + 2.0 * PAD + 16.0 {
             2
         } else {
             1
         };
+        let shown = n.min(MAX_BELOW);
+        let rows = shown.div_ceil(cols) + usize::from(n > shown);
+        let legend = rows as f64 * row;
+        // As large as the pane allows (as beside: up to 230), the
+        // minimum where the width holds it.
+        // Its height free (stacked, measuring): the minimum, so the page
+        // never grows as the window narrows. Given a height: as large as
+        // the pane allows.
+        let largest = if h.is_finite() { MAX_R } else { MIN_D / 2.0 };
+        let r = largest
+            .min((w - 2.0 * PAD) / 2.0)
+            .min((h - 2.0 * PAD - LEGEND_GAP - legend) / 2.0)
+            .max(40.0);
         let col_w = (w - 2.0 * PAD - 16.0 * (cols - 1) as f64) / cols as f64;
+        // The drawing and its legend as one block, centred in the height.
+        let block = 2.0 * r + LEGEND_GAP + legend;
+        let y0 = if h.is_finite() {
+            ((h - block) / 2.0).max(PAD)
+        } else {
+            PAD
+        };
         Below {
             r,
             cx: w / 2.0,
-            cy: PAD + r,
+            cy: y0 + r,
             cols,
             col_w,
-            top: 2.0 * r + PAD + 16.0,
+            top: y0 + 2.0 * r + LEGEND_GAP,
+            rows,
         }
     }
 
-    /// Where label `k` (busiest first) goes: its top-left corner.
-    pub fn cell(&self, k: usize, bh: f64) -> (f64, f64) {
-        let (row, col) = (k / self.cols, k % self.cols);
+    /// Where legend entry `k` goes: its top-left corner.
+    pub fn cell(&self, k: usize, row: f64) -> (f64, f64) {
+        let (r, c) = (k / self.cols, k % self.cols);
         (
-            PAD + col as f64 * (self.col_w + 16.0),
-            self.top + row as f64 * (bh + STEP),
+            PAD + c as f64 * (self.col_w + 16.0),
+            self.top + r as f64 * row,
         )
     }
 }
@@ -236,7 +411,10 @@ mod tests {
         // Roomy: everything at natural width, drawing as big as the height allows.
         let s = Sides::new(1400.0, 200.0, [150.0, 150.0]);
         assert_eq!((s.r, s.col), (200.0, [150.0, 150.0]));
-        assert!(below(400.0) && !below(640.0));
+        // Measured columns decide: short names fit beside, long ones go under.
+        assert!(!under(560.0, [120.0, 100.0]));
+        assert!(under(400.0, [120.0, 100.0]));
+        assert!(under(560.0, [220.0, 200.0]));
     }
 
     #[test]
@@ -259,13 +437,43 @@ mod tests {
     }
 
     #[test]
-    fn fixed_layout_is_centred_and_fits() {
-        for w in [500.0, 640.0, 900.0, 1400.0] {
-            let f = Fixed::new(w, 200.0);
-            assert_eq!(f.cx, w / 2.0);
-            assert!(f.r >= MIN_D / 2.0);
-            assert!(2.0 * (f.r + GAP + f.col) + 2.0 * PAD <= w + 0.5, "w {w}");
-        }
+    fn columns_only_grow_until_the_pane_changes() {
+        let g = Grow::default();
+        assert_eq!(g.get(500.0, [100.0, 80.0]), [100.0, 80.0]);
+        assert_eq!(g.get(500.0, [60.0, 120.0]), [100.0, 120.0]);
+        assert_eq!(g.get(640.0, [60.0, 70.0]), [60.0, 70.0]);
+    }
+
+    #[test]
+    fn long_labels_lose_their_middle_not_their_facts() {
+        let fits = |n: usize| move |t: &str| t.chars().count() <= n;
+        assert_eq!(
+            shorten("Helsinki, FI", Cut::Place, &fits(20)),
+            "Helsinki, FI"
+        );
+        assert_eq!(
+            shorten("San Francisco, US", Cut::Place, &fits(14)),
+            "San Franc…, US"
+        );
+        assert_eq!(
+            shorten("transmission +1 · 16", Cut::Count, &fits(15)),
+            "transmiss… · 16"
+        );
+        assert_eq!(
+            shorten("~/.local/share/applications", Cut::Path, &fits(15)),
+            "…/applications"
+        );
+        assert_eq!(
+            shorten("~/.local/share/applications", Cut::Path, &fits(9)),
+            "…/applic…"
+        );
+        assert_eq!(shorten("~/Documents", Cut::Path, &fits(8)), "~/Docum…");
+        assert_eq!(shorten("counting…", Cut::End, &fits(5)), "coun…");
+        // Never a space before the cut.
+        assert_eq!(
+            shorten("transmission +1 · 16", Cut::Count, &fits(19)),
+            "transmission… · 16"
+        );
     }
 
     #[test]
@@ -273,7 +481,7 @@ mod tests {
         for n in [0, 3, 7, 12] {
             let mut last = 0;
             for w in (200..1600).step_by(7) {
-                let h = height(w as f64, n, 34.0, 15.0);
+                let h = height(w as f64, n, 34.0, 15.0, [120.0, 100.0]);
                 assert!(h >= last, "n {n} w {w}: {h} < {last}");
                 last = h;
             }

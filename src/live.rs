@@ -10,7 +10,7 @@ use crate::folders::{FolderCount, LOOSE, Saved, Target};
 use crate::geo::{self, GeoDb, Locate};
 use crate::history::History;
 use crate::model::{
-    Action, ClaudeState, Folder, GeoPoint, Model, OpenPort, Place, ScanState, Subject, Threat,
+    Action, AgentState, Folder, GeoPoint, Model, OpenPort, Place, ScanState, Subject, Threat,
     Timeline, Verdict,
 };
 use crate::net::Snapshot;
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 struct Shared {
     scan: Option<Progress>,
     stop: Arc<AtomicBool>,
-    claude: ClaudeState,
+    agent: AgentState,
     answers: Vec<(Subject, String)>,
     /// Cancels the question being answered; replaced for every question.
     asking: Arc<AtomicBool>,
@@ -44,6 +44,37 @@ pub struct Live {
     geo: Option<GeoDb>,
     home: Option<GeoPoint>,
     revision: AtomicU64,
+    /// The last network reading and when it was taken; reused until it is
+    /// older than the refresh interval in Settings.
+    net: Mutex<Option<(Instant, Snapshot, Vec<Place>)>>,
+    slots: Mutex<Slots>,
+}
+
+/// Colour slots per program, for the life of the process; nothing saved.
+#[derive(Default)]
+pub struct Slots(HashMap<String, u8>);
+
+impl Slots {
+    /// Keep each program's slot; give new ones the lowest free slot in
+    /// list order. A slot is freed only when its program is in neither the
+    /// live list nor the timeline, i.e. absent from `programs`.
+    pub fn assign(&mut self, programs: &mut [crate::model::ProgramTotal]) {
+        self.0
+            .retain(|name, _| programs.iter().any(|p| p.name == *name));
+        for p in programs.iter_mut() {
+            p.slot = match self.0.get(&p.name) {
+                Some(s) => Some(*s),
+                None => {
+                    let free =
+                        (0..crate::model::PROGRAM_SLOTS).find(|s| !self.0.values().any(|v| v == s));
+                    if let Some(s) = free {
+                        self.0.insert(p.name.clone(), s);
+                    }
+                    free
+                }
+            };
+        }
+    }
 }
 
 pub fn get() -> &'static Live {
@@ -56,6 +87,8 @@ pub fn get() -> &'static Live {
         geo: GeoDb::open(&geo::db_path()),
         home: geo::home(),
         revision: AtomicU64::new(0),
+        net: Mutex::default(),
+        slots: Mutex::default(),
     })
 }
 
@@ -85,26 +118,32 @@ impl Live {
     /// Read the machine and build the model. Records the connection count,
     /// open ports and signature updates in the history as it goes.
     pub fn model(&self) -> Model {
+        let settings = crate::settings::current();
         let now = scan::now();
-        let snap = crate::net::snapshot();
+        let (snap, places, fresh) = self.reading(settings.refresh_secs);
         let report = scan::load_report();
         let engine = scan::detect_engine();
         let sig_age = scan::signature_age();
-        let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
         let connections: usize = places.iter().map(|p| p.connections).sum();
         let port_keys: Vec<String> = unique_exposed(&snap).iter().map(expected::key).collect();
-        let (timeline, open_for) = {
-            let mut h = lock(&self.history);
-            let _ = h.record_connections(now, connections);
-            let _ = h.record_ports(now, &port_keys);
-            if let Some(age) = sig_age {
-                let _ = h.record_signatures(now, now.saturating_sub(age.as_secs()));
-            }
-            let open_for: Vec<u64> = port_keys.iter().map(|k| h.open_for(k, now)).collect();
-            (h.timeline(now), open_for)
-        };
+        let by_program: Vec<(String, u32)> = crate::model::program_totals(&places, &[])
+            .into_iter()
+            .map(|p| (p.name, p.connections.min(u32::MAX as usize) as u32))
+            .collect();
+        let (timeline, open_for) = observe(
+            &mut lock(&self.history),
+            now,
+            fresh && settings.keep_history,
+            connections,
+            &by_program,
+            &port_keys,
+            sig_age,
+        );
+        let mut timeline = timeline;
+        timeline.recording = settings.keep_history;
         let home = home_dir();
         let targets = self.targets(&home);
+        let agents = ai::current_agents().0;
         let mut shared = lock(&self.shared);
         let mut counts = shared.counts.clone();
         if let Some(r) = &report {
@@ -122,7 +161,7 @@ impl Live {
             std::thread::spawn(move || get().count(missing));
         }
         let customised = self.with_saved(|s| s.0.is_customised());
-        assemble(Inputs {
+        let mut m = assemble(Inputs {
             now,
             snap: &snap,
             report: report.as_ref(),
@@ -134,17 +173,51 @@ impl Live {
             open_for: &open_for,
             timeline,
             running: shared.scan.clone(),
-            claude_inline: matches!(
-                ai::backend(),
-                Ok(ai::Backend::Api(_) | ai::Backend::ClaudeCode(_))
-            ),
-            claude: shared.claude.clone(),
+            agent: shared.agent.clone(),
+            agents,
             answers: shared.answers.clone(),
             targets: &targets,
             counts: &counts,
             folders_customised: customised,
             home_dir: &home,
-        })
+            settings,
+        });
+        drop(shared);
+        let fw = crate::firewall::read();
+        m.protection = crate::protect::protection(&fw);
+        if fw.status == crate::firewall::Status::Off && m.verdict.level == status::Level::Ok {
+            m.verdict = crate::model::Verdict {
+                level: status::Level::Warn,
+                text: "Worth a look: the firewall is off".into(),
+            };
+        }
+        lock(&self.slots).assign(&mut m.programs);
+        m
+    }
+
+    /// The network as last read, read again when older than `refresh_secs`.
+    /// The bool says whether this is a new reading.
+    fn reading(&self, refresh_secs: u64) -> (Snapshot, Vec<Place>, bool) {
+        let mut g = lock(&self.net);
+        if let Some((at, snap, places)) = g.as_ref()
+            && !stale(at.elapsed(), refresh_secs)
+        {
+            return (snap.clone(), places.clone(), false);
+        }
+        let snap = crate::net::snapshot();
+        let places = geo::places(&snap, self.geo.as_ref().map(|g| g as &dyn Locate));
+        *g = Some((Instant::now(), snap.clone(), places.clone()));
+        (snap, places, true)
+    }
+
+    fn settings(
+        &self,
+        f: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        crate::settings::update(f)?;
+        // A new interval or the local count shows at once.
+        *lock(&self.net) = None;
+        Ok(None)
     }
 
     /// The saved folder list (loaded on first use) and, when its file was
@@ -215,10 +288,31 @@ impl Live {
                 *s = Saved::default();
                 Ok(None)
             }),
+            Action::SetSetting(setting) => self.settings(|s| s.set(setting)),
+            Action::ResetSettings => self.settings(|s| {
+                s.reset();
+                Ok(())
+            }),
+            Action::ClearHistory => lock(&self.history)
+                .clear()
+                .map(|()| None)
+                .map_err(|e| format!("Could not clear the history: {e}")),
+            Action::ResetExpected => expected::clear(&expected::path())
+                .map(|()| {
+                    lock(&self.expected).clear();
+                    None
+                })
+                .map_err(|e| format!("Could not forget the expected ports: {e}")),
+            Action::Protect(act) => {
+                let done = crate::protect::perform(&act);
+                // Read the network and the firewall again at once.
+                *lock(&self.net) = None;
+                done
+            }
             Action::CancelExplain => {
                 let mut s = lock(&self.shared);
                 s.asking.store(true, Ordering::Relaxed);
-                s.claude = ClaudeState::Idle;
+                s.agent = AgentState::Idle;
                 Ok(None)
             }
         };
@@ -277,13 +371,13 @@ impl Live {
         }
     }
 
-    /// Ask Claude about `subject` and stream the answer into the model.
+    /// Ask the agent about `subject` and stream the answer into the model.
     fn explain(&self, subject: Subject) -> Result<Option<String>, String> {
         let cancel = {
             let mut s = lock(&self.shared);
             s.asking.store(true, Ordering::Relaxed); // a newer question wins
             s.asking = Arc::new(AtomicBool::new(false));
-            s.claude = ClaudeState::Asking {
+            s.agent = AgentState::Asking {
                 subject: subject.clone(),
                 text: String::new(),
             };
@@ -298,7 +392,7 @@ impl Live {
                 if !mine(&s) {
                     return;
                 }
-                s.claude = ClaudeState::Asking {
+                s.agent = AgentState::Asking {
                     subject: subject.clone(),
                     text: text.to_string(),
                 };
@@ -319,14 +413,14 @@ impl Live {
             Ok(Some(text)) => {
                 s.answers.retain(|(subj, _)| *subj != subject);
                 s.answers.push((subject.clone(), text.clone()));
-                s.claude = ClaudeState::Answered {
+                s.agent = AgentState::Answered {
                     subject,
                     text: text.clone(),
                 };
                 Ok(Some(text))
             }
             Ok(None) => {
-                s.claude = ClaudeState::Idle;
+                s.agent = AgentState::Idle;
                 Ok(None)
             }
             Err(f) => {
@@ -334,7 +428,7 @@ impl Live {
                     Some(fix) => format!("{} {fix}", f.message),
                     None => f.message.clone(),
                 };
-                s.claude = ClaudeState::Failed {
+                s.agent = AgentState::Failed {
                     subject,
                     message: f.message,
                     fix: f.fix,
@@ -409,8 +503,9 @@ pub struct Inputs<'a> {
     pub open_for: &'a [u64],
     pub timeline: Timeline,
     pub running: Option<Progress>,
-    pub claude_inline: bool,
-    pub claude: ClaudeState,
+    pub agent: AgentState,
+    /// Every agent, the one in use marked.
+    pub agents: Vec<crate::model::AgentInfo>,
     pub answers: Vec<(Subject, String)>,
     /// The folder list.
     pub targets: &'a [Target],
@@ -418,6 +513,35 @@ pub struct Inputs<'a> {
     pub counts: &'a HashMap<String, FolderCount>,
     pub folders_customised: bool,
     pub home_dir: &'a Path,
+    pub settings: crate::settings::Settings,
+}
+
+/// Record a new reading in the history when `record`, then read back the
+/// timeline and how long each port has been open.
+fn observe(
+    h: &mut History,
+    now: u64,
+    record: bool,
+    connections: usize,
+    by_program: &[(String, u32)],
+    port_keys: &[String],
+    sig_age: Option<Duration>,
+) -> (Timeline, Vec<u64>) {
+    if record {
+        let _ = h.record_connections(now, connections, by_program);
+        let _ = h.record_ports(now, port_keys);
+        if let Some(age) = sig_age {
+            let _ = h.record_signatures(now, now.saturating_sub(age.as_secs()));
+        }
+    }
+    let open_for = port_keys.iter().map(|k| h.open_for(k, now)).collect();
+    (h.timeline(now), open_for)
+}
+
+/// Whether a network reading of this age must be taken again.
+pub fn stale(age: Duration, refresh_secs: u64) -> bool {
+    // A little slack so a 2-second poll does not just miss a 2-second interval.
+    age + Duration::from_millis(250) >= Duration::from_secs(refresh_secs)
 }
 
 /// Build the model from what was read. Pure, for tests.
@@ -500,7 +624,14 @@ pub fn assemble(i: Inputs) -> Model {
             text: v.sentence(),
         },
         home: i.home,
+        programs: crate::model::program_totals(&i.places, &i.timeline.programs),
         connections: i.places.iter().map(|p| p.connections).sum(),
+        local_connections: i.settings.show_local.then(|| {
+            i.snap
+                .established()
+                .filter(|s| !geo::is_public(s.remote) && !s.remote.is_unspecified())
+                .count()
+        }),
         places: i.places,
         open_ports,
         local_listeners: i.snap.listening().filter(|s| !s.is_exposed()).count(),
@@ -509,10 +640,14 @@ pub fn assemble(i: Inputs) -> Model {
         scanner: i.engine.map(|e| e.label().to_string()),
         signature_age_secs: i.sig_age.map(|d| d.as_secs()),
         timeline: i.timeline,
-        claude_inline: i.claude_inline,
-        claude: i.claude,
+        agent_inline: i.agents.iter().any(|a| a.in_use && a.inline),
+        agent: i.agent,
+        agents: i.agents,
         answers: i.answers,
         folders_customised: i.folders_customised,
+        settings: i.settings,
+        // `Live::model` fills this in from the firewall.
+        protection: crate::model::Protection::sample(),
     }
 }
 
@@ -625,6 +760,18 @@ pub fn facts() -> Vec<String> {
         ));
     }
     out.push(format!(
+        "programs: {}",
+        m.programs
+            .iter()
+            .take(8)
+            .map(|p| match p.slot {
+                Some(s) => format!("{} {} (colour {s})", p.name, p.connections),
+                None => format!("{} {}", p.name, p.connections),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    out.push(format!(
         "ports:    {} open to the network, {} local only",
         m.open_ports.len(),
         m.local_listeners
@@ -641,6 +788,19 @@ pub fn facts() -> Vec<String> {
                 .unwrap_or_default()
         ));
     }
+    if let Some(problem) = crate::settings::problem() {
+        out.push(format!("settings: {problem}"));
+    }
+    let changed = m.settings.changed();
+    out.push(format!(
+        "settings: {} ({})",
+        crate::settings::path().display(),
+        if changed.is_empty() {
+            "Foil's defaults".to_string()
+        } else {
+            changed.join(", ")
+        }
+    ));
     if let Some(problem) = live.with_saved(|s| s.1.clone()) {
         out.push(format!("folders:  {problem}"));
     }
@@ -703,7 +863,108 @@ mod tests {
             inode: port as u64 + v6 as u64,
             process: Some(process.into()),
             pid: Some(1),
+            shielded: false,
         }
+    }
+
+    fn peer(remote: &str, port: u16) -> Socket {
+        Socket {
+            proto: Proto::Tcp,
+            local: "10.0.0.2".parse().unwrap(),
+            local_port: 50000 + port,
+            remote: remote.parse().unwrap(),
+            remote_port: port,
+            state: 0x01,
+            uid: 1000,
+            inode: 9000 + port as u64,
+            process: Some("firefox".into()),
+            pid: Some(2),
+            shielded: false,
+        }
+    }
+
+    #[test]
+    fn colour_slots_stay_with_their_program() {
+        use crate::model::ProgramTotal;
+        let list = |names: &[(&str, usize)]| -> Vec<ProgramTotal> {
+            names
+                .iter()
+                .map(|(n, c)| ProgramTotal {
+                    name: n.to_string(),
+                    connections: *c,
+                    slot: None,
+                })
+                .collect()
+        };
+        let slot_of = |v: &[ProgramTotal], n: &str| v.iter().find(|p| p.name == n).unwrap().slot;
+        let mut slots = Slots::default();
+        let mut a = list(&[("firefox", 9), ("node", 4), ("ssh", 1)]);
+        slots.assign(&mut a);
+        assert_eq!(
+            a.iter().map(|p| p.slot).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2)]
+        );
+
+        // Ranks swap: slots stay.
+        let mut b = list(&[("ssh", 20), ("firefox", 9), ("node", 4)]);
+        slots.assign(&mut b);
+        assert_eq!(slot_of(&b, "ssh"), Some(2));
+        assert_eq!(slot_of(&b, "firefox"), Some(0));
+
+        // node gone from both lists frees its slot for the next newcomer;
+        // ssh still on the timeline (connections 0) keeps its own.
+        let mut c = list(&[("firefox", 9), ("curl", 2), ("ssh", 0)]);
+        slots.assign(&mut c);
+        assert_eq!(slot_of(&c, "curl"), Some(1));
+        assert_eq!(slot_of(&c, "ssh"), Some(2));
+
+        // More programs than slots: the rest get none, and keep none.
+        let names: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        let mut d: Vec<ProgramTotal> = list(&[("firefox", 9), ("curl", 2), ("ssh", 0)]);
+        d.extend(names.iter().map(|n| ProgramTotal {
+            name: n.clone(),
+            connections: 1,
+            slot: None,
+        }));
+        slots.assign(&mut d);
+        let given: Vec<u8> = d.iter().filter_map(|p| p.slot).collect();
+        assert_eq!(given.len(), crate::model::PROGRAM_SLOTS as usize);
+        assert_eq!(slot_of(&d, "p8"), None);
+        let mut unique = given.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), given.len());
+    }
+
+    #[test]
+    fn refresh_interval_decides_when_the_network_is_read_again() {
+        assert!(!stale(Duration::from_millis(500), 2));
+        assert!(stale(Duration::from_millis(1800), 2), "a 2 s poll keeps up");
+        assert!(!stale(Duration::from_secs(4), 5));
+        assert!(!stale(Duration::from_secs(20), 30));
+        assert!(stale(Duration::from_secs(30), 30));
+    }
+
+    #[test]
+    fn history_off_records_nothing_and_clear_forgets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("h.jsonl");
+        let mut h = History::open(p.clone());
+        let keys = vec!["tcp/22/sshd".to_string()];
+        let (tl, open) = observe(&mut h, 10_000, false, 5, &[], &keys, None);
+        assert!(tl.connections.iter().all(Option::is_none) && open == vec![0]);
+        assert!(!p.exists(), "nothing written while history is off");
+        let (tl, _) = observe(&mut h, 10_000, true, 5, &[], &keys, None);
+        assert!(tl.connections.contains(&Some(5)));
+        h.clear().unwrap();
+        assert!(!p.exists());
+        assert!(
+            History::open(p)
+                .timeline(10_000)
+                .connections
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]
@@ -714,6 +975,9 @@ mod tests {
                 listener(22, "sshd", false),
                 listener(22, "sshd", true),
                 listener(5432, "postgres", false),
+                peer("127.0.0.1", 8080),
+                peer("192.168.1.10", 443),
+                peer("5.5.5.5", 443),
             ],
         };
         let report = ScanReport {
@@ -756,7 +1020,9 @@ mod tests {
             .iter()
             .map(|f| (f.path.clone(), f.clone()))
             .collect();
-        let build = |targets: &[Target], counts: &HashMap<String, FolderCount>| {
+        let build_with = |targets: &[Target],
+                          counts: &HashMap<String, FolderCount>,
+                          settings: crate::settings::Settings| {
             assemble(Inputs {
                 now: 1600,
                 snap: &snap,
@@ -769,15 +1035,31 @@ mod tests {
                 open_for: &[7200, 60],
                 timeline: History::open(PathBuf::from("/nonexistent/h")).timeline(1600),
                 running: None,
-                claude_inline: false,
-                claude: ClaudeState::Idle,
+                agent: AgentState::Idle,
+                agents: vec![],
                 answers: vec![],
                 targets,
                 counts,
                 folders_customised: targets.iter().any(|t| !t.default),
                 home_dir: home,
+                settings,
             })
         };
+        let build = |targets: &[Target], counts: &HashMap<String, FolderCount>| {
+            build_with(targets, counts, Default::default())
+        };
+
+        // Local connections are counted only when asked, and never placed.
+        let at = [target("/home/me/Downloads", true)];
+        assert_eq!(build(&at, &from_report).local_connections, None);
+        let show = crate::settings::Settings {
+            show_local: true,
+            ..Default::default()
+        };
+        let m = build_with(&at, &from_report, show.clone());
+        assert_eq!(m.local_connections, Some(2));
+        assert_eq!(m.settings, show);
+        assert!(m.places.is_empty());
 
         // A folder just added is listed at once, not counted yet.
         let added = [

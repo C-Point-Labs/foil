@@ -11,19 +11,22 @@ mod demo;
 mod disc;
 mod fit;
 mod globe;
+mod glyph;
 mod inspector;
 mod labels;
+mod prefs;
+use glyph::Glyph;
 mod text;
 mod timeline;
 
-use crate::model::{self, Action, ClaudeState, Model, ScanState, Subject};
+use crate::model::{self, Action, AgentState, Model, Motion, ScanState, Subject};
 use crate::status::Level;
 use crate::theme::{self, Rgb, Tones};
 use adw::prelude::*;
 use attention::{Decision, Triage};
 use canvas::Canvas;
 use gtk::{gio, glib};
-use inspector::{Claude, Cmd, Extra, Notice, Page, Tone};
+use inspector::{Asker, Cmd, Extra, Notice, Opinion, Page, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -58,12 +61,21 @@ enum Mode {
     Huge,
     /// The inspector is a column on the right.
     Wide,
-    /// Globe and disc side by side; the inspector slides in over them.
+    /// The inspector is a narrower column (380 px).
     Mid,
+    /// The narrowest column (340 px); the drawings' labels may go under them.
+    Snug,
     /// Everything stacked; the inspector slides in over the right side.
     Narrow,
     /// So narrow that the sliding inspector takes the full width.
     Tiny,
+}
+
+impl Mode {
+    /// Everything in one column, the attention list part of the page.
+    fn stacked(self) -> bool {
+        matches!(self, Mode::Narrow | Mode::Tiny)
+    }
 }
 
 /// What to do with the data layer's answer to a queued action.
@@ -80,12 +92,19 @@ pub struct App {
     focus_visible: Cell<bool>,
     pub hover: RefCell<Option<Target>>,
     pub tones: Cell<Tones>,
+    /// Colours for programs and folders, from the theme.
+    pub cats: RefCell<theme::Categories>,
+    /// The program picked in the legend: its arcs and its part of the
+    /// timeline stay, the rest dims.
+    pub hl: RefCell<Option<String>>,
     /// When each place's arc started drawing in.
     arcs: RefCell<HashMap<String, i64>>,
     /// The scan sweep as drawn, easing towards the model's fraction.
     pub sweep: Cell<f64>,
-    /// A question that went to Claude in a terminal (no Claude in Foil).
+    /// A question that went to an agent in a terminal (none answers in Foil).
     handed: RefCell<Option<Subject>>,
+    /// A protective action waiting for the user's yes.
+    asked: RefCell<Option<inspector::Asked>>,
     /// What just happened, with an Undo when it can be taken back.
     notice: RefCell<Option<Notice>>,
     /// The overview's "Folders (n)" list is open.
@@ -111,6 +130,9 @@ pub struct App {
     /// When something was last picked, so the click that picked it does not
     /// also close the sliding inspector.
     picked_at: Cell<i64>,
+    /// The last key pressed moves keyboard focus (Tab, an arrow): only then
+    /// may a focus ring show. Alt alone must not bring one up.
+    nav_key: Cell<bool>,
     w: RefCell<Option<Widgets>>,
     monitors: RefCell<Vec<gio::FileMonitor>>,
 }
@@ -127,13 +149,26 @@ struct Widgets {
     scan_btn: gtk::Button,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
+    /// The attention list as part of the page, when everything is stacked.
+    list: inspector::Inspector,
     net_summary: fit::Facts,
+    legend: gtk::FlowBox,
+    /// What `legend` shows now, so it is rebuilt only when that changes.
+    legend_key: RefCell<String>,
     files_summary: fit::Facts,
     time_summary: fit::Facts,
     unplaced: gtk::FlowBox,
     canvases: Vec<Canvas>,
     inspector: inspector::Inspector,
     keys: gtk::Box,
+    prefs: prefs::Prefs,
+    /// The window's background, alone: its opacity is a setting.
+    bg_css: gtk::CssProvider,
+    /// The opacity `bg_css` holds now.
+    opacity: Cell<u8>,
+    /// Everything under the settings sheet.
+    page: gtk::Box,
+    gear: gtk::Button,
     main: gtk::Box,
     row: gtk::Box,
     files_panel: gtk::Box,
@@ -186,9 +221,18 @@ fn show_drawer(d: &gtk::Revealer, open: bool) {
     d.set_can_target(open);
 }
 
+thread_local! {
+    /// The Motion setting in force: transitions and the turning globe.
+    static MOTION: Cell<Motion> = const { Cell::new(Motion::System) };
+}
+
 fn animations() -> bool {
     std::env::var_os("FOIL_STILL").is_none()
-        && gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+        && match MOTION.with(Cell::get) {
+            Motion::On => true,
+            Motion::Off => false,
+            Motion::System => gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()),
+        }
 }
 
 fn now_us() -> i64 {
@@ -219,6 +263,10 @@ impl App {
     }
 
     pub fn select(&self, t: Option<Target>) {
+        // Looking at something else leaves a question that was not answered.
+        if self.asked.borrow().as_ref().is_some_and(|p| !p.busy) {
+            self.asked.replace(None);
+        }
         let t = t.map(|t| attention::canonical(&self.model.borrow(), t));
         if t.is_some() {
             self.drawer.set(true);
@@ -232,6 +280,18 @@ impl App {
         self.prev_sel.replace(old);
         self.fade_start.set(now_us());
         self.render();
+        // Stacked, the sliding inspector covers part of the page: bring
+        // what it is about into view, once the page has its new layout.
+        if let Some(t) = t.clone()
+            && self.sliding()
+        {
+            let weak = self.self_weak();
+            glib::idle_add_local_once(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.reveal(&t);
+                }
+            });
+        }
         self.kick();
         if let Some(t) = t {
             if let Target::Place(l) = &t {
@@ -253,9 +313,13 @@ impl App {
             _ => (&w.canvases[2], None),
         };
         let (a, b) = span.unwrap_or((0.0, canvas.height() as f64));
+        // In the scrolled content's own coordinates, like the adjustment.
+        let Some(area) = w.scroll.child().and_then(|v| v.first_child()) else {
+            return;
+        };
         let to = |y: f64| {
             canvas
-                .compute_point(&w.main, &gtk::graphene::Point::new(0.0, y as f32))
+                .compute_point(&area, &gtk::graphene::Point::new(0.0, y as f32))
                 .map(|p| p.y() as f64)
         };
         let (Some(a), Some(b)) = (to(a), to(b)) else {
@@ -422,7 +486,15 @@ impl App {
 
     /// One line about a thing, for tooltips.
     pub fn describe(&self, t: &Target) -> String {
-        inspector::describe(&self.model.borrow(), t)
+        let m = self.model.borrow();
+        let mut d = inspector::describe(&m, t);
+        // A bar names its programs.
+        if let Target::Bucket(i) = t {
+            for (p, n) in timeline::split(&m.timeline, *i) {
+                d.push_str(&format!("\n{p}  {n}"));
+            }
+        }
+        d
     }
 
     // ------------------------------------------------------------ actions
@@ -468,6 +540,17 @@ impl App {
                 _ => None,
             };
             let result = demo::apply(&mut self.model.borrow_mut(), &action);
+            // The demo's terminal agent: the question goes "to a terminal".
+            let subject = match subject {
+                Some(s) if demo::handed(&mut self.model.borrow_mut()) => {
+                    self.handed.replace(Some(s));
+                    None
+                }
+                s => {
+                    self.handed.replace(None);
+                    s
+                }
+            };
             if matches!(action, Action::Scan(_)) {
                 self.sweep.set(0.0);
                 demo::run_scan(self.self_weak());
@@ -485,7 +568,7 @@ impl App {
             Action::Explain(subject) => {
                 // Show "thinking" at once; the data layer streams the rest.
                 self.handed.replace(None);
-                self.model.borrow_mut().claude = ClaudeState::Asking {
+                self.model.borrow_mut().agent = AgentState::Asking {
                     subject: subject.clone(),
                     text: String::new(),
                 };
@@ -495,8 +578,8 @@ impl App {
                     let s = subject.clone();
                     let result = gio::spawn_blocking(move || perform(Action::Explain(s))).await;
                     let Some(app) = weak.upgrade() else { return };
-                    // Ok(None) without a Claude in Foil: it went to a terminal.
-                    if matches!(result, Ok(Ok(None))) && !app.model.borrow().claude_inline {
+                    // Ok(None) without an agent that answers in Foil: it went to a terminal.
+                    if matches!(result, Ok(Ok(None))) && !app.model.borrow().agent_inline {
                         app.handed.replace(Some(subject));
                     }
                     app.reload();
@@ -505,7 +588,7 @@ impl App {
             // These must not wait behind anything: a scan runs for minutes.
             Action::Scan(_) | Action::StopScan | Action::CancelExplain => {
                 if matches!(action, Action::CancelExplain) {
-                    self.model.borrow_mut().claude = ClaudeState::Idle;
+                    self.model.borrow_mut().agent = AgentState::Idle;
                     self.render();
                 }
                 let weak = self.self_weak();
@@ -525,21 +608,21 @@ impl App {
         }
     }
 
-    /// Claude's answer about `subject`, as far as there is one.
-    fn claude_for(&self, m: &Model, subject: &Subject) -> Option<Claude> {
-        match &m.claude {
-            ClaudeState::Asking { subject: s, text } if s == subject => {
-                return Some(Claude::Writing(text.clone()));
+    /// The second opinion about `subject`, as far as there is one.
+    fn opinion_for(&self, m: &Model, subject: &Subject) -> Option<Opinion> {
+        match &m.agent {
+            AgentState::Asking { subject: s, text } if s == subject => {
+                return Some(Opinion::Writing(text.clone()));
             }
-            ClaudeState::Answered { subject: s, text } if s == subject => {
-                return Some(Claude::Answered(text.clone()));
+            AgentState::Answered { subject: s, text } if s == subject => {
+                return Some(Opinion::Answered(text.clone()));
             }
-            ClaudeState::Failed {
+            AgentState::Failed {
                 subject: s,
                 message,
                 fix,
             } if s == subject => {
-                return Some(Claude::Failed {
+                return Some(Opinion::Failed {
                     message: message.clone(),
                     fix: fix.clone(),
                 });
@@ -547,13 +630,178 @@ impl App {
             _ => {}
         }
         if let Some((_, t)) = m.answers.iter().rev().find(|(s, _)| s == subject) {
-            return Some(Claude::Answered(t.clone()));
+            return Some(Opinion::Answered(t.clone()));
         }
-        (self.handed.borrow().as_ref() == Some(subject)).then_some(Claude::Handed)
+        (self.handed.borrow().as_ref() == Some(subject)).then_some(Opinion::Handed)
     }
 
     fn asking(&self) -> bool {
-        matches!(self.model.borrow().claude, ClaudeState::Asking { .. })
+        matches!(self.model.borrow().agent, AgentState::Asking { .. })
+    }
+
+    /// A program's colour: its slot's, or "other".
+    pub fn program_colour(&self, m: &Model, name: &str) -> Rgb {
+        let slot = m
+            .programs
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.slot)
+            .map(usize::from);
+        self.cats.borrow().mark(slot)
+    }
+
+    /// A top folder's colour, by its place on the disc: step 0 its slice,
+    /// 1 its subfolders' (a step calmer), 2 the full colour for marks.
+    pub fn folder_colour(&self, index: usize, step: u8) -> Rgb {
+        let c = self.cats.borrow();
+        let i = Some(index % c.marks.len().max(1));
+        if step >= 2 {
+            c.mark(i)
+        } else {
+            c.tint(i, step)
+        }
+    }
+
+    /// Dimmed because another program is picked in the legend.
+    pub fn dimmed(&self, programs: &[String]) -> bool {
+        self.hl
+            .borrow()
+            .as_ref()
+            .is_some_and(|h| !programs.iter().any(|p| p == h))
+    }
+
+    /// Pick a program in the legend, or let it go.
+    pub fn toggle_hl(&self, name: &str) {
+        let now = self.hl.borrow().clone();
+        self.hl
+            .replace((now.as_deref() != Some(name)).then(|| name.to_string()));
+        self.render();
+        self.queue_draw();
+    }
+
+    fn prefs_open(&self) -> bool {
+        self.w.borrow().as_ref().is_some_and(|w| w.prefs.is_open())
+    }
+
+    /// The settings sheet, over the dimmed window. Nothing under it takes
+    /// focus while it is open.
+    fn open_prefs(&self) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        w.keys.set_visible(false);
+        w.prefs.sync(&self.model.borrow());
+        w.prefs.fit(w.window.height());
+        w.page.set_can_focus(false);
+        w.prefs.open();
+    }
+
+    fn close_prefs(&self) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        if !w.prefs.is_open() {
+            return;
+        }
+        w.prefs.close();
+        w.page.set_can_focus(true);
+        w.gear.grab_focus();
+    }
+
+    /// The ports marked as expected now, to give them back after "Forget".
+    fn expected_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .model
+            .borrow()
+            .open_ports
+            .iter()
+            .filter(|p| p.expected)
+            .map(|p| p.key.clone())
+            .collect();
+        if !self.demo {
+            keys.extend(crate::expected::load());
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// The program legend: a square and a name per program with a colour.
+    fn legend(&self, w: &Widgets, m: &Model) {
+        let items: Vec<(String, Rgb)> = m
+            .programs
+            .iter()
+            .filter(|p| p.connections > 0 && p.slot.is_some())
+            .take(theme::CAT_SLOTS)
+            .map(|p| (p.name.clone(), self.program_colour(m, &p.name)))
+            .collect();
+        let hl = self.hl.borrow().clone();
+        let key = format!(
+            "{:?}|{:?}",
+            items.iter().map(|(n, c)| (n, c.hex())).collect::<Vec<_>>(),
+            hl
+        );
+        if *w.legend_key.borrow() == key {
+            return;
+        }
+        w.legend_key.replace(key);
+        while let Some(c) = w.legend.first_child() {
+            w.legend.remove(&c);
+        }
+        for (name, c) in items {
+            let b = gtk::Button::new();
+            b.add_css_class("foil-b");
+            b.add_css_class("quiet");
+            b.add_css_class("foil-pick");
+            b.set_focus_on_click(false);
+            b.set_cursor_from_name(Some("pointer"));
+            let on = hl.as_deref() == Some(name.as_str());
+            if on {
+                b.add_css_class("on");
+            } else if hl.is_some() {
+                b.add_css_class("off");
+            }
+            let l = gtk::Label::new(None);
+            l.set_markup(&format!(
+                "<span foreground=\"{}\">■</span> {}",
+                c.hex(),
+                glib::markup_escape_text(&name)
+            ));
+            b.set_child(Some(&l));
+            b.set_tooltip_text(Some(&if on {
+                "Show every program again".to_string()
+            } else {
+                format!("Show only {name} on the globe and the timeline")
+            }));
+            let weak = self.self_weak();
+            b.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.toggle_hl(&name);
+                }
+            });
+            w.legend.append(&b);
+        }
+        if let Some(b) = w.legend.parent() {
+            b.set_visible(w.legend.first_child().is_some());
+        }
+    }
+
+    /// The settings that change how the window itself looks and moves.
+    fn apply_settings(&self, w: &Widgets, m: &Model) {
+        MOTION.with(|c| c.set(m.settings.motion));
+        let op = m.settings.background_opacity;
+        canvas::pen::set_area_alpha(op as f64 / 100.0);
+        if w.opacity.get() != op {
+            w.opacity.set(op);
+            let a = op as f64 / 100.0;
+            w.bg_css.load_from_string(&format!(
+                "window.foil-window {{ background-color: alpha(@window_bg_color, {a:.2}); }}\n"
+            ));
+            for c in &w.canvases {
+                c.queue_draw();
+            }
+        }
+        if w.prefs.is_open() {
+            w.prefs.sync(m);
+        }
     }
 
     /// Show one line about what just happened.
@@ -696,7 +944,7 @@ impl App {
         self.key_action("Enter");
     }
 
-    /// a: ask Claude about what is shown, or about everything.
+    /// a: ask for a second opinion on what is shown, or about everything.
     fn explain(&self) {
         if !self.key_action("a") {
             self.act(Action::Explain(Subject::Overview));
@@ -725,6 +973,9 @@ impl App {
     /// What the inspector shows now.
     fn page(&self) -> Page {
         let m = self.model.borrow();
+        if let Some(p) = self.asked.borrow().as_ref() {
+            return Page::Detail(inspector::confirmation(p));
+        }
         if let Some(t) = self.triage.borrow().as_ref() {
             return Page::Detail(inspector::triage(&m, t));
         }
@@ -816,7 +1067,81 @@ impl App {
             Cmd::AddFolder(p) => self.add_folder(p),
             Cmd::RemoveFolder(p) => self.remove_folder(p),
             Cmd::Open(p) => self.open_folder(&p),
+            Cmd::Ask(act) => self.ask(act),
+            Cmd::Confirm => self.confirm(),
+            Cmd::Cancel => {
+                if self.asked.borrow().as_ref().is_some_and(|p| !p.busy) {
+                    self.asked.replace(None);
+                    self.render();
+                }
+            }
+            Cmd::Keep(keep) => {
+                let act = match self.asked.borrow().as_ref() {
+                    Some(inspector::Asked {
+                        act: crate::protect::Act::Block { targets, .. },
+                        busy: false,
+                        ..
+                    }) => crate::protect::Act::Block {
+                        targets: targets.clone(),
+                        keep,
+                    },
+                    _ => return,
+                };
+                self.ask(act);
+            }
         }
+    }
+
+    /// Show what `act` would do and ask; nothing changes until the user
+    /// confirms on that page.
+    fn ask(&self, act: crate::protect::Act) {
+        if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        let weak = self.self_weak();
+        glib::spawn_future_local(async move {
+            let asked = act.clone();
+            let confirm = gio::spawn_blocking(move || crate::model::confirm(&asked))
+                .await
+                .unwrap_or_else(|_| Err("Foil could not check that.".into()));
+            let Some(app) = weak.upgrade() else { return };
+            app.notice.replace(None);
+            app.asked.replace(Some(inspector::Asked {
+                act,
+                confirm,
+                busy: false,
+            }));
+            app.drawer.set(true);
+            app.render();
+        });
+    }
+
+    /// The user said yes on the confirmation page.
+    fn confirm(&self) {
+        let act = {
+            let mut asked = self.asked.borrow_mut();
+            match asked.as_mut() {
+                Some(p) if !p.busy && p.confirm.is_ok() => {
+                    p.busy = true;
+                    p.act.clone()
+                }
+                _ => return,
+            }
+        };
+        self.render();
+        let done = crate::protect::done(&act);
+        let undo = crate::protect::undo(&act).map(Cmd::Ask);
+        self.act_then(
+            Action::Protect(act),
+            Some(Box::new(move |app: &App, r| {
+                app.asked.replace(None);
+                match r {
+                    Ok(None) => app.tell(done, Tone::Plain, undo),
+                    Ok(Some(note)) => app.tell(note, Tone::Plain, None),
+                    Err(e) => app.tell(e, Tone::Warn, None),
+                }
+            })),
+        );
     }
 
     /// Start walking through everything that needs attention.
@@ -865,6 +1190,15 @@ impl App {
 
     /// Esc, "← overview": leave the review, or the selection.
     fn back(&self) {
+        if let Some(p) = self.asked.borrow().as_ref()
+            && p.busy
+        {
+            return;
+        }
+        if self.asked.replace(None).is_some() {
+            self.render();
+            return;
+        }
         if self.triage.replace(None).is_none() {
             self.select(None);
         } else {
@@ -880,6 +1214,12 @@ impl App {
         self.picked_at.set(now_us());
         self.select(None);
         self.render();
+        // Stacked, the list is at the top of the page.
+        if let Some(w) = self.w.borrow().as_ref()
+            && w.mode.get().is_some_and(|m| m.stacked())
+        {
+            w.scroll.vadjustment().set_value(0.0);
+        }
     }
 
     /// Close the sliding inspector (no effect when it is a column).
@@ -891,11 +1231,10 @@ impl App {
     }
 
     fn sliding(&self) -> bool {
-        self.w.borrow().as_ref().is_some_and(|w| {
-            w.mode
-                .get()
-                .is_some_and(|m| !matches!(m, Mode::Wide | Mode::Huge))
-        })
+        self.w
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.mode.get().is_some_and(|m| m.stacked()))
     }
 
     fn toggle_expected_list(&self) {
@@ -929,6 +1268,8 @@ impl App {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
         let m = self.model.borrow();
+        self.apply_settings(w, &m);
+        self.legend(w, &m);
         let (glyph, class) = match m.verdict.level {
             Level::Ok => ("●", "ok"),
             Level::Warn => ("▲", "warn"),
@@ -988,12 +1329,14 @@ impl App {
         }
         drop(m);
         let page = self.page();
+        let page_now = page.clone();
         let subject = match &page {
             Page::Detail(d) => inspector::subject_of(d),
             Page::Overview(_) => Some(Subject::Overview),
         };
         let extra = Extra {
-            claude: subject.and_then(|s| self.claude_for(&self.model.borrow(), &s)),
+            opinion: subject.and_then(|s| self.opinion_for(&self.model.borrow(), &s)),
+            asker: Asker::of(&self.model.borrow()),
             notice: self.notice.borrow().clone(),
         };
         w.inspector.show(
@@ -1005,11 +1348,47 @@ impl App {
                 .filter(|_| self.focus_visible.get()),
             extra,
         );
-        let slide = w
-            .mode
-            .get()
-            .is_some_and(|m| !matches!(m, Mode::Wide | Mode::Huge));
-        show_drawer(&w.drawer, slide && self.drawer.get());
+        // Stacked, the attention list is part of the page; the sliding
+        // inspector is only for something picked on purpose.
+        let stacked = w.mode.get().is_some_and(|m| m.stacked());
+        if stacked {
+            let m = self.model.borrow();
+            let ov = Page::Overview(inspector::overview(
+                &m,
+                self.expected_open.get(),
+                self.folders_open.get(),
+            ));
+            let on_overview = matches!(page_now, Page::Overview(_));
+            let extra = Extra {
+                opinion: self.opinion_for(&m, &Subject::Overview),
+                asker: Asker::of(&m),
+                notice: if on_overview {
+                    self.notice.borrow().clone()
+                } else {
+                    None
+                },
+            };
+            drop(m);
+            w.list.show(
+                self,
+                ov,
+                self.focus
+                    .borrow()
+                    .as_ref()
+                    .filter(|_| self.focus_visible.get() && on_overview),
+                extra,
+            );
+        }
+        // The program legend follows the overview that is in view.
+        if stacked {
+            w.list.take_legend();
+        } else {
+            w.inspector.take_legend();
+        }
+        show_drawer(
+            &w.drawer,
+            stacked && self.drawer.get() && !matches!(page_now, Page::Overview(_)),
+        );
         for c in &w.canvases {
             c.queue_resize();
             c.queue_draw();
@@ -1019,6 +1398,8 @@ impl App {
     fn apply_theme(&self) {
         let (palette, _) = theme::load_active();
         self.tones.set(Tones::from_palette(&palette));
+        self.cats
+            .replace(theme::Categories::new(&palette, &self.tones.get()));
         if let Some(w) = self.w.borrow().as_ref() {
             let mut css =
                 palette.to_css(theme::omarchy_font().as_deref(), gtk::minor_version() >= 16);
@@ -1100,33 +1481,33 @@ impl App {
         insp.remove_css_class("rule-left");
         insp.remove_css_class("rule-top");
         // One width per size class; the content never changes it.
-        if matches!(mode, Mode::Wide | Mode::Huge) {
+        let stacked = mode.stacked();
+        if !stacked {
             w.main.append(&insp);
             insp.add_css_class("rule-left");
-            w.inspector
-                .set_width(if mode == Mode::Huge { 440 } else { 400 });
+            w.inspector.set_width(match mode {
+                Mode::Huge => 440,
+                Mode::Wide => 400,
+                Mode::Mid => 380,
+                _ => 340,
+            });
             insp.set_hexpand(false);
             show_drawer(&w.drawer, false);
         } else {
-            // Over the drawings, on the right, where the eye already is.
+            // Over the page, on the right, only for something picked.
             w.drawer_box.append(&insp);
             let tiny = mode == Mode::Tiny;
-            w.inspector.set_width(match mode {
-                Mode::Tiny => -1,
-                Mode::Narrow => 380,
-                _ => 400,
-            });
+            w.inspector.set_width(if tiny { -1 } else { 380 });
             insp.set_hexpand(tiny);
             w.drawer.set_halign(if tiny {
                 gtk::Align::Fill
             } else {
                 gtk::Align::End
             });
-            show_drawer(&w.drawer, self.drawer.get());
         }
+        w.list.root.set_visible(stacked);
         // Side by side, the drawings fill the window and do not scroll;
         // stacked, they keep their size and the area scrolls.
-        let stacked = matches!(mode, Mode::Narrow | Mode::Tiny);
         w.scroll.set_vscrollbar_policy(if stacked {
             gtk::PolicyType::Automatic
         } else {
@@ -1156,7 +1537,7 @@ thread_local! {
     static SELF: RefCell<std::rc::Weak<App>> = const { RefCell::new(std::rc::Weak::new()) };
 }
 
-/// Carry out an action in the live data layer. Returns Claude's answer for
+/// Carry out an action in the live data layer. Returns the agent's answer for
 /// `Explain` when it answers inline. Blocking: called off the main thread.
 fn perform(action: Action) -> Result<Option<String>, String> {
     model::perform(action)
@@ -1225,9 +1606,15 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         focus_visible: Cell::new(false),
         hover: RefCell::new(None),
         tones: Cell::new(Tones::from_palette(&palette)),
+        cats: RefCell::new(theme::Categories::new(
+            &palette,
+            &Tones::from_palette(&palette),
+        )),
+        hl: RefCell::new(None),
         arcs: RefCell::new(HashMap::new()),
         sweep: Cell::new(0.0),
         handed: RefCell::new(None),
+        asked: RefCell::new(None),
         notice: RefCell::new(None),
         folders_open: Cell::new(false),
         unscanned: RefCell::new(Default::default()),
@@ -1241,6 +1628,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         drawer: Cell::new(false),
         expected_open: Cell::new(false),
         picked_at: Cell::new(0),
+        nav_key: Cell::new(false),
         w: RefCell::new(None),
         monitors: RefCell::new(Vec::new()),
     });
@@ -1248,6 +1636,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 
     let display = gtk::gdk::Display::default().expect("a display");
     let css = gtk::CssProvider::new();
+    css.connect_parsing_error(|_, section, error| {
+        eprintln!("css {}: {error}", section.to_str());
+    });
     #[allow(deprecated)]
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_USER);
     gtk::Window::set_default_icon_name(APP_ID);
@@ -1352,14 +1743,16 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_btn.set_child(Some(&inner));
     scan_btn.set_cursor_from_name(Some("pointer"));
     tools.append(&scan_btn);
-    let help = gtk::Button::with_label("?");
-    help.add_css_class("foil-b");
-    help.add_css_class("quiet");
+    let help = glyph::button(Glyph::Help, "Keys and help", Some("?"));
     help.set_focus_on_click(false);
     help.set_valign(gtk::Align::Center);
     help.set_cursor_from_name(Some("pointer"));
-    help.set_tooltip_text(Some("Keys (?)"));
     tools.append(&help);
+    let gear = glyph::button(Glyph::Settings, "Settings", Some(","));
+    gear.set_focus_on_click(false);
+    gear.set_valign(gtk::Align::Center);
+    gear.set_cursor_from_name(Some("pointer"));
+    tools.append(&gear);
     top.append(&tools);
 
     // The three drawings.
@@ -1370,7 +1763,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     );
     let disc = Canvas::new(
         &app,
-        Rc::new(disc::Disc),
+        Rc::new(disc::Disc::default()),
         "A disc of the scanned folders: each slice is a folder, sized by how many files it holds",
     );
     let tl = Canvas::new(
@@ -1453,6 +1846,28 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     left.append(&time_panel);
 
     let inspector = inspector::Inspector::new(&app);
+    let list = inspector::Inspector::new(&app);
+    list.set_flow();
+    // The programs' colours, once, at the end of the overview: click one to
+    // follow it on the globe and the timeline.
+    let legend = gtk::FlowBox::new();
+    legend.set_selection_mode(gtk::SelectionMode::None);
+    legend.set_column_spacing(4);
+    legend.set_row_spacing(2);
+    legend.set_max_children_per_line(8);
+    legend.set_homogeneous(false);
+    legend.set_halign(gtk::Align::Start);
+    let legend_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    legend_box.add_css_class("foil-legend");
+    legend_box.append(&label(
+        "Programs on the globe and the timeline",
+        &["foil-muted", "foil-small"],
+    ));
+    legend_box.append(&legend);
+    inspector.set_legend(&legend_box);
+    list.set_legend(&legend_box);
+    list.root.set_visible(false);
+    left.prepend(&list.root);
     // The window's tracks: drawings (scrolling only when stacked), and the
     // inspector column beside them in the wide layouts.
     let scroll = gtk::ScrolledWindow::new();
@@ -1497,10 +1912,25 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     page.append(&content);
 
     let keys = keys_panel();
+    let prefs = prefs::Prefs::new(&app);
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&page));
     overlay.add_overlay(&keys);
+    overlay.add_overlay(&prefs.root);
     window.set_content(Some(&overlay));
+    let bg_css = gtk::CssProvider::new();
+    #[allow(deprecated)]
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &bg_css,
+        gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+    );
+    let weak = Rc::downgrade(&app);
+    gear.connect_clicked(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.open_prefs();
+        }
+    });
 
     app.w.replace(Some(Widgets {
         window: window.clone(),
@@ -1513,7 +1943,10 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         scan_btn: scan_btn.clone(),
         drawer,
         drawer_box,
+        list,
         net_summary,
+        legend,
+        legend_key: RefCell::new(String::new()),
         files_summary,
         time_summary,
         unplaced,
@@ -1521,6 +1954,11 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         inspector,
         scroll: scroll.clone(),
         keys,
+        prefs,
+        bg_css,
+        opacity: Cell::new(0),
+        page: page.clone(),
+        gear: gear.clone(),
         main,
         row,
         files_panel,
@@ -1555,7 +1993,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     // Size classes. The inspector is a column (400 px, 440 from 2000) only
     // when each drawing beside it still gets about 680 px: its minimum
     // diameter with label columns wide enough for a place name. Below
-    // 1760 it slides over the drawings; below 1100 the globe and the disc
+    // 1760 it slides over the drawings; below 1200 the globe and the disc
     // stack, rather than squeeze; at 520 and below it takes the full width.
     let bp = |cond: &str| {
         let b = adw::Breakpoint::new(adw::BreakpointCondition::parse(cond).expect("condition"));
@@ -1563,7 +2001,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         b
     };
     let huge = bp("min-width: 2000px");
-    let mid = bp("max-width: 1759px and min-width: 1100px");
+    let mid = bp("max-width: 1759px and min-width: 1440px");
+    let snug = bp("max-width: 1439px and min-width: 1100px");
     let narrow = bp("max-width: 1099px and min-width: 521px");
     let tiny = bp("max-width: 520px");
     let weak = Rc::downgrade(&app);
@@ -1573,6 +2012,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
             Some(b) if b == tiny => Mode::Tiny,
             Some(b) if b == narrow => Mode::Narrow,
             Some(b) if b == mid => Mode::Mid,
+            Some(b) if b == snug => Mode::Snug,
             Some(b) if b == huge => Mode::Huge,
             _ => Mode::Wide,
         };
@@ -1583,6 +2023,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         let weak = Rc::downgrade(&app);
         glib::idle_add_local_once(move || {
             if let Some(app) = weak.upgrade() {
+                // The page's attention list appears or goes with the size class.
+                app.render();
                 app.requeue();
             }
         });
@@ -1601,6 +2043,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
 /// `sig`, `focus:<same forms>`, `shot:<png path>` (the whole page),
+/// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
 /// `right`, `esc`, `?`, `tab`, `enter`.
 fn demo_steps(app: &Rc<App>) {
@@ -1672,6 +2115,69 @@ fn page_shot(app: &App, path: &str) {
     }
 }
 
+/// The window as it is on screen, overlays included, at its own size.
+fn window_shot(app: &App, path: &str) {
+    let w = app.w.borrow();
+    let Some(w) = w.as_ref() else { return };
+    let Some(content) = w.window.content() else {
+        return;
+    };
+    let (pw, ph) = (content.width() as f32, content.height() as f32);
+    let paint = gtk::WidgetPaintable::new(Some(&content));
+    let snap = gtk::Snapshot::new();
+    // FOIL_SHOT_BACKDROP: a busy desktop behind the window, to judge a
+    // translucent background (without the compositor's blur).
+    if std::env::var_os("FOIL_SHOT_BACKDROP").is_some() {
+        let colours = [
+            (0.85, 0.30, 0.25),
+            (0.95, 0.80, 0.20),
+            (0.25, 0.65, 0.35),
+            (0.20, 0.45, 0.90),
+            (0.90, 0.90, 0.90),
+            (0.55, 0.25, 0.75),
+        ];
+        snap.push_clip(&gtk::graphene::Rect::new(0.0, 0.0, pw, ph));
+        let band = 46.0f32;
+        let mut i = 0usize;
+        let mut x = -ph;
+        while x < pw {
+            let (r, g, b) = colours[i % colours.len()];
+            snap.save();
+            snap.translate(&gtk::graphene::Point::new(x, 0.0));
+            snap.rotate(-30.0);
+            snap.append_color(
+                &gtk::gdk::RGBA::new(r, g, b, 1.0),
+                &gtk::graphene::Rect::new(0.0, -ph, band, 3.0 * ph),
+            );
+            snap.restore();
+            x += band;
+            i += 1;
+        }
+        snap.pop();
+    }
+    let bg = app.tones.get().bg;
+    let alpha = if std::env::var_os("FOIL_SHOT_BACKDROP").is_some() {
+        w.opacity.get().clamp(1, 100) as f32 / 100.0
+    } else {
+        1.0
+    };
+    snap.append_color(
+        &gtk::gdk::RGBA::new(bg.0 as f32, bg.1 as f32, bg.2 as f32, alpha),
+        &gtk::graphene::Rect::new(0.0, 0.0, pw, ph),
+    );
+    paint.snapshot(&snap, pw as f64, ph as f64);
+    let Some(node) = snap.to_node() else { return };
+    let r = gtk::gsk::CairoRenderer::new();
+    if r.realize_for_display(&gtk::prelude::WidgetExt::display(&content))
+        .is_ok()
+    {
+        let tex = r.render_texture(&node, None);
+        let _ = tex.save_to_png(path);
+        r.unrealize();
+    }
+    eprintln!("window shot {path}: {}x{}", pw, ph);
+}
+
 fn demo_step(app: &Rc<App>, step: &str) {
     let parse = parse_target;
     {
@@ -1689,6 +2195,9 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             "r" => app.start_review(),
+            "b" | "c" | "s" | "k" | "y" | "n" => {
+                app.key_action(step);
+            }
             "esc" => escape(app),
             "verdict" => app.open_overview(),
             "tab" => app.cycle(false),
@@ -1705,6 +2214,57 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 app.render();
             }
             s if s.starts_with("shot:") => page_shot(app, &s[5..]),
+            s if s.starts_with("window:") => window_shot(app, &s[7..]),
+            "prefs" => app.open_prefs(),
+            "prefs-agents" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.prefs.show_agents();
+                }
+            }
+            s if s.starts_with("agent:") => {
+                let choice = match &s[6..] {
+                    "off" => Some(model::AgentChoice::Off),
+                    "auto" => Some(model::AgentChoice::Auto),
+                    id => crate::settings::AGENT_IDS
+                        .iter()
+                        .find(|a| **a == id)
+                        .map(|a| model::AgentChoice::Use(a)),
+                };
+                if let Some(c) = choice {
+                    app.act(Action::SetSetting(model::Setting::Agent(c)));
+                }
+            }
+            s if s.starts_with("hl:") => app.toggle_hl(&s[3..]),
+            s if s.starts_with("opacity:") => {
+                if let Ok(p) = s[8..].parse() {
+                    app.act(Action::SetSetting(model::Setting::BackgroundOpacity(p)));
+                }
+            }
+            // As GTK does for Tab: focus moves on, and rings may show.
+            "gtab" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    app.nav_key.set(true);
+                    w.window.child_focus(gtk::DirectionType::TabForward);
+                    w.window.set_focus_visible(true);
+                }
+            }
+            // As GTK does while Alt is held: on the "?" button that has
+            // focus, without the keyboard having moved it there.
+            "alt" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    app.nav_key.set(false);
+                    if let Some(help) = w.gear.prev_sibling() {
+                        help.grab_focus();
+                    }
+                    w.window.set_mnemonics_visible(true);
+                    w.window.set_focus_visible(true);
+                }
+            }
+            "quit" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.window.close();
+                }
+            }
             s if s.starts_with("hover:") => {
                 app.hover.replace(parse(&s[6..]));
                 app.queue_draw();
@@ -1737,9 +2297,10 @@ fn keys_panel() -> gtk::Box {
         ("e", "mark a port as expected, or flag it again"),
         ("→", "skip, during a review"),
         ("u", "undo the last decision of a review"),
-        ("a", "ask Claude about the selection"),
+        ("a", "ask for a second opinion on the selection"),
         ("0", "globe back to its home view"),
         ("f", "add a folder to scan"),
+        (",", "settings"),
         ("?", "show or hide these keys"),
         ("q", "quit"),
     ];
@@ -1748,6 +2309,14 @@ fn keys_panel() -> gtk::Box {
         grid.attach(&label(what, &["foil-muted"]), 1, i as i32, 1, 1);
     }
     b.append(&grid);
+    let hint = label(
+        "Click a place on the globe, a slice of the disc or a moment on the timeline to see it in the side panel.",
+        &["foil-muted", "foil-small"],
+    );
+    hint.set_wrap(true);
+    hint.set_max_width_chars(52);
+    hint.set_margin_top(8);
+    b.append(&hint);
     b
 }
 
@@ -1761,8 +2330,33 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         let Some(app) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
+        app.nav_key.set(matches!(
+            key,
+            Key::Tab
+                | Key::KP_Tab
+                | Key::ISO_Left_Tab
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::KP_Left
+                | Key::KP_Right
+                | Key::KP_Up
+                | Key::KP_Down
+        ));
         if state.intersects(gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
+        }
+        // The settings sheet has the keys while it is open: Tab, the arrows
+        // and Space work its controls.
+        if app.prefs_open() {
+            return match key {
+                Key::Escape | Key::comma => {
+                    app.close_prefs();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            };
         }
         let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
         let keys_open = app.w.borrow().as_ref().is_some_and(|w| w.keys.is_visible());
@@ -1774,6 +2368,10 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         match key {
             Key::q | Key::Q => win.close(),
             Key::question => set_keys(!keys_open),
+            Key::comma => {
+                set_keys(false);
+                app.open_prefs();
+            }
             Key::Escape if keys_open => set_keys(false),
             _ if ctrl => return glib::Propagation::Proceed,
             Key::Tab | Key::KP_Tab => app.cycle(state.contains(gtk::gdk::ModifierType::SHIFT_MASK)),
@@ -1811,16 +2409,57 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             Key::o | Key::O => {
                 app.key_action("o");
             }
+            // Protective actions and their confirmation page.
+            Key::b | Key::B => {
+                app.key_action("b");
+            }
+            Key::c | Key::C => {
+                app.key_action("c");
+            }
+            Key::s | Key::S => {
+                app.key_action("s");
+            }
+            Key::k | Key::K => {
+                app.key_action("k");
+            }
+            Key::y | Key::Y => {
+                app.key_action("y");
+            }
+            Key::n | Key::N => {
+                app.key_action("n");
+            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
     });
     window.add_controller(keys);
+    // Holding Alt makes GTK show focus rings and mnemonic underlines. Foil
+    // has no mnemonics, and a ring belongs to keyboard navigation only.
+    window.connect_mnemonics_visible_notify(|w| {
+        if w.is_mnemonics_visible() {
+            w.set_mnemonics_visible(false);
+        }
+    });
+    let weak = Rc::downgrade(app);
+    window.connect_focus_visible_notify(move |w| {
+        if !w.gets_focus_visible() {
+            return;
+        }
+        let (weak, w) = (weak.clone(), w.clone());
+        // After every key handler has seen the key.
+        glib::idle_add_local_once(move || {
+            if let Some(app) = weak.upgrade()
+                && !app.nav_key.get()
+            {
+                w.set_focus_visible(false);
+            }
+        });
+    });
 }
 
 /// Esc: out of a review, then the selection, then the sliding inspector.
 fn escape(app: &App) {
-    // While Claude writes, Esc stops the question, not the selection.
+    // While the agent writes, Esc stops the question, not the selection.
     if app.asking() {
         app.act(Action::CancelExplain);
     } else if app.notice.borrow().is_some() {
@@ -1937,7 +2576,7 @@ fn poll(app: &Rc<App>) {
         let rev = model::revision();
         let changed = rev != seen.get();
         seen.set(rev);
-        // Claude's answer streams in: follow it closely. Otherwise a few
+        // The agent's answer streams in: follow it closely. Otherwise a few
         // times a second is plenty.
         let asking = app.asking();
         if shown && (changed || (running || asking) && n.is_multiple_of(2) || n.is_multiple_of(13))
@@ -1990,10 +2629,10 @@ mod tests {
     }
 
     /// The drawings never move or change size because of what the inspector
-    /// shows: not while Claude's answer streams, not when the selection
+    /// shows: not while an answer streams, not when the selection
     /// changes. Needs a display; skipped without one.
     #[test]
-    fn drawings_hold_still_while_claude_answers_and_selection_changes() {
+    fn drawings_hold_still_while_an_agent_answers_and_selection_changes() {
         // It opens a real window for half a minute: only on an offscreen or
         // virtual display, never on someone's desktop by surprise.
         let offscreen = matches!(

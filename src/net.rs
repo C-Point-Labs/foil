@@ -36,6 +36,9 @@ pub struct Socket {
     pub inode: u64,
     pub process: Option<String>,
     pub pid: Option<u32>,
+    /// The firewall keeps other computers out of this listener, so it does
+    /// not count as open to the network (`firewall::shield` sets this).
+    pub shielded: bool,
 }
 
 impl Socket {
@@ -60,6 +63,11 @@ impl Socket {
     /// network unless a firewall blocks it. Binds to one specific address
     /// (loopback, a container bridge) are not counted.
     pub fn is_exposed(&self) -> bool {
+        self.is_listening() && self.local.is_unspecified() && !self.shielded
+    }
+
+    /// Listening on every interface, whatever the firewall does with it.
+    pub fn is_bound_to_all(&self) -> bool {
         self.is_listening() && self.local.is_unspecified()
     }
 
@@ -138,6 +146,7 @@ pub fn parse_proc_net(text: &str, proto: Proto) -> Vec<Socket> {
                 inode: f[9].parse().ok()?,
                 process: None,
                 pid: None,
+                shielded: false,
             })
         })
         .collect()
@@ -202,7 +211,9 @@ impl Snapshot {
 
 /// Take a snapshot of all sockets on this machine.
 pub fn snapshot() -> Snapshot {
-    snapshot_from(Path::new("/proc"))
+    let mut snap = snapshot_from(Path::new("/proc"));
+    crate::firewall::read().shield(&mut snap);
+    snap
 }
 
 pub fn snapshot_from(proc_root: &Path) -> Snapshot {

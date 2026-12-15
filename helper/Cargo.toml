@@ -1,0 +1,12 @@
+# Foil's only privileged part. A package of its own, with no dependencies
+# beyond the standard library, so everything that can run as root is in
+# this folder and can be read in one sitting.
+[package]
+name = "foil-helper"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[profile.release]
+panic = "abort"

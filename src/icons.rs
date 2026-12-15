@@ -5,9 +5,20 @@ use gtk::{gdk, gio, glib};
 
 const SVG: &[u8] = include_bytes!("../data/com.cpointlabs.Foil.svg");
 
+/// The icon the launcher shows: the installed one, which on Omarchy is drawn
+/// in the theme's colors. `None` when Foil isn't installed.
+fn installed_svg() -> Option<Vec<u8>> {
+    let path = glib::user_data_dir().join("icons/hicolor/scalable/apps/com.cpointlabs.Foil.svg");
+    std::fs::read(path).ok().filter(|b| !b.is_empty())
+}
+
 /// The launcher icon as a texture, rendered at `px` device pixels.
 pub fn app_texture(px: i32) -> Option<gdk::Texture> {
-    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(SVG));
+    let bytes = match installed_svg() {
+        Some(b) => glib::Bytes::from_owned(b),
+        None => glib::Bytes::from_static(SVG),
+    };
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
         &stream,
         px,

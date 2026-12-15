@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::f64::consts::TAU;
 
 const DAY: f64 = 24.0 * 3600.0;
-const BARS: f64 = 78.0;
+const BARS: f64 = 60.0;
 
 /// The busiest bucket (first of the busiest run).
 pub fn peak(c: &[Option<u32>]) -> Option<usize> {
@@ -175,22 +175,50 @@ impl Painter for Timeline {
                     Target::Bucket(idx)
                 };
                 let sel = app.is_sel(&tg);
-                let colour = if sel {
-                    t.strong
-                } else if in_peak || app.is_hover(&tg) {
-                    t.fg
+                // Brighter when selected or hovered; the colours stay.
+                let lift = if sel {
+                    0.45
+                } else if app.is_hover(&tg) {
+                    0.25
                 } else {
-                    t.bars
+                    0.0
                 };
                 let x = (xa + xb) / 2.0;
                 let bh = (v as f64 / max * BARS).max(if v > 0 { 1.0 } else { 0.0 });
                 if bh > 0.0 {
-                    pen::set(cr, colour);
+                    // Stacked by program, the largest at the bottom.
+                    let mut parts: Vec<(crate::theme::Rgb, u32, bool)> = split(tl, idx)
+                        .into_iter()
+                        .map(|(p, n)| {
+                            let c = if p == "other" {
+                                app.cats.borrow().other
+                            } else {
+                                app.program_colour(&m, &p)
+                            };
+                            let dim = app.dimmed(std::slice::from_ref(&p));
+                            (c, n, dim)
+                        })
+                        .collect();
+                    if parts.is_empty() {
+                        parts.push((t.bars, v, app.hl.borrow().is_some()));
+                    }
+                    let total: u32 = parts.iter().map(|p| p.1).sum::<u32>().max(1);
                     cr.set_line_width(bar_w);
-                    cr.move_to(x, base);
-                    cr.line_to(x, base - bh);
-                    let _ = cr.stroke();
+                    let mut y0 = base;
+                    for (c, n, dim) in parts {
+                        let seg = bh * n as f64 / total as f64;
+                        let mut c = c.mix(t.strong, lift);
+                        if dim {
+                            c = c.mix(t.bg, 0.75);
+                        }
+                        pen::set(cr, c);
+                        cr.move_to(x, y0);
+                        cr.line_to(x, y0 - seg);
+                        let _ = cr.stroke();
+                        y0 -= seg;
+                    }
                 }
+                let _ = in_peak;
                 out.hit(tg, Shape::Rect(xa, base - BARS - 4.0, xb - xa, BARS + 6.0));
             }
             i = end;
@@ -262,7 +290,7 @@ impl Painter for Timeline {
                 bg
             };
             if bg != t.bg {
-                pen::set(cr, bg);
+                pen::area(cr, bg);
                 cr.rectangle(0.0, y - row / 2.0, w, row);
                 let _ = cr.fill();
             }
@@ -330,7 +358,11 @@ impl Painter for Timeline {
                 t.bg
             };
             cr.arc(x, scans_y, 5.0, 0.0, TAU);
-            pen::set(cr, fill);
+            if fill == t.bg {
+                pen::area(cr, fill);
+            } else {
+                pen::set(cr, fill);
+            }
             let _ = cr.fill_preserve();
             pen::set(
                 cr,
@@ -398,6 +430,25 @@ impl Painter for Timeline {
             }
         }
     }
+}
+
+/// Bucket `i`'s connections by program, busiest first; "other" last.
+pub fn split(tl: &crate::model::Timeline, i: usize) -> Vec<(String, u32)> {
+    let Some(row) = tl.by_program.get(i) else {
+        return Vec::new();
+    };
+    let mut named: Vec<(String, u32)> = tl
+        .programs
+        .iter()
+        .zip(row)
+        .filter(|(_, n)| **n > 0)
+        .map(|(p, n)| (p.clone(), *n))
+        .collect();
+    named.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if let Some(o) = row.get(tl.programs.len()).filter(|n| **n > 0) {
+        named.push(("other".into(), *o));
+    }
+    named
 }
 
 #[cfg(test)]

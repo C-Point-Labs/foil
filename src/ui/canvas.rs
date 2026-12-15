@@ -161,13 +161,21 @@ mod imp {
                 let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
                 painter.draw(&app, &cr, w, h, &mut out);
             }
+            // Text stays inside the drawing's own box: a number beside a
+            // point near the edge is moved in rather than painted over the
+            // panel's header or the list above.
+            snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
             for (layout, x, y, c, a) in &out.texts {
+                let (tw, th) = layout.pixel_size();
+                let x = x.min(w - tw as f64).max(0.0);
+                let y = y.min(h - th as f64).max(0.0);
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(x.round() as f32, y.round() as f32));
                 let rgba = gtk::gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, *a as f32);
                 snapshot.append_layout(layout, &rgba);
                 snapshot.restore();
             }
+            snapshot.pop();
             *self.hits.borrow_mut() = out.hits;
             // Label sizes or counts changed what this view needs: measure again.
             let (fw, fh) = self.asked.get();
@@ -353,6 +361,21 @@ pub mod pen {
         cr.set_source_rgb(c.0, c.1, c.2);
     }
 
+    thread_local! {
+        static AREA_ALPHA: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    }
+
+    /// How opaque the window's background is: filled areas of a drawing
+    /// take the same, so a translucent window has no solid patches.
+    pub fn set_area_alpha(a: f64) {
+        AREA_ALPHA.with(|c| c.set(a.clamp(0.0, 1.0)));
+    }
+
+    /// A filled area: as opaque as the window's background.
+    pub fn area(cr: &cairo::Context, c: Rgb) {
+        cr.set_source_rgba(c.0, c.1, c.2, AREA_ALPHA.with(|a| a.get()));
+    }
+
     pub fn set_a(cr: &cairo::Context, c: Rgb, a: f64) {
         cr.set_source_rgba(c.0, c.1, c.2, a);
     }
@@ -391,7 +414,32 @@ pub mod pen {
         }
     }
 
+    /// Fit a layout's text into `max` px, cut as `how` says (see
+    /// `labels::shorten`); a hard cap at the end if even that is too wide.
+    pub fn fit(l: &pango::Layout, max: f64, how: crate::ui::labels::Cut) {
+        if size(l).0 <= max {
+            return;
+        }
+        let full = l.text().to_string();
+        let probe = l.copy();
+        let short = crate::ui::labels::shorten(&full, how, &|t: &str| {
+            probe.set_text(t);
+            size(&probe).0 <= max
+        });
+        l.set_text(&short);
+        cap(l, max);
+    }
+
     /// A 1 px accent outline, for keyboard focus.
+    /// A small square of a category colour, its top-left at (x, y).
+    pub fn swatch(cr: &cairo::Context, x: f64, y: f64, c: Rgb) {
+        set(cr, c);
+        cr.rectangle(x.round(), y.round(), SWATCH, SWATCH);
+        let _ = cr.fill();
+    }
+
+    pub const SWATCH: f64 = 6.0;
+
     pub fn focus_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, accent: Rgb) {
         set(cr, accent);
         cr.set_line_width(1.0);

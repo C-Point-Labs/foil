@@ -1,0 +1,200 @@
+//! foil-helper: the one part of Foil that runs as root.
+//!
+//! Foil itself runs as the normal user and starts this through `pkexec`,
+//! which asks for the password and names the request. The helper does six
+//! fixed things to the ufw firewall (see `plan::Op`) and nothing else (apart
+//! from putting itself in place, `setup`): each
+//! argument is parsed into a typed value, checked against what would cut
+//! the user off (`guard`), and turned into a fixed list of words for
+//! `/usr/bin/ufw`. No shell, no rule text from outside, and it only ever
+//! removes rules that carry Foil's label in ufw's own files.
+//!
+//! `foil-helper --dry-run <request>` runs as anyone, changes nothing and
+//! prints the exact steps; that is what Foil shows before asking.
+
+mod guard;
+mod plan;
+mod rules;
+mod setup;
+
+use plan::{Op, State, Step};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::process::{Command, ExitCode, Stdio};
+
+const UFW: &str = "/usr/bin/ufw";
+const SS: &str = "/usr/bin/ss";
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let dry = args.first().is_some_and(|a| a == "--dry-run");
+    if dry {
+        args.remove(0);
+    }
+    match run(&args, dry) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(sentence) => {
+            eprintln!("{sentence}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn root() -> Result<(), String> {
+    if fs::metadata("/proc/self").map(|m| m.uid()).ok() == Some(0) {
+        Ok(())
+    } else {
+        Err("Changing the firewall needs the administrator password.".into())
+    }
+}
+
+fn run(args: &[String], dry: bool) -> Result<(), String> {
+    // Putting the helper in place and taking it away are not firewall
+    // requests; they take no arguments at all.
+    match args {
+        [verb] if verb == "install" || verb == "uninstall" => {
+            if dry {
+                for file in setup::files() {
+                    println!("file {file}");
+                }
+                return Ok(());
+            }
+            root()?;
+            if verb == "install" {
+                return setup::install();
+            }
+            // Leave no block behind that nothing could remove any more.
+            for step in plan::plan(&Op::RemoveAll, &state()?, &guard::Facts::default())? {
+                if let Step::Ufw(a) = step {
+                    ufw(&a)?;
+                }
+            }
+            return setup::uninstall();
+        }
+        _ => {}
+    }
+    let op = Op::parse(args)?;
+    let state = state()?;
+    let facts = guard::Facts::gather(op.targets());
+    let steps = plan::plan(&op, &state, &facts)?;
+
+    if dry {
+        for step in &steps {
+            match step {
+                Step::Ufw(a) => println!("run ufw {}", a.join(" ")),
+                Step::Cut(ip) => println!("cut {ip}"),
+                Step::Service => println!("run systemctl enable --now ufw.service"),
+                Step::Note(n) => println!("note {n}"),
+            }
+        }
+        return Ok(());
+    }
+    root()?;
+    for step in &steps {
+        match step {
+            Step::Ufw(a) => ufw(a)?,
+            // Best effort: the block already holds for new connections.
+            Step::Cut(ip) => {
+                let _ = quiet(SS).args(["-K", "dst", &ip.to_string()]).status();
+            }
+            Step::Service => {
+                let ok = quiet("/usr/bin/systemctl")
+                    .args(["enable", "--now", "ufw.service"])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    return Err(
+                        "The firewall is on now, but could not be set to start with the computer."
+                            .into(),
+                    );
+                }
+            }
+            Step::Note(n) => println!("{n}"),
+        }
+    }
+    verify(&op, &steps)
+}
+
+fn state() -> Result<State, String> {
+    let conf = fs::read_to_string("/etc/ufw/ufw.conf")
+        .map_err(|_| "The ufw firewall is not installed on this computer.".to_string())?;
+    let enabled = conf
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
+    let read = |p: &str| {
+        fs::read_to_string(p).map_err(|_| format!("Cannot read the firewall's rules ({p})."))
+    };
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .replace('-', "");
+    Ok(State {
+        enabled,
+        files: rules::Files {
+            v4: read("/etc/ufw/user.rules")?,
+            v6: read("/etc/ufw/user6.rules")?,
+        },
+        boot,
+    })
+}
+
+/// A command with nothing inherited: fixed path, empty environment.
+fn quiet(program: &str) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear()
+        .env("PATH", "/usr/bin:/usr/sbin")
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
+fn ufw(args: &[String]) -> Result<(), String> {
+    let out = quiet(UFW)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Could not start the firewall tool: {e}."))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(if out.stderr.is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    });
+    let said: String = said
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    Err(format!(
+        "The firewall refused \"ufw {}\": {said}",
+        args.join(" ")
+    ))
+}
+
+/// Read the firewall's files again and say plainly when they do not show
+/// what was asked.
+fn verify(op: &Op, steps: &[Step]) -> Result<(), String> {
+    let after = state()?;
+    let changes = after.files.changes();
+    let there = |t: &rules::Target| changes.iter().any(|c| c.target == *t);
+    let ok = match op {
+        Op::Block { targets, .. } => targets.iter().all(|t| there(t) || after.files.foreign(*t)),
+        Op::Remove(targets) => !targets.iter().any(there),
+        Op::RemoveAll => changes.is_empty(),
+        Op::FirewallOn => after.enabled,
+        Op::Expire => plan::plan(op, &after, &guard::Facts::default()).is_ok_and(|s| s.is_empty()),
+    };
+    if !ok {
+        return Err("The firewall did not take the change. Nothing else was touched.".into());
+    }
+    let done = steps.iter().filter(|s| matches!(s, Step::Ufw(_))).count();
+    println!("ok {done}");
+    Ok(())
+}

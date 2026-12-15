@@ -23,6 +23,9 @@ pub struct Palette {
     pub yellow: String,
     pub red: String,
     pub blue: String,
+    /// The theme's named colours, in the order they are tried as category
+    /// colours (`Categories`): accent first, then the ANSI colours.
+    pub hues: Vec<String>,
 }
 
 impl Default for Palette {
@@ -54,7 +57,12 @@ impl Palette {
             "#ffffff"
         }
         .to_string();
+        let hues = HUE_KEYS
+            .iter()
+            .filter_map(|k| c.get(*k).filter(|v| is_hex_color(v)).cloned())
+            .collect();
         Palette {
+            hues,
             dark,
             surface: get(&["dark_background", "background"], &background),
             surface_raised: get(
@@ -189,6 +197,285 @@ impl Rgb {
     pub fn luminance(self) -> f64 {
         luminance(&self.hex())
     }
+}
+
+/// The keys of `colors.toml` whose colours may become category colours.
+const HUE_KEYS: [&str; 25] = [
+    "accent",
+    "blue",
+    "magenta",
+    "cyan",
+    "green",
+    "yellow",
+    "red",
+    "bright_blue",
+    "bright_magenta",
+    "bright_cyan",
+    "bright_green",
+    "bright_yellow",
+    "bright_red",
+    "color4",
+    "color5",
+    "color6",
+    "color2",
+    "color3",
+    "color1",
+    "color12",
+    "color13",
+    "color14",
+    "color10",
+    "color11",
+    "color9",
+];
+
+/// A colour in OKLab: perceptual lightness and two opponent axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lab(pub f64, pub f64, pub f64);
+
+fn lin(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn gam(c: f64) -> f64 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+impl Lab {
+    pub fn of(c: Rgb) -> Lab {
+        let (r, g, b) = (lin(c.0), lin(c.1), lin(c.2));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        Lab(
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        )
+    }
+
+    /// The sRGB colour, or `None` outside what a screen shows.
+    pub fn rgb(self) -> Option<Rgb> {
+        let l = self.0 + 0.3963377774 * self.1 + 0.2158037573 * self.2;
+        let m = self.0 - 0.1055613458 * self.1 - 0.0638541728 * self.2;
+        let s = self.0 - 0.0894841775 * self.1 - 1.2914855480 * self.2;
+        let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+        let ok = |v: f64| (-0.0005..=1.0005).contains(&v);
+        (ok(r) && ok(g) && ok(b)).then(|| {
+            Rgb(
+                gam(r.clamp(0.0, 1.0)),
+                gam(g.clamp(0.0, 1.0)),
+                gam(b.clamp(0.0, 1.0)),
+            )
+        })
+    }
+
+    pub fn chroma(self) -> f64 {
+        self.1.hypot(self.2)
+    }
+
+    /// Hue in degrees.
+    pub fn hue(self) -> f64 {
+        self.2.atan2(self.1).to_degrees().rem_euclid(360.0)
+    }
+
+    pub fn lch(l: f64, c: f64, h: f64) -> Lab {
+        let h = h.to_radians();
+        Lab(l, c * h.cos(), c * h.sin())
+    }
+
+    /// The nearest colour a screen shows: chroma lowered until it fits.
+    pub fn fit(self) -> Rgb {
+        let (c, h) = (self.chroma(), self.hue());
+        let (mut lo, mut hi) = (0.0, c);
+        if let Some(rgb) = self.rgb() {
+            return rgb;
+        }
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            if Lab::lch(self.0, mid, h).rgb().is_some() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Lab::lch(self.0, lo, h)
+            .rgb()
+            .unwrap_or(Rgb(self.0, self.0, self.0))
+    }
+
+    pub fn dist(self, o: Lab) -> f64 {
+        ((self.0 - o.0).powi(2) + (self.1 - o.1).powi(2) + (self.2 - o.2).powi(2)).sqrt()
+    }
+}
+
+/// Category colours (one per program slot, one per top folder): drawn from
+/// the theme, never confusable with the status colours, readable as marks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Categories {
+    /// Lines, dots and squares: at least `MARK_CONTRAST` against the
+    /// background, and `CAT_GAP` apart from each other and from the status
+    /// colours.
+    pub marks: Vec<Rgb>,
+    /// Everything without a colour of its own ("other").
+    pub other: Rgb,
+    bg: Rgb,
+    dark: bool,
+}
+
+/// The least contrast of a category mark against the background.
+pub const MARK_CONTRAST: f64 = 3.0;
+/// The least OKLab distance between two category colours.
+pub const CAT_GAP: f64 = 0.08;
+/// The least OKLab distance between a category colour and ok/warn/bad.
+pub const STATUS_GAP: f64 = 0.1;
+/// How many category colours Foil asks for: the data layer's program slots.
+pub const CAT_SLOTS: usize = 6;
+
+impl Categories {
+    pub fn new(p: &Palette, t: &Tones) -> Categories {
+        let bg = t.bg;
+        let status = [Lab::of(t.ok), Lab::of(t.warn), Lab::of(t.bad)];
+        let mut keep: Vec<Rgb> = Vec::new();
+        let fits = |c: Rgb, keep: &[Rgb]| {
+            let l = Lab::of(c);
+            status
+                .iter()
+                .all(|s| l.dist(*s) >= STATUS_GAP && !same_hue(l, *s))
+                && keep.iter().all(|k| l.dist(Lab::of(*k)) >= CAT_GAP)
+        };
+        let theme: Vec<Lab> = p.hues.iter().map(|h| Lab::of(Rgb::parse(h))).collect();
+        // The theme's own colours first, made readable, in its order.
+        for c in &theme {
+            if c.chroma() < 0.04 {
+                continue;
+            }
+            if let Some(c) = readable_mark(*c, t)
+                && fits(c, &keep)
+            {
+                keep.push(c);
+            }
+            if keep.len() == CAT_SLOTS {
+                break;
+            }
+        }
+        // Too few: more hues at the theme's own lightness and chroma, as
+        // far as possible from what is there; a theme without colour gets
+        // a ramp of tones instead of a rainbow.
+        let accent = Lab::of(t.accent);
+        let mut coloured: Vec<&Lab> = theme.iter().filter(|c| c.chroma() >= 0.04).collect();
+        if theme.is_empty() && accent.chroma() >= 0.04 {
+            coloured.push(&accent);
+        }
+        let median = |mut v: Vec<f64>, or: f64| {
+            if v.is_empty() {
+                return or;
+            }
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        if coloured.len() < 2 {
+            let hue = accent.hue();
+            let c = accent.chroma().min(0.035);
+            // From the faintest readable tone to the far end (white on a
+            // dark theme, black on a light one).
+            let end = if t.dark { 0.99 } else { 0.05 };
+            let floor = readable_mark(Lab::lch(if t.dark { 0.3 } else { 0.9 }, c, hue), t)
+                .map_or(end, |x| Lab::of(x).0);
+            let n = CAT_SLOTS;
+            for i in 0..n {
+                let l = floor + (end - floor) * i as f64 / (n - 1) as f64;
+                let col = Lab::lch(l, c, hue).fit();
+                if contrast(col, bg) >= MARK_CONTRAST && fits(col, &keep) {
+                    keep.push(col);
+                }
+            }
+        } else {
+            let l = median(coloured.iter().map(|c| c.0).collect(), accent.0);
+            let c = median(coloured.iter().map(|c| c.chroma()).collect(), 0.1).max(0.06);
+            let start = accent.hue();
+            for lightness in [l, l + 0.08, l - 0.08] {
+                while keep.len() < CAT_SLOTS {
+                    let best = (0..36)
+                        .filter_map(|k| {
+                            let h = start + k as f64 * 10.0;
+                            let col = readable_mark(Lab::lch(lightness, c, h), t)?;
+                            fits(col, &keep).then_some(col)
+                        })
+                        .max_by(|a, b| {
+                            let far = |x: &Rgb| {
+                                let l = Lab::of(*x);
+                                keep.iter()
+                                    .map(|k| l.dist(Lab::of(*k)))
+                                    .chain(status.iter().map(|s| l.dist(*s)))
+                                    .fold(f64::MAX, f64::min)
+                            };
+                            far(a).total_cmp(&far(b))
+                        });
+                    match best {
+                        Some(col) => keep.push(col),
+                        None => break,
+                    }
+                }
+            }
+        }
+        Categories {
+            marks: keep,
+            other: t.bars,
+            bg,
+            dark: t.dark,
+        }
+    }
+
+    /// The colour of slot `i`, or "other" past the end.
+    pub fn mark(&self, i: Option<usize>) -> Rgb {
+        i.and_then(|i| self.marks.get(i).copied())
+            .unwrap_or(self.other)
+    }
+
+    /// A calm fill of slot `i` for an area: mixed toward the background.
+    /// `step` 0 is the folder itself; 1 is a step further for its children.
+    pub fn tint(&self, i: Option<usize>, step: u8) -> Rgb {
+        let base = if self.dark { 0.62 } else { 0.68 };
+        let t = base + if step == 0 { 0.0 } else { 0.12 };
+        self.mark(i).mix(self.bg, t)
+    }
+}
+
+/// Both coloured, and close enough in hue to be taken for one another:
+/// a category colour never borrows the hue of ok, warn or bad.
+fn same_hue(a: Lab, b: Lab) -> bool {
+    let d = (a.hue() - b.hue()).rem_euclid(360.0);
+    a.chroma() >= 0.04 && b.chroma() >= 0.04 && d.min(360.0 - d) < 30.0
+}
+
+/// `c` with its lightness moved toward the foreground until it reads as a
+/// mark on the background; the hue stays. `None` when no lightness will do.
+fn readable_mark(c: Lab, t: &Tones) -> Option<Rgb> {
+    let fg = Lab::of(t.fg).0;
+    let mut l = c.0;
+    let step = if fg > c.0 { 0.01 } else { -0.01 };
+    for _ in 0..100 {
+        let col = Lab::lch(l, c.chroma(), c.hue()).fit();
+        if contrast(col, t.bg) >= MARK_CONTRAST + 0.05 {
+            return Some(col);
+        }
+        l += step;
+        if (step > 0.0 && l > fg.max(c.0)) || (step < 0.0 && l < fg.min(c.0)) {
+            break;
+        }
+    }
+    None
 }
 
 /// WCAG contrast ratio between two colours.
@@ -363,6 +650,7 @@ window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
 .foil-insp-body { padding: 4px 20px 16px 20px; }
 .foil-insp-foot { padding: 8px 20px 14px 20px; border-top: 1px solid @foil_hair; }
 .foil-insp-foot > .foil-rows { border-top: none; }
+.foil-insp-inline { padding: 0; }
 .foil-fade { transition: opacity 120ms ease-out; }
 .foil-enter { opacity: 0; }
 .foil-inspector.rule-left { border-left: 1px solid @foil_hair; }
@@ -380,7 +668,7 @@ button.foil-b.pri { border-color: @foil_accent; color: @foil_accent; }
 button.foil-b.pri:hover { background-color: @foil_accent; color: @foil_on_accent; }
 button.foil-b.quiet { border-color: transparent; padding-left: 0; color: @foil_muted; }
 button.foil-b.quiet:hover { background: none; color: @foil_strong; }
-button.foil-b:focus-visible, button.foil-row:focus-visible { outline: 1px solid @foil_accent; outline-offset: 2px; }
+button.foil-b.foil-square { min-width: 28px; padding: 0; }
 .foil-key {
   font-size: 0.78em; color: @foil_muted; border: 1px solid @foil_border; border-radius: 3px;
   padding: 0 4px; margin-left: 6px; min-height: 0;
@@ -401,6 +689,84 @@ button.foil-row {
 button.foil-row.tall { min-height: 48px; padding-top: 4px; padding-bottom: 4px; }
 button.foil-row:hover { background-color: @foil_hover; }
 button.foil-row.focused { outline: 1px solid @foil_accent; outline-offset: -1px; }
+
+/* One focus ring for everything in the window: a 1 px line in the accent,
+   following the control's own shape, shown for keyboard focus only. GTK's
+   own wide, round ring never appears. */
+window.foil-window * { outline-width: 0; outline-style: none; }
+/* GTK marks the focused widget's ancestors :focus-visible too; only the
+   focused widget itself (:focus) gets the ring. */
+window.foil-window *:focus:focus-visible {
+  outline: 1px solid @foil_accent; outline-offset: 2px;
+}
+window.foil-window button.foil-row:focus:focus-visible,
+window.foil-window .foil-seg > button:focus:focus-visible { outline-offset: -3px; }
+window.foil-window scale:focus:focus-visible { outline: none; }
+window.foil-window scale:focus:focus-visible slider { outline: 1px solid @foil_accent; outline-offset: 2px; }
+window.foil-window label:focus:focus-visible { outline-offset: 1px; border-radius: 2px; }
+
+.foil-legend { margin-top: 18px; }
+.foil-legend flowbox { margin-left: -6px; }
+.foil-legend flowboxchild { padding: 0; }
+button.foil-b.foil-pick { padding: 0 6px; min-height: 22px; font-size: 0.86em; color: @foil_muted; border-radius: 4px; }
+button.foil-pick:hover { color: @foil_strong; }
+button.foil-pick.on { color: @foil_strong; border-color: @foil_border; }
+button.foil-pick.off { opacity: 0.55; }
+
+/* Settings: a sheet over the dimmed window. */
+.foil-dim { background-color: rgba(0, 0, 0, 0.5); }
+.foil-sheet {
+  background-color: @window_bg_color; color: @foil_fg;
+  border: 1px solid @foil_border; border-radius: 6px;
+}
+.foil-sheet-head { padding: 16px 24px 12px 24px; border-bottom: 1px solid @foil_hair; }
+.foil-sheet-body { padding: 0 24px 20px 24px; }
+.foil-sec { margin-top: 20px; margin-bottom: 2px; }
+.foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }
+.foil-promise { margin-top: 8px; }
+button.foil-row.foil-act { border-bottom: none; padding: 0; min-height: 0; }
+button.foil-row.foil-act:hover { background-color: @foil_hover; }
+.foil-seg > button {
+  min-height: 26px; padding: 0 10px; margin: 0; border-radius: 0;
+  border: 1px solid @foil_border; border-left-width: 0;
+  background: none; box-shadow: none; font-weight: 400; color: @foil_muted;
+}
+.foil-seg > button:first-child { border-left-width: 1px; border-radius: 4px 0 0 4px; }
+.foil-seg > button:last-child { border-radius: 0 4px 4px 0; }
+.foil-seg > button:hover { color: @foil_strong; background-color: @foil_hover; }
+list.foil-agents { background: none; border: 1px solid @foil_border; border-radius: 4px; }
+list.foil-agents > row.foil-agent { padding: 8px 10px; border-bottom: 1px solid @foil_hair; background: none; }
+list.foil-agents > row.foil-agent:last-child { border-bottom: none; }
+list.foil-agents > row.foil-agent:hover { background-color: @foil_hover; }
+list.foil-agents > row.foil-agent:selected { background-color: @foil_hover; color: inherit; }
+list.foil-agents > row.unavailable .foil-strong { color: @foil_muted; }
+window.foil-window list.foil-agents > row:focus:focus-visible { outline-offset: -3px; }
+.foil-radio { min-width: 10px; min-height: 10px; margin-top: 4px; border-radius: 6px; border: 1px solid @foil_border; }
+row.foil-agent:selected .foil-radio { border-color: @foil_accent; background-color: @foil_accent; box-shadow: inset 0 0 0 2px @window_bg_color; }
+.foil-tag { font-size: 0.8em; color: @foil_ok; }
+.foil-field-name { min-width: 72px; }
+entry.foil-field { min-height: 26px; padding: 0 8px; border-radius: 4px; border: 1px solid @foil_border; background: none; box-shadow: none; outline: none; }
+entry.foil-field:focus-within { border-color: @foil_accent; }
+.foil-seg > button:checked { color: @foil_strong; background-color: @foil_hover; box-shadow: inset 0 -2px @foil_accent; }
+switch {
+  min-width: 34px; min-height: 18px; padding: 0; border-radius: 10px;
+  border: 1px solid @foil_border; background: none; box-shadow: none;
+}
+switch:checked { background-color: @foil_accent; border-color: @foil_accent; }
+switch slider {
+  min-width: 12px; min-height: 12px; margin: 2px; border-radius: 9px;
+  background-color: @foil_muted; border: none; box-shadow: none;
+}
+switch:checked slider { background-color: @foil_on_accent; }
+switch image { color: transparent; }
+scale { padding: 8px 0; }
+scale trough { min-height: 2px; border-radius: 1px; background-color: @foil_border; }
+scale highlight { background-color: @foil_accent; border-radius: 1px; }
+scale slider {
+  min-width: 14px; min-height: 14px; margin: -7px; border-radius: 8px;
+  background-color: @window_bg_color; border: 1px solid @foil_strong; box-shadow: none;
+}
+scale marks mark indicator { min-height: 5px; min-width: 1px; background-color: @foil_border; }
 .foil-keys {
   background-color: @window_bg_color; border: 1px solid @foil_border; border-radius: 4px;
   padding: 16px 20px;
@@ -648,5 +1014,115 @@ blue = "#8A9FBE"
         assert!(luminance("#000000") < 0.01);
         assert!(luminance("#ffffff") > 0.99);
         assert_eq!(mix("#000000", "#ffffff", 0.5), "#808080");
+    }
+
+    /// Every theme this machine has (stock Omarchy themes and the one in
+    /// use), plus hard cases written out here.
+    fn every_theme() -> Vec<(String, Palette)> {
+        let mut out = vec![
+            (
+                "monochrome".to_string(),
+                Palette::parse(
+                    "background = \"#101010\"\nforeground = \"#e0e0e0\"\naccent = \"#9a9a9a\"\nred = \"#888888\"\nblue = \"#a0a0a0\"\ngreen = \"#999999\"\n",
+                )
+                .unwrap(),
+            ),
+            (
+                "duplicates".to_string(),
+                Palette::parse(
+                    "background = \"#0c0b0c\"\nforeground = \"#fafcfb\"\naccent = \"#b59790\"\nblue = \"#b59790\"\nred = \"#c38b7b\"\nyellow = \"#6B5E73\"\n",
+                )
+                .unwrap(),
+            ),
+            (
+                "light".to_string(),
+                Palette::parse(
+                    "mode = \"light\"\nbackground = \"#fdfdfd\"\nforeground = \"#222222\"\naccent = \"#3b82f6\"\nyellow = \"#ffee88\"\n",
+                )
+                .unwrap(),
+            ),
+            ("none".to_string(), Palette::default()),
+        ];
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir("/usr/share/omarchy/themes")
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        dirs.extend(theme_dirs());
+        dirs.sort();
+        for d in dirs {
+            if let Ok(text) = std::fs::read_to_string(d.join("colors.toml"))
+                && let Ok(p) = Palette::parse(&text)
+            {
+                out.push((d.display().to_string(), p));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn category_colours_read_differ_and_stay_clear_of_status() {
+        for (name, p) in every_theme() {
+            let t = Tones::from_palette(&p);
+            let c = Categories::new(&p, &t);
+            let hex: Vec<String> = c.marks.iter().map(|m| m.hex()).collect();
+            assert!(c.marks.len() >= 4, "{name}: only {hex:?}");
+            for (i, m) in c.marks.iter().enumerate() {
+                assert!(
+                    contrast(*m, t.bg) >= MARK_CONTRAST,
+                    "{name}: {} contrast {:.2}",
+                    m.hex(),
+                    contrast(*m, t.bg)
+                );
+                for s in [t.ok, t.warn, t.bad] {
+                    let d = Lab::of(*m).dist(Lab::of(s));
+                    assert!(
+                        d >= STATUS_GAP,
+                        "{name}: {} too close to status {} ({d:.3})",
+                        m.hex(),
+                        s.hex()
+                    );
+                    assert!(
+                        !same_hue(Lab::of(*m), Lab::of(s)),
+                        "{name}: {} has the hue of status {}",
+                        m.hex(),
+                        s.hex()
+                    );
+                }
+                for o in &c.marks[i + 1..] {
+                    let d = Lab::of(*m).dist(Lab::of(*o));
+                    assert!(
+                        d >= CAT_GAP,
+                        "{name}: {} and {} too alike ({d:.3}) in {hex:?}",
+                        m.hex(),
+                        o.hex()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oklab_round_trips() {
+        for hex in ["#000000", "#ffffff", "#b59790", "#3b82f6", "#6b5e73"] {
+            let c = Rgb::parse(hex);
+            assert_eq!(Lab::of(c).rgb().unwrap().hex(), hex);
+        }
+    }
+
+    /// `cargo test palettes -- --ignored --nocapture` prints every theme's.
+    #[test]
+    #[ignore]
+    fn palettes() {
+        for (name, p) in every_theme() {
+            let t = Tones::from_palette(&p);
+            let c = Categories::new(&p, &t);
+            let hex: Vec<String> = c.marks.iter().map(|m| m.hex()).collect();
+            println!(
+                "{name}: bg {} status {} {} {} -> {hex:?}",
+                t.bg.hex(),
+                t.ok.hex(),
+                t.warn.hex(),
+                t.bad.hex()
+            );
+        }
     }
 }

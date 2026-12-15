@@ -18,12 +18,23 @@ const SAMPLE_EVERY: u64 = 60;
 /// no longer than `PORT_GAP` counts as "open the whole time".
 const PORT_REFRESH: u64 = 3600;
 const PORT_GAP: u64 = 2 * PORT_REFRESH;
+/// Programs named per connection sample.
+const SPLIT_MAX: usize = 12;
+/// Programs named on the timeline; the rest is "other".
+pub const TOP_PROGRAMS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "lowercase")]
 pub enum Record {
-    /// Established connections to the internet at time `t`.
-    Conn { t: u64, n: u32 },
+    /// Established connections to the internet at time `t`; `p` splits
+    /// them by program, busiest first, at most `SPLIT_MAX` names (the rest,
+    /// and every sample from before the split was kept, is "other").
+    Conn {
+        t: u64,
+        n: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        p: Vec<(String, u32)>,
+    },
     /// An open port was seen at time `t`.
     Port { t: u64, key: String },
     /// A scan finished at time `t`.
@@ -86,6 +97,15 @@ impl History {
         h
     }
 
+    /// Forget everything recorded.
+    pub fn clear(&mut self) -> std::io::Result<()> {
+        self.records.clear();
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(test)]
     pub fn records(&self) -> &[Record] {
         &self.records
@@ -119,7 +139,13 @@ impl History {
     }
 
     /// Record the connection count, at most once a minute.
-    pub fn record_connections(&mut self, now: u64, n: usize) -> std::io::Result<()> {
+    /// `by` is the count per program (any order).
+    pub fn record_connections(
+        &mut self,
+        now: u64,
+        n: usize,
+        by: &[(String, u32)],
+    ) -> std::io::Result<()> {
         let last = self.records.iter().rev().find_map(|r| match r {
             Record::Conn { t, .. } => Some(*t),
             _ => None,
@@ -131,6 +157,7 @@ impl History {
             Record::Conn {
                 t: now,
                 n: n.min(u32::MAX as usize) as u32,
+                p: split(by),
             },
             now,
         )
@@ -215,13 +242,22 @@ impl History {
         let n = (WINDOW_SECS / BUCKET_SECS) as usize;
         let start = now.saturating_sub(WINDOW_SECS);
         let mut connections: Vec<Option<u32>> = vec![None; n];
+        // Per bucket, the busiest sample's split.
+        let mut splits: Vec<&[(String, u32)]> = vec![&[]; n];
+        let mut totals: std::collections::HashMap<&str, u64> = Default::default();
         let mut scans = Vec::new();
         let mut signature_updates = Vec::new();
         for r in &self.records {
             match r {
-                Record::Conn { t, n: c } if *t > start && *t <= now => {
+                Record::Conn { t, n: c, p } if *t > start && *t <= now => {
                     let i = (((*t - start - 1) / BUCKET_SECS) as usize).min(n - 1);
-                    connections[i] = Some(connections[i].map_or(*c, |v| v.max(*c)));
+                    if connections[i].is_none_or(|v| *c >= v) {
+                        connections[i] = Some(*c);
+                        splits[i] = p;
+                    }
+                    for (name, k) in p {
+                        *totals.entry(name).or_default() += u64::from(*k);
+                    }
                 }
                 Record::Scan {
                     t,
@@ -240,13 +276,47 @@ impl History {
                 _ => {}
             }
         }
+        let mut ranked: Vec<(&str, u64)> = totals.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let programs: Vec<String> = ranked
+            .into_iter()
+            .take(TOP_PROGRAMS)
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let by_program = connections
+            .iter()
+            .zip(&splits)
+            .map(|(c, split)| match c {
+                None => Vec::new(),
+                Some(total) => {
+                    let mut row: Vec<u32> = programs
+                        .iter()
+                        .map(|name| split.iter().find(|(n, _)| n == name).map_or(0, |(_, k)| *k))
+                        .collect();
+                    let named: u32 = row.iter().sum();
+                    row.push(total.saturating_sub(named));
+                    row
+                }
+            })
+            .collect();
         Timeline {
             bucket_secs: BUCKET_SECS,
             connections,
+            programs,
+            by_program,
             scans,
             signature_updates,
+            recording: true,
         }
     }
+}
+
+/// The busiest `SPLIT_MAX` programs, busiest first, ties by name.
+fn split(by: &[(String, u32)]) -> Vec<(String, u32)> {
+    let mut v: Vec<(String, u32)> = by.iter().filter(|(_, k)| *k > 0).cloned().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(SPLIT_MAX);
+    v
 }
 
 fn create_dir(path: &Path) -> std::io::Result<()> {
@@ -273,13 +343,78 @@ mod tests {
     }
 
     #[test]
+    fn old_file_loads_and_its_samples_count_as_other() {
+        let (_tmp, p) = fresh();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // Written by a Foil from before the split was kept.
+        let old = format!(
+            "{{\"k\":\"conn\",\"t\":{},\"n\":4}}\n{{\"k\":\"sig\",\"t\":{},\"at\":{}}}\n",
+            NOW - 7200,
+            NOW - 7000,
+            NOW - 7100
+        );
+        std::fs::write(&p, &old).unwrap();
+        let mut h = History::open(p.clone());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), old, "not rewritten");
+        let by = |v: &[(&str, u32)]| -> Vec<(String, u32)> {
+            v.iter().map(|(n, k)| (n.to_string(), *k)).collect()
+        };
+        h.record_connections(
+            NOW - 10,
+            9,
+            &by(&[("curl", 1), ("firefox", 6), ("idle", 0)]),
+        )
+        .unwrap();
+        let line = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            line.ends_with("\"p\":[[\"firefox\",6],[\"curl\",1]]}\n"),
+            "compact, busiest first, zeros dropped: {line}"
+        );
+
+        let tl = History::open(p).timeline(NOW);
+        assert_eq!(tl.programs, vec!["firefox", "curl"]);
+        assert_eq!(tl.by_program.len(), tl.connections.len());
+        let old_bucket = tl.connections.iter().position(|c| *c == Some(4)).unwrap();
+        assert_eq!(
+            tl.by_program[old_bucket],
+            vec![0, 0, 4],
+            "old sample is all other"
+        );
+        assert_eq!(tl.by_program.last().unwrap(), &vec![6, 1, 2]);
+        assert!(tl.by_program[0].is_empty(), "no sample, no split");
+    }
+
+    #[test]
+    fn timeline_names_at_most_five_programs_by_total() {
+        let (_tmp, p) = fresh();
+        let mut h = History::open(p);
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        for (i, t) in [NOW - 4000, NOW - 2000].into_iter().enumerate() {
+            let by: Vec<(String, u32)> = names
+                .iter()
+                .enumerate()
+                .map(|(j, n)| (n.to_string(), if i == 0 { 10 - j as u32 } else { 1 }))
+                .collect();
+            h.record_connections(t, 100, &by).unwrap();
+        }
+        let tl = h.timeline(NOW);
+        assert_eq!(tl.programs, vec!["a", "b", "c", "d", "e"]);
+        let row = tl
+            .by_program
+            .iter()
+            .find(|r| r.first() == Some(&10))
+            .unwrap();
+        assert_eq!(row, &vec![10, 9, 8, 7, 6, 100 - 40]);
+    }
+
+    #[test]
     fn gaps_are_none_and_buckets_keep_the_peak() {
         let (_t, p) = fresh();
         let mut h = History::open(p.clone());
-        h.record_connections(NOW - 3000, 10).unwrap();
-        h.record_connections(NOW - 2990, 99).unwrap(); // throttled
-        h.record_connections(NOW - 2900, 30).unwrap();
-        h.record_connections(NOW - 10, 7).unwrap();
+        h.record_connections(NOW - 3000, 10, &[]).unwrap();
+        h.record_connections(NOW - 2990, 99, &[]).unwrap(); // throttled
+        h.record_connections(NOW - 2900, 30, &[]).unwrap();
+        h.record_connections(NOW - 10, 7, &[]).unwrap();
         let tl = History::open(p).timeline(NOW);
         assert_eq!(tl.connections.len(), 240);
         assert_eq!(tl.connections[239], Some(7));

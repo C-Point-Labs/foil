@@ -290,7 +290,7 @@ pub fn run_with(targets: &[PathBuf], progress: &dyn Fn(Progress), stop: &AtomicB
         duration_ms,
         folders,
     };
-    if report.outcome != Outcome::Failed {
+    if report.outcome != Outcome::Failed && crate::settings::current().keep_history {
         let _ = crate::history::History::open_default().record_scan(
             report.time,
             total,

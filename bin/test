@@ -9,6 +9,10 @@ cargo clippy --all-targets --quiet -- -D warnings
 cargo test --quiet
 cargo build --release --quiet
 
+# The firewall helper is a package of its own (helper/).
+(cd helper && cargo fmt --check && cargo clippy --all-targets --quiet -- -D warnings \
+  && cargo test --quiet && cargo build --release --quiet)
+
 echo "--- self-check"
 ./target/release/foil --self-check || true   # exit 1 just means "not fully protected"
 

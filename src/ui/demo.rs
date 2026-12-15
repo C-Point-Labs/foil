@@ -3,12 +3,12 @@
 //!
 //! `FOIL_DEMO=1` is the mock-up; `threat` adds a threat in
 //! ~/Downloads/installers; `scan` shows a scan at 34 %; `gaps` has hours
-//! when Foil was not running. `FOIL_DEMO_CLAUDE=fail` makes Claude's
+//! when Foil was not running. `FOIL_DEMO_AGENT=fail` makes the agent's
 //! answer fail (not signed in) instead of streaming a canned answer.
 
 use super::App;
 use crate::model::{
-    self, Action, ClaudeState, Folder, Model, ScanEvent, ScanState, Subject, Threat, Timeline,
+    self, Action, AgentState, Folder, Model, ScanEvent, ScanState, Subject, Threat, Timeline,
     Verdict,
 };
 use crate::status::Level;
@@ -59,8 +59,53 @@ pub fn model(variant: &str) -> Model {
         }
         _ => {}
     }
+    agents(&mut m);
     m.verdict = verdict(&m);
     m
+}
+
+/// After a question: when the agent in use answers in a terminal, the
+/// question went there and nothing streams in here.
+pub fn handed(m: &mut Model) -> bool {
+    let terminal = m.agents.iter().any(|a| a.in_use && !a.inline);
+    if terminal && matches!(m.agent, AgentState::Asking { .. }) {
+        m.agent = AgentState::Idle;
+    }
+    terminal
+}
+
+/// The demo's agents: neutral names, so the window shows how a second
+/// opinion works without naming a real one. One answers in the window, one
+/// in a terminal, one is not set up.
+fn agents(m: &mut Model) {
+    use crate::model::{AgentChoice, AgentInfo};
+    let chosen = match m.settings.agent {
+        AgentChoice::Off => None,
+        AgentChoice::Auto => Some("endpoint"),
+        AgentChoice::Use(id) => Some(id),
+    };
+    let one = |id: &'static str, name: &str, available: bool, inline: bool, why: Option<&str>| {
+        AgentInfo {
+            id,
+            name: name.into(),
+            available,
+            inline,
+            unavailable_reason: why.map(Into::into),
+            in_use: available && chosen == Some(id),
+        }
+    };
+    m.agents = vec![
+        one("endpoint", "Demo Agent", true, true, None),
+        one(
+            "omarchy",
+            "Demo Agent in a terminal",
+            true,
+            false,
+            Some("Its answer stays there."),
+        ),
+        one("codex", "Other Agent", false, false, Some("Not installed.")),
+    ];
+    m.agent_inline = m.agents.iter().any(|a| a.in_use && a.inline);
 }
 
 /// What the live window shows before the first model arrives.
@@ -84,10 +129,18 @@ pub fn empty() -> Model {
             connections: vec![None; 240],
             scans: Vec::new(),
             signature_updates: Vec::new(),
+            recording: true,
+            programs: Vec::new(),
+            by_program: Vec::new(),
         },
-        claude_inline: false,
+        local_connections: None,
+        programs: Default::default(),
+        settings: Default::default(),
+        protection: model::Protection::sample(),
+        agent_inline: false,
+        agent: Default::default(),
+        agents: Vec::new(),
         folders_customised: false,
-        claude: Default::default(),
         answers: Vec::new(),
     }
 }
@@ -131,7 +184,7 @@ fn verdict(m: &Model) -> Verdict {
     }
 }
 
-/// Play an action out on the demo model. Returns Claude's (pretend) answer.
+/// Play an action out on the demo model. Returns the agent's (pretend) answer.
 pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
     let mut answer = Ok(None);
     match action {
@@ -169,9 +222,16 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 }
             }
         }
-        Action::CancelExplain => m.claude = ClaudeState::Idle,
+        Action::CancelExplain => m.agent = AgentState::Idle,
+        Action::Explain(subject) if m.settings.agent == crate::model::AgentChoice::Off => {
+            m.agent = AgentState::Failed {
+                subject: subject.clone(),
+                message: "The second opinion is switched off in Settings.".into(),
+                fix: Some("Choose an agent under Settings.".into()),
+            };
+        }
         Action::Explain(subject) => {
-            m.claude = ClaudeState::Asking {
+            m.agent = AgentState::Asking {
                 subject: subject.clone(),
                 text: String::new(),
             };
@@ -184,9 +244,56 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             m.folders.remove(i);
             m.folders_customised = true;
         }
+        // Preferences apply to the window at once, but nothing is saved.
+        Action::SetSetting(set) => {
+            m.settings.set(set.clone())?;
+            m.timeline.recording = m.settings.keep_history;
+            m.local_connections = m.settings.show_local.then_some(4);
+            agents(m);
+        }
+        Action::ResetSettings => {
+            m.settings.reset();
+            m.timeline.recording = true;
+            m.local_connections = None;
+            agents(m);
+        }
+        Action::ClearHistory => {
+            let n = m.timeline.connections.len();
+            m.timeline.connections = vec![None; n];
+            m.timeline.by_program = vec![Vec::new(); n];
+            m.timeline.scans.clear();
+            m.timeline.signature_updates.clear();
+        }
+        Action::ResetExpected => {
+            for p in &mut m.open_ports {
+                p.expected = false;
+            }
+        }
         Action::ResetFolders => {
             m.folders = model::demo().folders;
             m.folders_customised = false;
+        }
+        // The demo changes no firewall; it only keeps the list.
+        Action::Protect(act) => {
+            use crate::protect::Act;
+            let changes = &mut m.protection.changes;
+            match act {
+                Act::Block { targets, keep } => {
+                    changes.retain(|c| !targets.contains(&c.target));
+                    changes.extend(targets.iter().map(|t| crate::protect::changed(*t, *keep)));
+                    // A closed port is no longer open to the network.
+                    for t in targets {
+                        if let crate::firewall::Target::Port(n, p) = t {
+                            m.open_ports
+                                .retain(|o| !(o.port == *n && o.proto == p.name()));
+                        }
+                    }
+                }
+                Act::Unblock(targets) => changes.retain(|c| !targets.contains(&c.target)),
+                Act::UnblockAll => changes.clear(),
+                Act::FirewallOn => m.protection.firewall = crate::firewall::Status::On,
+                Act::StopProgram { name } => m.open_ports.retain(|o| o.program != *name),
+            }
         }
     }
     m.verdict = verdict(m);
@@ -229,7 +336,7 @@ fn add_folder(m: &mut Model, path: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// A canned answer, worded like Claude's, per kind of question.
+/// A canned answer, worded like an agent's, per kind of question.
 fn canned(m: &Model, subject: &Subject) -> String {
     match subject {
         Subject::Threat { path } => format!(
@@ -259,9 +366,9 @@ fn canned(m: &Model, subject: &Subject) -> String {
     }
 }
 
-/// Play Claude's answer in, a few words at a time, like the real stream.
+/// Play the agent's answer in, a few words at a time, like the real stream.
 pub fn stream_answer(weak: Weak<App>, subject: Subject) {
-    let fail = std::env::var("FOIL_DEMO_CLAUDE").is_ok_and(|v| v == "fail");
+    let fail = std::env::var("FOIL_DEMO_AGENT").is_ok_and(|v| v == "fail");
     let full = weak
         .upgrade()
         .map(|a| canned(&a.model.borrow(), &subject))
@@ -276,21 +383,21 @@ pub fn stream_answer(weak: Weak<App>, subject: Subject) {
         tick += 1;
         let mut m = app.model.borrow_mut();
         // Stopped, or another question took over.
-        let ClaudeState::Asking { subject: s, text } = &mut m.claude else {
+        let AgentState::Asking { subject: s, text } = &mut m.agent else {
             return glib::ControlFlow::Break;
         };
         if *s != subject {
             return glib::ControlFlow::Break;
         }
-        // Claude thinks for a moment before the first words.
+        // The agent thinks for a moment before the first words.
         if tick < 12 {
             return glib::ControlFlow::Continue;
         }
         if fail {
-            m.claude = ClaudeState::Failed {
+            m.agent = AgentState::Failed {
                 subject: subject.clone(),
-                message: "Claude is not signed in.".into(),
-                fix: Some("Run `claude` in a terminal and sign in, then try again.".into()),
+                message: "Demo Agent is not signed in.".into(),
+                fix: Some("Sign in to Demo Agent in a terminal, then try again.".into()),
             };
         } else if at < words.len() {
             let n = 3.min(words.len() - at);
@@ -300,12 +407,12 @@ pub fn stream_answer(weak: Weak<App>, subject: Subject) {
             let text = text.clone();
             m.answers.retain(|(s, _)| *s != subject);
             m.answers.push((subject.clone(), text.clone()));
-            m.claude = ClaudeState::Answered {
+            m.agent = AgentState::Answered {
                 subject: subject.clone(),
                 text,
             };
         }
-        let done = !matches!(m.claude, ClaudeState::Asking { .. });
+        let done = !matches!(m.agent, AgentState::Asking { .. });
         drop(m);
         app.render();
         if done {

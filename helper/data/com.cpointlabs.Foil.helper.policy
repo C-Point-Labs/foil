@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- One action per request of foil-helper, so the password prompt names what
+     is about to change. The password is asked every time (auth_admin, never
+     kept), only at this computer's own screen. -->
+<policyconfig>
+  <vendor>Foil</vendor>
+  <action id="com.cpointlabs.Foil.block-address">
+    <description>Block an internet address in the firewall</description>
+    <message>Foil wants to block an internet address in the firewall</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">block-address</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.block-port">
+    <description>Close a port to other computers in the firewall</description>
+    <message>Foil wants to close a port to other computers in the firewall</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">block-port</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.remove">
+    <description>Remove a block Foil added to the firewall</description>
+    <message>Foil wants to remove a block it added to the firewall</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.remove-all">
+    <description>Remove every block Foil added to the firewall</description>
+    <message>Foil wants to remove every block it added to the firewall</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-all</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.firewall-on">
+    <description>Turn the firewall on</description>
+    <message>Foil wants to turn the firewall on</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">firewall-on</annotate>
+  </action>
+</policyconfig>

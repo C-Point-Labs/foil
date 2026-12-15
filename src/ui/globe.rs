@@ -3,7 +3,7 @@
 //! collision-free columns beside it. Drag rotates, scroll zooms.
 
 use super::canvas::{Out, Painter, Shape, pen};
-use super::labels::{self, Below, Fixed, GAP, LINES, PAD, STEP, below, stack, steady};
+use super::labels::{self, Below, Cut, GAP, Grow, LINES, PAD, Sides, stack, steady};
 use super::{App, Target};
 use crate::land;
 use crate::model::{GeoPoint, Model};
@@ -50,6 +50,10 @@ pub struct Globe {
     slot_for: Cell<(f64, f64, f64)>,
     /// The order of the labels listed under the drawing.
     below_order: RefCell<Vec<String>>,
+    /// Label column widths, grown with the set of places.
+    cols: Grow,
+    /// What the label columns needed at the last draw, for `height_for`.
+    need: Cell<[f64; 2]>,
 }
 
 impl Globe {
@@ -262,6 +266,43 @@ fn arc_points(a: [f64; 3], b: [f64; 3]) -> Vec<([f64; 3], f64)> {
         .collect()
 }
 
+/// The colour of a place's main program; dimmed when another program is
+/// picked in the legend.
+fn main_colour(
+    app: &App,
+    m: &crate::model::Model,
+    p: &crate::model::Place,
+    t: &crate::theme::Tones,
+) -> crate::theme::Rgb {
+    let c = app.program_colour(m, p.programs.first().map_or("", String::as_str));
+    if app.dimmed(&p.programs) {
+        c.mix(t.bg, 0.75)
+    } else {
+        c
+    }
+}
+
+/// An arc's and its dot's colour: the main program's, brighter when the
+/// place is selected or hovered, faded when another place is selected.
+fn place_colour(
+    app: &App,
+    m: &crate::model::Model,
+    p: &crate::model::Place,
+    target: &Target,
+    t: &crate::theme::Tones,
+) -> crate::theme::Rgb {
+    let main = main_colour(app, m, p, t);
+    let mut c = app.blend(|sel| match sel {
+        Some(Target::Place(l)) if *l == p.label => main.mix(t.strong, 0.35),
+        Some(Target::Place(_)) => main.mix(t.bg, 0.6),
+        _ => main,
+    });
+    if app.is_hover(target) && !app.is_sel(target) {
+        c = c.mix(t.strong, 0.3);
+    }
+    c
+}
+
 fn sub_line(p: &crate::model::Place) -> String {
     let who = match p.programs.split_first() {
         Some((first, rest)) if !rest.is_empty() => format!("{first} +{}", rest.len()),
@@ -282,7 +323,7 @@ impl Painter for Globe {
                 .count()
         });
         let (bh, lh) = LINES.with(|l| l.get());
-        labels::height(width as f64, n, bh, lh)
+        labels::height(width as f64, n, bh, lh, self.need.get())
     }
 
     fn drag(&self, dx: f64, dy: f64) -> bool {
@@ -384,33 +425,48 @@ impl Painter for Globe {
         let lh = pen::size(&more_l).1;
         LINES.with(|l| l.set((bh, lh)));
 
-        // Geometry from the pane alone: the labels never move the globe.
-        let under = below(w);
+        // Each place's side, from the home view, kept while it stays.
+        {
+            let side_pr = Proj::new(home_view.0, home_view.1, 0.0, 0.0, 1.0);
+            let mut sides = self.sides.borrow_mut();
+            sides.retain(|l, _| placed.iter().any(|p| p.label == *l));
+            for p in &placed {
+                sides
+                    .entry(p.label.clone())
+                    .or_insert_with(|| side_pr.vec(at(p))[0] > 0.0);
+            }
+        }
+        let sides = self.sides.borrow();
+        let on_right: Vec<bool> = placed.iter().map(|p| sides[&p.label]).collect();
+
+        // Geometry from the pane and the set of places, never from the
+        // rotation: each column is as wide as its longest label needs (it
+        // only grows while the pane keeps its size), the globe gets the rest.
+        let mut need = [0.0f64; 2];
+        for ((a, b), right) in labels.iter().zip(&on_right) {
+            let k = usize::from(*right);
+            // The program line carries its colour square too.
+            let sub = pen::size(b).0 + pen::SWATCH + 4.0;
+            need[k] = need[k].max(pen::size(a).0.max(sub).ceil());
+        }
+        let need = self.cols.get(w, need);
+        self.need.set(need);
+        // Columns that do not fit beside the globe become a legend under it.
+        let under = labels::under(w, need);
+        let row = labels::legend_row(bh, lh);
         let (base_r, cx, cy, col) = if under {
-            let b = Below::new(w);
-            (b.r, b.cx, b.cy, 0.0)
+            let b = Below::new(w, h, placed.len(), row);
+            (b.r, b.cx, b.cy, [0.0, 0.0])
         } else {
-            let f = Fixed::new(w, ((h - 2.0 * pad) / 2.0).max(30.0));
-            (f.r, f.cx, h / 2.0, f.col)
+            let sd = Sides::new(w, ((h - 2.0 * pad) / 2.0).max(30.0), need);
+            (sd.r, sd.cx, h / 2.0, sd.col)
         };
         let r = base_r * zoom;
         self.radius.set(r);
         let pr = Proj::new(lat0, lon0, cx, cy, r);
         let s = (base_r / 230.0).max(0.45);
 
-        // Each place's side, from the home view, kept while it stays.
         let home_pr = Proj::new(home_view.0, home_view.1, cx, cy, base_r);
-        {
-            let mut sides = self.sides.borrow_mut();
-            sides.retain(|l, _| placed.iter().any(|p| p.label == *l));
-            for p in &placed {
-                sides
-                    .entry(p.label.clone())
-                    .or_insert_with(|| home_pr.vec(at(p))[0] > 0.0);
-            }
-        }
-        let sides = self.sides.borrow();
-        let on_right: Vec<bool> = placed.iter().map(|p| sides[&p.label]).collect();
 
         // How near each place is, eased over about 120 ms.
         let vecs: Vec<[f64; 3]> = placed.iter().map(|p| pr.vec(at(p))).collect();
@@ -448,7 +504,7 @@ impl Painter for Globe {
 
         // Sphere, graticule, land.
         cr.arc(cx, cy, r, 0.0, 2.0 * PI);
-        pen::set(cr, t.sphere);
+        pen::area(cr, t.sphere);
         let _ = cr.fill_preserve();
         pen::set(cr, t.mid);
         cr.set_line_width(1.0);
@@ -517,14 +573,7 @@ impl Painter for Globe {
             let fade = |z: f64| (z / 0.15).clamp(0.0, 1.0);
             for (i, p) in placed.iter().enumerate() {
                 let target = Target::Place(p.label.clone());
-                let mut colour = app.blend(|sel| match sel {
-                    Some(Target::Place(l)) if *l == p.label => t.strong,
-                    Some(Target::Place(_)) => t.border,
-                    _ => t.muted,
-                });
-                if app.is_hover(&target) && !app.is_sel(&target) {
-                    colour = colour.mix(t.strong, 0.6);
-                }
+                let colour = place_colour(app, &m, p, &target, &t);
                 cr.set_line_width((1.0 + (p.connections as f64 / 9.0).min(2.0)) * s.max(0.75));
                 let pts = arc_points(hv, vecs[i]);
                 let grow = app.arc_progress(&p.label);
@@ -569,8 +618,9 @@ impl Painter for Globe {
         // changes while the globe turns. (index, x, y, right-aligned?, width)
         let mut spots_l: Vec<(usize, f64, f64, bool, f64)> = Vec::new();
         let mut mores: Vec<(usize, f64, f64, bool)> = Vec::new();
+        let mut nums: Vec<Option<usize>> = vec![None; placed.len()];
         if under {
-            let b = Below::new(w);
+            let b = Below::new(w, h, placed.len(), row);
             let now: Vec<(&str, u64)> = placed
                 .iter()
                 .map(|p| (p.label.as_str(), p.connections as u64))
@@ -578,12 +628,13 @@ impl Painter for Globe {
             let (order, hidden, remember) = steady(&self.below_order.borrow(), &now);
             self.below_order.replace(remember);
             for (k, &i) in order.iter().enumerate() {
-                let (x, y) = b.cell(k, bh);
+                let (x, y) = b.cell(k, row);
                 spots_l.push((i, x, y, false, b.col_w));
+                nums[i] = Some(k + 1);
             }
             if hidden > 0 {
                 let rows = order.len().div_ceil(b.cols) as f64;
-                mores.push((hidden, PAD, b.top + rows * (bh + STEP), false));
+                mores.push((hidden, PAD, b.top + rows * row, false));
             }
         } else {
             if self.slot_for.replace((w, h, bh)) != (w, h, bh) {
@@ -613,7 +664,7 @@ impl Painter for Globe {
                     cx - base_r - GAP
                 };
                 for (i, y) in &pos {
-                    spots_l.push((*i, lx, *y, !right, col));
+                    spots_l.push((*i, lx, *y, !right, col[usize::from(right)]));
                     slot_y.insert(placed[*i].label.clone(), y + bh / 2.0);
                 }
                 if hidden > 0 {
@@ -626,8 +677,32 @@ impl Painter for Globe {
             let p = placed[i];
             let target = Target::Place(p.label.clone());
             let (a, b) = &labels[i];
-            pen::cap(a, lw);
-            pen::cap(b, lw);
+            if under {
+                // One legend line: number, name, connections.
+                let lit = app.is_sel(&target) || app.is_hover(&target);
+                let used = labels::legend_line(
+                    out,
+                    lx,
+                    y,
+                    lw,
+                    nums[i].unwrap_or(0),
+                    a,
+                    &p.connections.to_string(),
+                    Cut::Place,
+                    if lit { t.strong } else { t.fg },
+                    t.muted,
+                );
+                let (sx, sy) = labels::legend_swatch(out, lx, y, a);
+                pen::swatch(cr, sx, sy, main_colour(app, &m, p, &t));
+                let rect = (lx - 4.0, y - 2.0, used + 8.0, row);
+                out.hit(target.clone(), Shape::Rect(rect.0, rect.1, rect.2, rect.3));
+                if app.is_focus(&target) {
+                    pen::focus_rect(cr, rect.0, rect.1, rect.2, rect.3, t.accent);
+                }
+                continue;
+            }
+            pen::fit(a, lw, Cut::Place);
+            pen::fit(b, lw - pen::SWATCH - 4.0, Cut::Count);
             let (aw, ah) = pen::size(a);
             let (bw, _) = pen::size(b);
             let x_of = |tw: f64| if flush_right { lx - tw } else { lx };
@@ -641,6 +716,15 @@ impl Painter for Globe {
             let dim = |c: crate::theme::Rgb| c.mix(t.border, 0.55 * (1.0 - near));
             out.text(a, x_of(aw), y, dim(if lit { t.strong } else { ink }));
             out.text(b, x_of(bw), y + ah, dim(t.muted));
+            // The program line's colour, on the label's outer side.
+            let (_, bh2) = pen::size(b);
+            let sy = y + ah + bh2 / 2.0 - pen::SWATCH / 2.0;
+            let sx = if flush_right {
+                x_of(bw) - pen::SWATCH - 4.0
+            } else {
+                lx + bw + 4.0
+            };
+            pen::swatch(cr, sx, sy, dim(main_colour(app, &m, p, &t)));
 
             // Dashed leader from the place to its label, only while the
             // place faces us (not when the labels are listed below).
@@ -684,7 +768,17 @@ impl Painter for Globe {
             let target = Target::Place(p.label.clone());
             let (x, y) = spots[i];
             let lit = app.is_sel(&target) || app.is_hover(&target);
-            pen::set_a(cr, if lit { t.strong } else { t.fg }, near);
+            if let Some(n) = nums[i].filter(|_| near > 0.5) {
+                labels::legend_mark(
+                    out,
+                    x + 10.0,
+                    y - 9.0,
+                    n,
+                    if lit { t.strong } else { t.muted },
+                );
+            }
+            let _ = lit;
+            pen::set_a(cr, place_colour(app, &m, p, &target, &t), near);
             cr.arc(x, y, 3.5, 0.0, 2.0 * PI);
             let _ = cr.fill();
             if near > 0.5 {
@@ -707,16 +801,40 @@ impl Painter for Globe {
         // Only when the view is not the home view: a quiet way back.
         self.home_btn.set(None);
         if self.away_from_home() && self.turn.get().is_none_or(|t| !t.3) {
-            let l = pen::text(&out.pc, "↺ home view · 0", 0.6, false);
-            let (tw, th) = pen::size(&l);
-            let (bx, by) = if under {
-                (w - PAD - tw, PAD)
-            } else {
-                (w - PAD - tw, h - PAD - th)
+            // In a corner, never over the globe: the longest wording whose
+            // box stays clear of the disc of the globe.
+            let clear = |bx: f64, by: f64, tw: f64, th: f64| {
+                let nx = cx.clamp(bx, bx + tw);
+                let ny = cy.clamp(by, by + th);
+                (nx - cx).hypot(ny - cy) > base_r + 4.0
             };
-            out.text(&l, bx, by, t.muted);
-            self.home_btn
-                .set(Some((bx - 4.0, by - 2.0, tw + 8.0, th + 4.0)));
+            // The recentre icon, then the longest wording that fits.
+            let gs = 12.0;
+            for words in ["home view · 0", "home · 0", "0"] {
+                let l = pen::text(&out.pc, words, 0.6, false);
+                let (lw, th) = pen::size(&l);
+                let tw = gs + 4.0 + lw;
+                let (bx, by) = if under {
+                    (w - PAD - tw, PAD)
+                } else {
+                    (w - PAD - tw, h - PAD - th)
+                };
+                if !clear(bx, by, tw, th) {
+                    continue;
+                }
+                pen::set(cr, t.muted);
+                super::glyph::draw_logical(
+                    cr,
+                    super::glyph::Glyph::Recentre,
+                    bx,
+                    by + (th - gs) / 2.0,
+                    gs,
+                );
+                out.text(&l, bx + gs + 4.0, by, t.muted);
+                self.home_btn
+                    .set(Some((bx - 4.0, by - 2.0, tw + 8.0, th + 4.0)));
+                break;
+            }
         }
         cr.restore().ok();
     }

@@ -72,6 +72,14 @@ pub fn set(path: &Path, key: &str, expected: bool) -> std::io::Result<BTreeSet<S
     Ok(set)
 }
 
+/// Forget every port marked as expected.
+pub fn clear(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Write `bytes` to `path` via a 0600 temporary file and rename, creating the
 /// parent directory as 0700.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
