@@ -717,6 +717,22 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
     }
 }
 
+/// The search page's kind: one page, updated in place while typing.
+pub const SEARCH_KIND: &str = "Search";
+
+/// What was found for `query`: rows that open the same pages the window
+/// opens, under one line saying how many, or that nothing matches.
+pub fn search_page(m: &Model, query: &str) -> Detail {
+    let rows = super::search::find(m, query);
+    Detail {
+        kind: SEARCH_KIND.into(),
+        title: "Search".into(),
+        text: super::search::summary(query, rows.len()),
+        rows,
+        ..Default::default()
+    }
+}
+
 /// Before the very first scan the overview says so, instead of "the rest
 /// checks out", and asks for it.
 pub fn invite_first_scan(m: &Model, o: &mut Overview) {
@@ -1974,6 +1990,9 @@ pub struct Inspector {
     legend: RefCell<Option<gtk::Widget>>,
     /// Who answers a question now.
     asker: RefCell<Asker>,
+    /// The search field, above the pages; shown while searching.
+    pub search: gtk::SearchEntry,
+    search_bar: gtk::Box,
 }
 
 /// One page as shown: header, scrolling middle (content, then the second opinion), footer.
@@ -2000,6 +2019,8 @@ struct View {
 fn page_id(p: &Page) -> String {
     match p {
         Page::Overview(_) => "overview".into(),
+        // One search page, whatever was typed: it updates in place.
+        Page::Detail(d) if d.kind == SEARCH_KIND => SEARCH_KIND.into(),
         Page::Detail(d) => format!("{}\u{1}{}\u{1}{}", d.kind, d.title, d.step.is_some()),
     }
 }
@@ -2176,7 +2197,21 @@ impl Inspector {
         root.add_css_class("foil-inspector");
         root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
         root.set_propagate_natural_width(false);
-        root.set_child(Some(&stack));
+        // The search field sits above the pages, so typing never rebuilds
+        // it; the pages under it change as it filters.
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Places, addresses, ports, folders, files"));
+        search.add_css_class("foil-field");
+        search.set_hexpand(true);
+        search.update_property(&[gtk::accessible::Property::Label("Search")]);
+        let search_bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        search_bar.add_css_class("foil-insp-search");
+        search_bar.append(&search);
+        search_bar.set_visible(false);
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        col.append(&search_bar);
+        col.append(&stack);
+        root.set_child(Some(&col));
         root.set_vexpand(true);
         Inspector {
             root,
@@ -2189,6 +2224,16 @@ impl Inspector {
             flow: Cell::new(false),
             legend: RefCell::new(None),
             asker: RefCell::new(Asker::default()),
+            search,
+            search_bar,
+        }
+    }
+
+    /// Show or hide the search field.
+    pub fn set_searching(&self, on: bool) {
+        self.search_bar.set_visible(on);
+        if !on && !self.search.text().is_empty() {
+            self.search.set_text("");
         }
     }
 
@@ -3012,11 +3057,19 @@ impl Inspector {
     }
 
     fn detail_page(&self, app: &App, v: &View, d: &Detail, focus: Option<&Target>) {
+        // The search page's head is the search field above it.
+        let search = d.kind == SEARCH_KIND;
+        v.header.set_visible(!search);
+        if search {
+            v.body.add_css_class("foil-search-results");
+        }
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let back = button(
             &match (&d.step, &d.parent) {
                 (Some(_), _) => "← stop review".to_string(),
                 (None, Some((name, _))) => format!("← {name}"),
+                // Opened from search: back to what was found.
+                (None, None) if app.searching() => "← search".to_string(),
                 (None, None) => "← overview".to_string(),
             },
             Some("Esc"),
@@ -3054,7 +3107,10 @@ impl Inspector {
         v.header.append(&head);
 
         let page = &v.body;
-        let text = para(&d.text, &["foil-strong"]);
+        let text = para(
+            &d.text,
+            &[if search { "foil-muted" } else { "foil-strong" }],
+        );
         selectable(&text);
         page.append(&text);
         if let Some(n) = &d.note {

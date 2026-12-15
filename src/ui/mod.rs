@@ -15,6 +15,7 @@ mod glyph;
 mod inspector;
 mod labels;
 mod prefs;
+mod search;
 use glyph::Glyph;
 mod text;
 mod timeline;
@@ -120,6 +121,8 @@ pub struct App {
     places_open: Cell<bool>,
     /// The overview's "Quarantine (n)" list is open.
     quarantine_open: Cell<bool>,
+    /// What is typed in the side panel's search field, while it is open.
+    search: RefCell<Option<String>>,
     /// A model is being read off the main thread; another is wanted after it.
     reloading: Cell<bool>,
     reload_again: Cell<bool>,
@@ -1226,7 +1229,92 @@ impl App {
                 }
                 Page::Detail(d)
             }
-            None => Page::Overview(self.overview(&m)),
+            None => match self.search.borrow().as_deref() {
+                Some(q) => Page::Detail(inspector::search_page(&m, q)),
+                None => Page::Overview(self.overview(&m)),
+            },
+        }
+    }
+
+    /// The search field is open.
+    pub fn searching(&self) -> bool {
+        self.search.borrow().is_some()
+    }
+
+    /// `/` or Ctrl+F: open the search field in the side panel, or go back
+    /// to it from a page opened from it, with what was typed selected.
+    fn open_search(&self) {
+        if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        self.asked.replace(None);
+        self.triage.replace(None);
+        if self.search.borrow().is_none() {
+            self.search.replace(Some(String::new()));
+        }
+        self.drawer.set(true);
+        self.focus.replace(None);
+        self.in_panel.set(false);
+        self.select(None);
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.inspector.set_searching(true);
+            w.inspector.search.grab_focus();
+        }
+        self.render();
+    }
+
+    /// Close the search: the field empties and the overview is back.
+    fn close_search(&self) {
+        self.search.replace(None);
+        let window = self.w.borrow().as_ref().map(|w| {
+            w.inspector.set_searching(false);
+            w.window.clone()
+        });
+        if let Some(win) = window {
+            gtk::prelude::GtkWindowExt::set_focus(&win, None::<&gtk::Widget>);
+        }
+        self.drawer.set(false);
+        self.select(None);
+        self.render();
+    }
+
+    /// What was typed changed: filter again.
+    fn search_changed(&self, text: String) {
+        if self.search.borrow().is_none() {
+            return;
+        }
+        self.search.replace(Some(text));
+        self.focus.replace(None);
+        if self.sel.borrow().is_some() {
+            self.select(None);
+        } else {
+            self.render();
+        }
+    }
+
+    /// Enter in the field: open the first thing found.
+    fn search_open_first(&self) {
+        let first = {
+            let q = self.search.borrow();
+            let Some(q) = q.as_deref() else { return };
+            search::find(&self.model.borrow(), q)
+                .into_iter()
+                .next()
+                .map(|r| r.target)
+        };
+        if let Some(t) = first {
+            self.picked_at.set(now_us());
+            self.select(Some(t));
+        }
+    }
+
+    /// Down from the field: into the rows found, as Tab would.
+    fn search_into_rows(&self) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        if w.inspector.root.child_focus(gtk::DirectionType::TabForward) {
+            w.window.set_focus_visible(true);
+            self.in_panel.set(true);
         }
     }
 
@@ -1648,6 +1736,11 @@ impl App {
         }
         if self.asked.replace(None).is_some() {
             self.render();
+            return;
+        }
+        // The search page goes back to the overview.
+        if self.sel.borrow().is_none() && self.triage.borrow().is_none() && self.searching() {
+            self.close_search();
             return;
         }
         // An address goes back to its place.
@@ -2440,6 +2533,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         folders_open: Cell::new(false),
         places_open: Cell::new(false),
         quarantine_open: Cell::new(false),
+        search: RefCell::new(None),
         reloading: Cell::new(false),
         reload_again: Cell::new(false),
         reload_seq: Cell::new(0),
@@ -2739,6 +2833,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     left.append(&time_panel);
 
     let inspector = inspector::Inspector::new(&app);
+    search_field(&app, &inspector.search);
     let list = inspector::Inspector::new(&app);
     list.set_flow();
     // The programs' colours, once, at the end of the overview: click one to
@@ -3109,6 +3204,7 @@ fn demo_step(app: &Rc<App>, step: &str) {
             "copy" => app.copy_main(),
             "places" => app.run(Cmd::OpenPlaces),
             "quarantine-fold" => app.run(Cmd::ToggleQuarantine),
+            "search" => app.open_search(),
             "folders-fold" => app.run(Cmd::ToggleFolders),
             "p" | "Delete" => {
                 app.key_action(step);
@@ -3156,6 +3252,13 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             s if s.starts_with("hl:") => app.toggle_hl(&s[3..]),
+            // Search with these words typed.
+            s if s.starts_with("search:") => {
+                app.open_search();
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.inspector.search.set_text(&s[7..]);
+                }
+            }
             s if s.starts_with("opacity:") => {
                 if let Ok(p) = s[8..].parse() {
                     app.act(Action::SetSetting(model::Setting::BackgroundOpacity(p)));
@@ -3226,6 +3329,7 @@ enum KeyCmd {
     AddFolder,
     PutBack,
     Delete,
+    Search,
     Refresh,
     Settings,
     Help,
@@ -3379,6 +3483,17 @@ const KEYS: &[Binding] = {
             what: "add a folder to scan",
         },
         Binding {
+            cmd: KeyCmd::Search,
+            keys: &[
+                (K::slash, false),
+                (K::KP_Divide, false),
+                (K::f, true),
+                (K::F, true),
+            ],
+            shown: "/  Ctrl+F",
+            what: "search places, addresses, ports, folders and files; Esc closes it",
+        },
+        Binding {
             cmd: KeyCmd::PutBack,
             keys: &[(K::p, false), (K::P, false)],
             shown: "p",
@@ -3474,6 +3589,39 @@ fn selecting(window: &adw::ApplicationWindow) -> bool {
     gtk::prelude::GtkWindowExt::focus(window)
         .and_then(|f| f.downcast::<gtk::Label>().ok())
         .is_some_and(|l| l.selection_bounds().is_some())
+}
+
+/// The side panel's search field: every change filters again, Enter
+/// opens the first thing found, Down moves into what was found. Esc goes
+/// to the window (`keyboard`), which closes the search.
+fn search_field(app: &Rc<App>, entry: &gtk::SearchEntry) {
+    // Filter as soon as a key is typed: the list is short and local.
+    entry.set_search_delay(0);
+    let weak = Rc::downgrade(app);
+    entry.connect_search_changed(move |e| {
+        if let Some(app) = weak.upgrade() {
+            app.search_changed(e.text().to_string());
+        }
+    });
+    let weak = Rc::downgrade(app);
+    entry.connect_activate(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.search_open_first();
+        }
+    });
+    let keys = gtk::EventControllerKey::new();
+    let weak = Rc::downgrade(app);
+    keys.connect_key_pressed(move |_, key, _, _| {
+        use gtk::gdk::Key;
+        if !matches!(key, Key::Down | Key::KP_Down) {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.search_into_rows();
+        }
+        glib::Propagation::Stop
+    });
+    entry.add_controller(keys);
 }
 
 fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -3614,6 +3762,7 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::PutBack => {
                 app.key_action("p");
             }
+            KeyCmd::Search => app.open_search(),
             KeyCmd::Delete => {
                 app.key_action("Delete");
             }
@@ -3662,11 +3811,16 @@ fn escape(app: &App) {
         let parent = matches!(app.page(), Page::Detail(d) if d.parent.is_some());
         if parent {
             app.back();
+        } else if app.searching() {
+            // Back to what was found, the field ready for more typing.
+            app.open_search();
         } else if app.sliding() {
             app.close_drawer();
         } else {
             app.select(None);
         }
+    } else if app.searching() {
+        app.close_search();
     } else if app.sliding() && app.drawer.get() {
         app.close_drawer();
     } else if app.hl.borrow().is_some() {
