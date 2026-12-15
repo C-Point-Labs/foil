@@ -20,10 +20,22 @@ mod setup;
 use plan::{Op, State, Step};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 const UFW: &str = "/usr/bin/ufw";
 const SS: &str = "/usr/bin/ss";
+/// From conntrack-tools; optional. Without it only TCP connections can be
+/// closed at once (`ss -K`), and the dry run says so.
+const CONNTRACK: &str = "/usr/sbin/conntrack";
+const CONNTRACK_USR: &str = "/usr/bin/conntrack";
+
+/// The conntrack program, when it is installed.
+fn conntrack() -> Option<&'static str> {
+    [CONNTRACK_USR, CONNTRACK]
+        .into_iter()
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.uid() == 0))
+}
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -82,7 +94,13 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
         for step in &steps {
             match step {
                 Step::Ufw(a) => println!("run ufw {}", a.join(" ")),
-                Step::Cut(ip) => println!("cut {ip}"),
+                Step::Cut(ip) => {
+                    println!("cut {ip}");
+                    // Also the traffic that is not TCP (calls, streams).
+                    if conntrack().is_some() {
+                        println!("cut-flows {ip}");
+                    }
+                }
                 Step::Service => println!("run systemctl enable --now ufw.service"),
                 Step::Note(n) => println!("note {n}"),
             }
@@ -95,7 +113,16 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
             Step::Ufw(a) => ufw(a)?,
             // Best effort: the block already holds for new connections.
             Step::Cut(ip) => {
-                let _ = quiet(SS).args(["-K", "dst", &ip.to_string()]).status();
+                let ip = ip.to_string();
+                let _ = quiet(SS).args(["-K", "dst", &ip]).status();
+                // ss closes TCP sockets only; forgetting the address's flows
+                // makes the firewall judge their next packet as new, so the
+                // block stops UDP (calls, QUIC) that was already flowing too.
+                if let Some(conntrack) = conntrack() {
+                    for side in ["--orig-dst", "--orig-src"] {
+                        let _ = quiet(conntrack).args(["-D", side, &ip]).status();
+                    }
+                }
             }
             Step::Service => {
                 let ok = quiet("/usr/bin/systemctl")
@@ -116,23 +143,30 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
 }
 
 fn state() -> Result<State, String> {
-    let conf = fs::read_to_string("/etc/ufw/ufw.conf")
+    state_in(Path::new("/"))
+}
+
+/// The firewall's state, from the files under `root` ("/" but in tests).
+fn state_in(root: &Path) -> Result<State, String> {
+    let conf = fs::read_to_string(root.join("etc/ufw/ufw.conf"))
         .map_err(|_| "The ufw firewall is not installed on this computer.".to_string())?;
-    let enabled = conf
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
-    let read = |p: &str| {
-        fs::read_to_string(p).map_err(|_| format!("Cannot read the firewall's rules ({p})."))
+    let read = |p: &str| match fs::read_to_string(root.join(p)) {
+        Ok(text) => Ok(text),
+        // ufw with IPV6=no keeps no IPv6 rules file: no rules there.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && p.ends_with("6.rules") => {
+            Ok(String::new())
+        }
+        Err(_) => Err(format!("Cannot read the firewall's rules (/{p}).")),
     };
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    let boot = fs::read_to_string(root.join("proc/sys/kernel/random/boot_id"))
         .unwrap_or_default()
         .trim()
         .replace('-', "");
     Ok(State {
-        enabled,
+        enabled: rules::enabled(&conf),
         files: rules::Files {
-            v4: read("/etc/ufw/user.rules")?,
-            v6: read("/etc/ufw/user6.rules")?,
+            v4: read("etc/ufw/user.rules")?,
+            v6: read("etc/ufw/user6.rules")?,
         },
         boot,
     })
@@ -197,4 +231,49 @@ fn verify(op: &Op, steps: &[Step]) -> Result<(), String> {
     let done = steps.iter().filter(|s| matches!(s, Step::Ufw(_))).count();
     println!("ok {done}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(files: &[(&str, &str)]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "foil-helper-state-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (path, text) in files {
+            let p = root.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_firewall_without_ipv6_rules_has_no_ipv6_rules() {
+        let root = machine(&[
+            ("etc/ufw/ufw.conf", "ENABLED=\"yes\"\n"),
+            (
+                "etc/ufw/user.rules",
+                "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in\n",
+            ),
+        ]);
+        let s = state_in(&root).unwrap();
+        assert!(s.enabled, "quoted yes is on, as ufw reads it");
+        assert_eq!(s.files.v6, "");
+        assert!(s.files.v4.contains("allow tcp 22"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_ipv4_rules_or_no_ufw_at_all_is_said() {
+        let root = machine(&[("etc/ufw/ufw.conf", "ENABLED=yes\n")]);
+        assert!(state_in(&root).unwrap_err().contains("user.rules"));
+        fs::remove_dir_all(&root).unwrap();
+        assert!(state_in(&root).unwrap_err().contains("not installed"));
+    }
 }
