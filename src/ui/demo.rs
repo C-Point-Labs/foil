@@ -3,14 +3,20 @@
 //!
 //! `FOIL_DEMO=1` is the mock-up; `threat` adds a threat in
 //! ~/Downloads/installers; `scan` shows a scan at 34 %; `gaps` has hours
-//! when Foil was not running. `FOIL_DEMO_AGENT=fail` makes the agent's
-//! answer fail (not signed in) instead of streaming a canned answer.
+//! when Foil was not running. What Foil sets up from its window:
+//! `scanner-missing`, `signatures-old`, `firewall-off`, `firewall-missing`,
+//! `no-map` (no city database), `map` (its download a third through) and
+//! `helper-step` (the scanner being set up). `FOIL_DEMO_AGENT=fail` makes
+//! the agent's answer fail (not signed in) instead of streaming a canned
+//! answer.
 
 use super::App;
+use crate::firewall::software::Job::SetUpScanner;
 use crate::model::{
     self, Action, AgentState, Folder, Model, ScanEvent, ScanState, Subject, Threat, Timeline,
     Verdict,
 };
+use crate::setup::{Job, Task};
 use crate::status::Level;
 use gtk::glib;
 use std::rc::Weak;
@@ -100,6 +106,37 @@ pub fn model(variant: &str) -> Model {
         "scan" => {
             scan_at(&mut m, 0.34, Some(DEMO_FILES[0]));
             m.scan_progress.threats_found = Some(1);
+        }
+        // What Foil sets up from its window.
+        "scanner-missing" => {
+            m.scanner = None;
+            m.signature_age_secs = None;
+        }
+        "signatures-old" => m.signature_age_secs = Some(9 * 86_400),
+        "firewall-off" => m.protection.firewall = crate::firewall::Status::Off,
+        "firewall-missing" => m.protection.firewall = crate::firewall::Status::Missing,
+        "no-map" | "map" => {
+            m.geo_db = false;
+            for p in &mut m.places {
+                p.at = None;
+            }
+            if variant == "map" {
+                m.setup.set(
+                    Job::Map,
+                    Task::map_progress(crate::geo::DownloadProgress {
+                        received: 42_500_000,
+                        total: Some(125_000_000),
+                    }),
+                );
+            }
+        }
+        "helper-step" => {
+            m.scanner = None;
+            m.signature_age_secs = None;
+            m.setup.set(
+                Job::Helper(SetUpScanner),
+                Task::helper_step(crate::firewall::software::Step::Signatures),
+            );
         }
         _ => {}
     }
@@ -240,6 +277,7 @@ pub fn empty() -> Model {
         verdict: Verdict {
             level: Level::Ok,
             text: "Looking at this computer…".into(),
+            checks: Vec::new(),
         },
         home: None,
         places: Vec::new(),
@@ -270,46 +308,13 @@ pub fn empty() -> Model {
         agents: Vec::new(),
         folders_customised: false,
         answers: Vec::new(),
+        setup: Default::default(),
     }
 }
 
-/// The mock-up's verdict rules.
+/// The verdict from what the demo shows, with the live checks and words.
 fn verdict(m: &Model) -> Verdict {
-    // Worded like the live verdict (`status::evaluate_with`).
-    let threats = super::disc::open_threats(m);
-    let ports: Vec<_> = m.open_ports.iter().filter(|p| !p.expected).collect();
-    let mut parts = Vec::new();
-    match threats.as_slice() {
-        [] => {}
-        [t] => parts.push(format!(
-            "{} was flagged as a threat",
-            super::attention::file_name(&t.path)
-        )),
-        many => parts.push(format!("{} threats found", many.len())),
-    }
-    match ports.as_slice() {
-        [] => {}
-        [p] => parts.push(format!(
-            "{} on port {} is open to your network",
-            p.program, p.port
-        )),
-        many => parts.push(format!("{} ports are open to your network", many.len())),
-    }
-    let level = if !threats.is_empty() {
-        Level::Bad
-    } else if !ports.is_empty() {
-        Level::Warn
-    } else {
-        Level::Ok
-    };
-    Verdict {
-        level,
-        text: match level {
-            Level::Ok => "Protected: nothing needs your attention".into(),
-            Level::Warn => format!("Worth a look: {}", parts.join("; ")),
-            Level::Bad => format!("Action needed: {}", parts.join("; ")),
-        },
-    }
+    model::verdict_of(m)
 }
 
 /// Play an action out on the demo model. Returns the agent's (pretend) answer.
@@ -354,6 +359,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 subject: subject.clone(),
                 message: "The second opinion is switched off in Settings.".into(),
                 fix: Some("Choose an agent under Settings.".into()),
+                sign_in: None,
             };
         }
         Action::Explain(subject) => {
@@ -418,14 +424,120 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 Act::Unblock(targets) => changes.retain(|c| !targets.contains(&c.target)),
                 Act::UnblockAll => changes.clear(),
                 Act::FirewallOn => m.protection.firewall = crate::firewall::Status::On,
+                // Played out step by step instead (`Action::SetUp`).
+                Act::Software(_) => {}
                 Act::StopProgram { name } | Act::Stop { name, .. } => {
                     m.open_ports.retain(|o| o.program != *name)
                 }
             }
         }
+        // Started here, moved along by `run_setup`.
+        Action::SetUp(job) => m.setup.set(
+            *job,
+            match job {
+                Job::Map => Task::map_started(),
+                Job::Helper(_) => Task::helper_started(),
+            },
+        ),
+        Action::StopSetUp(job) => m.setup.set(*job, Task::Idle),
     }
     m.verdict = verdict(m);
     answer
+}
+
+/// The demo's setup has finished: what it set up is there.
+fn set_up(m: &mut Model, job: Job) {
+    use crate::firewall::software::Job as H;
+    match job {
+        Job::Map => {
+            m.geo_db = true;
+            let placed = model::demo().places;
+            for p in &mut m.places {
+                if let Some(q) = placed.iter().find(|q| q.label == p.label) {
+                    p.at = q.at;
+                }
+            }
+        }
+        Job::Helper(H::SetUpScanner) => {
+            m.scanner = Some("clamd".into());
+            m.signature_age_secs = Some(60);
+        }
+        Job::Helper(H::UpdateSignatures) => m.signature_age_secs = Some(0),
+        Job::Helper(H::InstallFirewall) => m.protection.firewall = crate::firewall::Status::On,
+    }
+    m.setup.set(job, Task::Idle);
+    m.verdict = verdict(m);
+}
+
+/// Move a demo setup along, as the live one would report it: a download
+/// in megabytes, or the helper's steps one after another (about eight
+/// seconds in all).
+pub fn run_setup(weak: Weak<App>, job: Job) {
+    use crate::firewall::software::{Job as H, Step};
+    let steps: &[Step] = match job {
+        Job::Map => &[],
+        Job::Helper(H::SetUpScanner) => &[
+            Step::InstallClamav,
+            Step::Signatures,
+            Step::Services,
+            Step::WaitScanner,
+        ],
+        Job::Helper(H::UpdateSignatures) => &[Step::Signatures],
+        Job::Helper(H::InstallFirewall) => {
+            &[Step::InstallUfw, Step::FirewallOn, Step::FirewallService]
+        }
+    };
+    let mut tick = 0u32;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Some(app) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let mut m = app.model.borrow_mut();
+        // Stopped.
+        if !m.setup.task(job).running() {
+            return glib::ControlFlow::Break;
+        }
+        tick += 1;
+        let total = 125_000_000u64;
+        let done = match job {
+            Job::Map if tick > 8 => {
+                let received = (tick as u64 - 8) * 2_000_000;
+                if received >= total {
+                    true
+                } else {
+                    m.setup.set(
+                        job,
+                        Task::map_progress(crate::geo::DownloadProgress {
+                            received,
+                            total: Some(total),
+                        }),
+                    );
+                    false
+                }
+            }
+            Job::Map => false,
+            // The password first, then each step for two seconds.
+            Job::Helper(_) if tick < 10 => false,
+            Job::Helper(_) => match steps.get(((tick - 10) / 20) as usize) {
+                Some(s) => {
+                    m.setup.set(job, Task::helper_step(*s));
+                    false
+                }
+                None => true,
+            },
+        };
+        if done {
+            set_up(&mut m, job);
+        }
+        drop(m);
+        app.render();
+        if done {
+            app.tell(job.done(), super::Tone::Plain, None);
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// The demo's checks for an added folder, worded like the data layer's.
@@ -525,7 +637,8 @@ pub fn stream_answer(weak: Weak<App>, subject: Subject) {
             m.agent = AgentState::Failed {
                 subject: subject.clone(),
                 message: "Demo Agent is not signed in.".into(),
-                fix: Some("Sign in to Demo Agent in a terminal, then try again.".into()),
+                fix: Some("Sign in to Demo Agent; Foil asks again when you come back.".into()),
+                sign_in: Some(crate::ai::SignIn::Claude),
             };
         } else if at < words.len() {
             let n = 3.min(words.len() - at);
@@ -599,15 +712,17 @@ mod tests {
 
     #[test]
     fn demo_verdicts_follow_the_mockup() {
+        // Worded by the live checks (`status`): the sentence names what is
+        // at the verdict's level.
         assert_eq!(
             model("1").verdict.text,
-            "Worth a look: 5 ports are open to your network"
+            "Worth a look: 5 ports are open to your network: sshd, node, postgres and 2 more"
         );
         let mut t = model("threat");
         assert_eq!(t.verdict.level, Level::Bad);
         assert_eq!(
             t.verdict.text,
-            "Action needed: invoice.pdf.exe was flagged as a threat; 5 ports are open to your network"
+            "Action needed: invoice.pdf.exe was flagged as a threat"
         );
         let path = super::super::disc::open_threats(&t)[0].path.clone();
         apply(&mut t, &Action::Quarantine { path }).unwrap();
@@ -622,5 +737,63 @@ mod tests {
             );
         }
         assert_eq!(t.verdict.level, Level::Ok);
+    }
+
+    #[test]
+    fn the_setup_variants_show_what_foil_sets_up() {
+        use crate::status::Kind;
+        let kinds = |m: &Model| -> Vec<Kind> {
+            m.verdict
+                .checks
+                .iter()
+                .filter(|c| c.needs_attention() || c.kind.setup())
+                .map(|c| c.kind)
+                .collect()
+        };
+        let m = model("scanner-missing");
+        assert_eq!(m.verdict.level, Level::Bad);
+        assert_eq!(
+            m.verdict.text,
+            "Action needed: No virus scanner is installed"
+        );
+        assert!(kinds(&m).contains(&Kind::ScannerMissing));
+        assert!(kinds(&model("signatures-old")).contains(&Kind::OldSignatures));
+        assert!(kinds(&model("firewall-off")).contains(&Kind::FirewallOff));
+        assert!(kinds(&model("firewall-missing")).contains(&Kind::FirewallMissing));
+        // The map is offered, never counted.
+        let map = model("no-map");
+        assert!(kinds(&map).contains(&Kind::MapMissing));
+        assert_eq!(map.verdict.level, model("1").verdict.level);
+        assert!(map.places.iter().all(|p| p.at.is_none()));
+        assert!(model("map").setup.task(Job::Map).running());
+        assert_eq!(
+            model("helper-step").setup.task(Job::Helper(SetUpScanner)),
+            Task::Running {
+                doing: "Downloading virus signatures…".into(),
+                fraction: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_finished_setup_is_there_and_the_verdict_follows() {
+        let mut m = model("scanner-missing");
+        apply(&mut m, &Action::SetUp(Job::Helper(SetUpScanner))).unwrap();
+        assert!(m.setup.task(Job::Helper(SetUpScanner)).running());
+        set_up(&mut m, Job::Helper(SetUpScanner));
+        assert_eq!(m.setup, Default::default());
+        assert_eq!(m.verdict.text, model("1").verdict.text);
+        let mut m = model("no-map");
+        apply(&mut m, &Action::SetUp(Job::Map)).unwrap();
+        apply(&mut m, &Action::StopSetUp(Job::Map)).unwrap();
+        assert!(!m.setup.task(Job::Map).running(), "stopped");
+        set_up(&mut m, Job::Map);
+        assert!(m.geo_db && m.places.iter().any(|p| p.at.is_some()));
+        assert!(
+            !m.verdict
+                .checks
+                .iter()
+                .any(|c| c.kind == crate::status::Kind::MapMissing)
+        );
     }
 }

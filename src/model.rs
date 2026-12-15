@@ -15,6 +15,10 @@ use crate::status::Level;
 pub struct Verdict {
     pub level: Level,
     pub text: String,
+    /// Every check behind it (`status`), each with its kind and level: the
+    /// sentence's links, the attention count, the review and the
+    /// inspector's rows come from these.
+    pub checks: Vec<crate::status::Check>,
 }
 
 /// A point on the globe, in degrees.
@@ -320,6 +324,9 @@ pub struct Model {
     pub settings: Settings,
     /// The firewall, and every block Foil added to it.
     pub protection: Protection,
+    /// What Foil is setting up in the background (the city database, the
+    /// virus scanner), and how far it got.
+    pub setup: crate::setup::Setup,
 }
 
 /// An agent that can give the second opinion.
@@ -360,6 +367,8 @@ pub enum AgentState {
         subject: Subject,
         message: String,
         fix: Option<String>,
+        /// The fix is signing in, which Foil can open in a terminal.
+        sign_in: Option<crate::ai::SignIn>,
     },
 }
 
@@ -415,6 +424,13 @@ pub enum Action {
     /// approves the plain-words consequence, and firewall changes then ask
     /// for the password. Never sent on an agent's say-so.
     Protect(crate::protect::Act),
+    /// Set something up in the background: the city database (no
+    /// password), or one of the helper's software requests (after its
+    /// confirmation, like `Protect`). Blocks until it is done; how far it
+    /// got is in `Model::setup` meanwhile.
+    SetUp(crate::setup::Job),
+    /// Stop the city database download.
+    StopSetUp(crate::setup::Job),
 }
 
 impl Action {
@@ -501,7 +517,7 @@ fn demo_value(v: Option<&str>) -> bool {
 /// Goes up by one whenever the model changed because of an action or scan
 /// progress. Poll it from a main-loop timer.
 pub fn revision() -> u64 {
-    crate::live::get().revision()
+    crate::live::get().revision() + crate::setup::revision()
 }
 
 /// The fixed model behind the design mock-up (`design/atlas-mockup.dc.html`).
@@ -603,9 +619,11 @@ pub fn demo() -> Model {
     let mut m = Model {
         now: DEMO_NOW,
         geo_db: true,
+        // Built from the model below (`verdict_of`).
         verdict: Verdict {
             level: Level::Warn,
-            text: "Worth a look: 5 ports are open to your own network".into(),
+            text: String::new(),
+            checks: Vec::new(),
         },
         home: Some(GeoPoint {
             lat: 52.4,
@@ -795,12 +813,89 @@ pub fn demo() -> Model {
         settings: Settings::default(),
         protection: Protection::sample(),
         programs: Vec::new(),
+        setup: Default::default(),
     };
     m.programs = program_totals(&m.places, &m.timeline.programs);
     for (i, p) in m.programs.iter_mut().enumerate() {
         p.slot = u8::try_from(i).ok().filter(|i| *i < PROGRAM_SLOTS);
     }
+    m.verdict = verdict_of(&m);
     m
+}
+
+/// The verdict from what a model itself shows, with the same checks and
+/// words as the live one (`status::evaluate_with`): for the demo, which has
+/// no scan report or network reading behind it.
+pub fn verdict_of(m: &Model) -> Verdict {
+    use crate::status::{self, OpenPort as Open};
+    let engine = m.scanner.as_deref().map(|s| match s {
+        "clamd" => crate::scan::Engine::Daemon,
+        _ => crate::scan::Engine::Standalone,
+    });
+    let mut checks = vec![status::scanner_check(engine)];
+    if engine.is_some() {
+        checks.push(status::signatures_check(
+            m.signature_age_secs.map(std::time::Duration::from_secs),
+        ));
+    }
+    let mut threats: Vec<String> = Vec::new();
+    for f in &m.folders {
+        for t in f
+            .threats
+            .iter()
+            .chain(f.children.iter().flat_map(|c| c.threats.iter()))
+        {
+            if !t.quarantined && !threats.contains(&t.path) {
+                threats.push(t.path.clone());
+            }
+        }
+    }
+    // While a scan runs, the demo's last one counts as just now.
+    let age = match &m.scan {
+        ScanState::Never => None,
+        ScanState::Done { age_secs, .. } => Some(*age_secs),
+        ScanState::Running { .. } => Some(0),
+    };
+    checks.push(match (age, threats.is_empty()) {
+        (_, false) => status::threats_check(threats),
+        (None, true) => status::scan_check(None, m.now),
+        (Some(age), true) => {
+            let report = crate::scan::ScanReport {
+                time: m.now.saturating_sub(age),
+                paths: Vec::new(),
+                engine: String::new(),
+                outcome: crate::scan::Outcome::Clean,
+                findings: Vec::new(),
+                errors: Vec::new(),
+                duration_ms: 0,
+                folders: Vec::new(),
+                warnings: Default::default(),
+            };
+            status::scan_check(Some(&report), m.now)
+        }
+    });
+    let mut open: Vec<Open> = Vec::new();
+    for p in m.open_ports.iter().filter(|p| !p.expected) {
+        if !open.iter().any(|o| o.key == p.key) {
+            open.push(Open {
+                key: p.key.clone(),
+                port: p.port,
+                program: (p.program != "system").then(|| p.program.clone()),
+            });
+        }
+    }
+    open.sort_by_key(|o| o.port);
+    checks.push(status::ports_check(&open));
+    checks.push(status::firewall_check(m.protection.firewall));
+    if !m.geo_db {
+        checks.extend(status::map_check(&crate::geo::DbState::Missing));
+    }
+    let v = status::Verdict::of(checks);
+    Verdict {
+        level: v.level,
+        text: v.sentence(),
+        checks: v.checks,
+    }
 }
 
 /// The demo's "now": 15 December 2026, 16:00 UTC.

@@ -57,6 +57,9 @@ pub enum Target {
     Signatures,
     /// One remote address of a place, by address.
     Address(String),
+    /// One check behind the verdict (no scanner, the firewall off, the city
+    /// database missing): its page says what is wrong and offers the fix.
+    Check(crate::status::Kind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +111,9 @@ pub struct App {
     pub sweep: Cell<f64>,
     /// A question that went to an agent in a terminal (none answers in Foil).
     handed: RefCell<Option<Subject>>,
+    /// The agent's sign-in is open in a terminal: this question is asked
+    /// again when the window is active again.
+    signing_in: RefCell<Option<Subject>>,
     /// A protective action waiting for the user's yes.
     asked: RefCell<Option<inspector::Asked>>,
     /// What just happened, with an Undo when it can be taken back.
@@ -646,6 +652,9 @@ impl App {
                 self.sweep.set(0.0);
                 demo::run_scan(self.self_weak());
             }
+            if let Action::SetUp(job) = action {
+                demo::run_setup(self.self_weak(), job);
+            }
             if let Some(s) = subject {
                 demo::stream_answer(self.self_weak(), s);
             }
@@ -706,6 +715,26 @@ impl App {
                     app.reload();
                 });
             }
+            // Setting up runs for minutes in the background; its row shows
+            // how far it got (`Model::setup`), and the end says how it went.
+            Action::SetUp(_) | Action::StopSetUp(_) => {
+                let weak = self.self_weak();
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || perform(action))
+                        .await
+                        .unwrap_or_else(|_| Err("Foil could not do that.".into()));
+                    let Some(app) = weak.upgrade() else { return };
+                    app.reload();
+                    match (done, result) {
+                        (Some(done), r) => done(&app, r),
+                        (None, Ok(Some(line))) => app.tell(line, Tone::Plain, None),
+                        // A failure stays on its row, in its own words.
+                        (None, _) => {}
+                    }
+                });
+                // Each step it takes moves `model::revision`, which `poll`
+                // follows: the row shows it without waiting for the end.
+            }
             // One at a time, in order: two choices made in quick succession
             // (tcp and udp of one program) must not race on the same file.
             action => {
@@ -728,10 +757,12 @@ impl App {
                 subject: s,
                 message,
                 fix,
+                sign_in,
             } if s == subject => {
                 return Some(Opinion::Failed {
                     message: message.clone(),
                     fix: fix.clone(),
+                    sign_in: *sign_in,
                 });
             }
             _ => {}
@@ -1329,7 +1360,43 @@ impl App {
                 };
                 self.ask(act);
             }
+            Cmd::SignIn(s, subject) => self.sign_in(s, subject),
         }
+    }
+
+    /// Open the agent's sign-in in a terminal; the question is asked again
+    /// when the person comes back to this window (`signed_in`).
+    fn sign_in(&self, s: crate::ai::SignIn, subject: Subject) {
+        let back = "Sign in in the terminal that opened; Foil asks again when you come back to this window.";
+        if self.demo {
+            // The demo opens nothing.
+            self.signing_in.replace(Some(subject));
+            self.tell(back, Tone::Plain, None);
+            return;
+        }
+        let weak = self.self_weak();
+        glib::spawn_future_local(async move {
+            let opened = gio::spawn_blocking(move || crate::ai::open_sign_in(s))
+                .await
+                .unwrap_or_else(|_| Err("Foil could not open a terminal to sign in.".into()));
+            let Some(app) = weak.upgrade() else { return };
+            match opened {
+                Ok(()) => {
+                    app.signing_in.replace(Some(subject));
+                    app.tell(back, Tone::Plain, None);
+                }
+                Err(e) => app.tell(e, Tone::Warn, None),
+            }
+        });
+    }
+
+    /// The window is active again: after a sign-in, ask once more.
+    fn signed_in(&self) {
+        let Some(subject) = self.signing_in.take() else {
+            return;
+        };
+        self.notice.replace(None);
+        self.act(Action::Explain(subject));
     }
 
     /// Show what `act` would do and ask; nothing changes until the user
@@ -1450,6 +1517,14 @@ impl App {
                 return;
             }
         };
+        // Setting up software takes minutes: its row shows each step, and
+        // the window stays free meanwhile.
+        if let crate::protect::Act::Software(job) = act {
+            self.asked.replace(None);
+            self.act(Action::SetUp(crate::setup::Job::Helper(job)));
+            self.render();
+            return;
+        }
         let done = crate::protect::done(&act);
         let undo = crate::protect::undo(&act).map(Cmd::Ask);
         self.act_then(
@@ -1832,8 +1907,12 @@ impl App {
         // Places that cannot be put on the map are listed under the globe;
         // rebuilt only when they or the selection changed.
         let unplaced: Vec<_> = m.places.iter().filter(|p| p.at.is_none()).collect();
+        let map_offer = inspector::map_offer(&m);
+        let map_task = m.setup.task(crate::setup::Job::Map);
         let key = format!(
-            "{:?}|{}",
+            "{:?}|{:?}|{:?}|{}",
+            map_offer.is_some(),
+            map_task,
             unplaced
                 .iter()
                 .map(|p| (&p.label, p.connections))
@@ -1860,13 +1939,50 @@ impl App {
                 let note = gtk::Label::new(Some(if m.geo_db {
                     "Not on the map"
                 } else {
-                    // HOOK(next round): a one-click download of the city
-                    // database goes here, beside these words.
                     "Not on the map: places need the free city database"
                 }));
                 note.add_css_class("foil-muted");
                 note.set_wrap(true);
                 w.unplaced.append(&note);
+                // One click puts them on the map; the download runs in the
+                // background and the globe fills when it is done.
+                let map_cmd = match (&map_task, &map_offer) {
+                    (crate::setup::Task::Running { doing, .. }, _) => {
+                        let l = gtk::Label::new(Some(doing));
+                        l.add_css_class("foil-muted");
+                        w.unplaced.append(&l);
+                        Some((
+                            "Stop".to_string(),
+                            "Stop downloading the city database".to_string(),
+                            Cmd::Do(Action::StopSetUp(crate::setup::Job::Map)),
+                        ))
+                    }
+                    (crate::setup::Task::Failed(why), Some(a)) => {
+                        let l = gtk::Label::new(Some(why));
+                        l.add_css_class("foil-muted");
+                        l.set_wrap(true);
+                        w.unplaced.append(&l);
+                        Some(("Try again".to_string(), a.label.clone(), a.cmd.clone()))
+                    }
+                    (_, Some(a)) => Some((
+                        "Show them on the map".to_string(),
+                        format!("{}: free from DB-IP, no password needed", a.label),
+                        a.cmd.clone(),
+                    )),
+                    _ => None,
+                };
+                if let Some((text, tip, cmd)) = map_cmd {
+                    let b = inspector::button(&text, None);
+                    b.add_css_class("quiet");
+                    b.set_tooltip_text(Some(&tip));
+                    let weak = self.self_weak();
+                    b.connect_clicked(move |_| {
+                        if let Some(app) = weak.upgrade() {
+                            app.run(cmd.clone());
+                        }
+                    });
+                    w.unplaced.append(&b);
+                }
                 for p in unplaced {
                     let t = Target::Place(p.label.clone());
                     let b = inspector::button(&format!("{} · {}", p.label, p.connections), None);
@@ -2300,6 +2416,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         arcs: RefCell::new(HashMap::new()),
         sweep: Cell::new(0.0),
         handed: RefCell::new(None),
+        signing_in: RefCell::new(None),
         asked: RefCell::new(None),
         notice: RefCell::new(None),
         folders_open: Cell::new(false),
@@ -3462,6 +3579,15 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             w.set_mnemonics_visible(false);
         }
     });
+    // Back from signing in, in the terminal Foil opened: ask again.
+    let weak = Rc::downgrade(app);
+    window.connect_is_active_notify(move |w| {
+        if let Some(app) = weak.upgrade()
+            && w.is_active()
+        {
+            app.signed_in();
+        }
+    });
     let weak = Rc::downgrade(app);
     window.connect_focus_visible_notify(move |w| {
         if !w.gets_focus_visible() {
@@ -3533,6 +3659,7 @@ fn parse_target(s: &str, m: &Model) -> Option<Target> {
         "scan-at" => Target::Scan(rest.parse().ok()?),
         "moment" => Target::Bucket(rest.parse().ok()?),
         "sig" => Target::Signatures,
+        "check" => Target::Check(crate::status::Kind::from_name(rest)?),
         _ => return None,
     })
 }
@@ -3546,6 +3673,7 @@ fn target_uri(t: &Target) -> String {
         Target::Scan(at) => format!("scan-at:{at}"),
         Target::Bucket(at) => format!("moment:{at}"),
         Target::Signatures => "sig".into(),
+        Target::Check(k) => format!("check:{}", k.name()),
     }
 }
 

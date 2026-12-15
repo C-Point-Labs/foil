@@ -12,6 +12,12 @@
 #[allow(dead_code)]
 mod rules;
 
+// The helper's software requests (set up the virus scanner, update its
+// signatures, install the firewall): the same steps and step names.
+#[path = "../helper/src/software.rs"]
+#[allow(dead_code)]
+pub mod software;
+
 pub use rules::{Change, Life, Proto, Target};
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
@@ -461,6 +467,8 @@ pub enum Request {
     Remove(Vec<Target>),
     RemoveAll,
     FirewallOn,
+    /// Set up software: no arguments, the helper decides the steps.
+    Software(software::Job),
 }
 
 impl Request {
@@ -493,6 +501,7 @@ impl Request {
                 .collect(),
             Request::RemoveAll => vec!["remove-all".into()],
             Request::FirewallOn => vec!["firewall-on".into()],
+            Request::Software(job) => vec![job.verb().into()],
         })
     }
 }
@@ -511,6 +520,8 @@ pub struct Preview {
     pub notes: Vec<String>,
     /// The helper is set up first: the password is asked once more.
     pub set_up: bool,
+    /// For a software request: the steps it takes, in order.
+    pub steps: Vec<software::Step>,
 }
 
 /// Whether the firewall changes can go through, and what it takes if not.
@@ -639,6 +650,7 @@ pub fn preview_with(helper: &Path, request: &Request) -> Result<Preview, String>
             Some(("cut", ip)) => p.cut.push(ip.to_string()),
             Some(("cut-flows", ip)) => p.flows.push(ip.to_string()),
             Some(("note", note)) => p.notes.push(note.to_string()),
+            Some(("step", name)) => p.steps.extend(software::Step::from_name(name)),
             _ => {}
         }
     }
@@ -686,8 +698,116 @@ pub fn apply(request: &Request) -> Result<Vec<String>, String> {
     outcome(out.status.code(), &out.stdout, &out.stderr)
 }
 
+/// One line the helper prints while it sets up software.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    /// It starts this step now.
+    Step(software::Step),
+    /// It is done.
+    Done,
+    /// Something to tell the user, as the helper worded it.
+    Note(String),
+    Nothing,
+}
+
+/// Read one line of the helper's output. Anything but its own words
+/// ("step", "note", "ok") is left out: no program's raw output reaches the
+/// window this way.
+pub fn read_line(line: &str) -> Line {
+    let line = line.trim();
+    if let Some(name) = line.strip_prefix("step ") {
+        return software::Step::from_name(name.trim()).map_or(Line::Nothing, Line::Step);
+    }
+    if line == "ok" || line.starts_with("ok ") {
+        return Line::Done;
+    }
+    let Some(note) = line.strip_prefix("note ") else {
+        return Line::Nothing;
+    };
+    let clean: String = note.chars().filter(|c| !c.is_control()).take(300).collect();
+    if clean.trim().is_empty() {
+        Line::Nothing
+    } else {
+        Line::Note(clean.trim().to_string())
+    }
+}
+
+/// Follow the helper's output as it comes: each step to `on_step`, its
+/// notes (at most 20) returned at the end. Reads at most 1 MiB.
+pub fn follow(out: impl std::io::Read, on_step: &dyn Fn(software::Step)) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    let mut notes = Vec::new();
+    for line in BufReader::new(out.take(1024 * 1024)).lines() {
+        let Ok(line) = line else { break };
+        match read_line(&line) {
+            Line::Step(s) => on_step(s),
+            Line::Note(n) if notes.len() < 20 => notes.push(n),
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// Carry out a software request like `apply`, telling `on_step` about each
+/// step as the helper starts it, so the window can say what is happening
+/// during a long install or download. `Ok` holds the helper's notes.
+pub fn apply_steps(
+    request: &Request,
+    on_step: &dyn Fn(software::Step),
+) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    set_up()?;
+    let mut child = Command::new(PKEXEC)
+        .arg(HELPER)
+        .args(request.words()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not ask for the password: {e}."))?;
+    let mut err = child.stderr.take().expect("piped");
+    let stderr = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = (&mut err).take(64 * 1024).read_to_end(&mut s);
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+        s
+    });
+    let mut out = child.stdout.take().expect("piped");
+    let notes = follow(&mut out, on_step);
+    // Past the limit: let it finish without blocking on a full pipe.
+    let _ = std::io::copy(&mut out, &mut std::io::sink());
+    let status = child
+        .wait()
+        .map_err(|e| format!("Lost track of Foil's helper: {e}."))?;
+    let stderr = stderr.join().unwrap_or_default();
+    forget_loaded();
+    outcome(status.code(), b"", &stderr)?;
+    Ok(notes)
+}
+
+/// Facts for the demo's software requests, by demo variant.
+fn demo_facts() -> software::Facts {
+    let variant = std::env::var("FOIL_DEMO").unwrap_or_default();
+    let scanner = !["scanner-missing", "helper-step"].contains(&variant.as_str());
+    software::Facts {
+        clamav: scanner,
+        signatures: scanner,
+        services: false,
+        socket: None,
+        ufw: variant != "firewall-missing",
+    }
+}
+
 /// What a request would look like, without asking the helper: for the demo.
 pub fn sample(request: &Request) -> Preview {
+    if let Request::Software(job) = request {
+        let steps = software::plan(*job, &demo_facts()).unwrap_or_default();
+        return Preview {
+            commands: steps.iter().filter_map(|s| s.command_line()).collect(),
+            steps,
+            ..Preview::default()
+        };
+    }
     let ufw = |args: Vec<String>| format!("ufw {}", args.join(" "));
     let commands = match request {
         Request::Block { keep, targets } => {
@@ -707,6 +827,7 @@ pub fn sample(request: &Request) -> Preview {
             .collect(),
         Request::RemoveAll => vec!["ufw --force delete …".into()],
         Request::FirewallOn => vec!["ufw --force enable".into()],
+        Request::Software(_) => Vec::new(),
     };
     let cut: Vec<String> = match request {
         Request::Block { targets, .. } => targets
@@ -726,6 +847,9 @@ pub fn sample(request: &Request) -> Preview {
     }
 }
 
+/// The password prompt was dismissed.
+pub const CANCELLED: &str = "Cancelled. Nothing was changed.";
+
 /// What the helper's exit says, in a sentence.
 fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<Vec<String>, String> {
     match code {
@@ -735,7 +859,7 @@ fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<Vec<String
             .map(String::from)
             .collect()),
         // pkexec: the prompt was dismissed.
-        Some(126) => Err("Cancelled. Nothing was changed.".into()),
+        Some(126) => Err(CANCELLED.into()),
         // pkexec could not or would not run the helper; it says why.
         Some(127) => Err(refused(stderr).into()),
         Some(2) => Err(said(stderr)),
@@ -1547,5 +1671,58 @@ mod tests {
             "1.2.3.4 is your router."
         );
         assert!(outcome(None, b"", b"").is_err());
+    }
+
+    #[test]
+    fn the_helpers_step_lines_are_read_as_they_come_and_nothing_else_is() {
+        use software::Step;
+        assert_eq!(
+            read_line("step install-scanner"),
+            Line::Step(Step::InstallClamav)
+        );
+        assert_eq!(read_line("step signatures\n"), Line::Step(Step::Signatures));
+        assert_eq!(read_line("step rm-rf"), Line::Nothing, "no such step");
+        assert_eq!(read_line("ok 3"), Line::Done);
+        assert_eq!(
+            read_line("note The fast scanner is still loading its signatures."),
+            Line::Note("The fast scanner is still loading its signatures.".into())
+        );
+        // A program's own output never reaches the window this way.
+        assert_eq!(
+            read_line("error: failed to synchronize all databases"),
+            Line::Nothing
+        );
+        assert_eq!(read_line("note \u{1b}[31m"), Line::Note("[31m".into()));
+        assert_eq!(read_line("note    "), Line::Nothing);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = "step install-scanner\nstep signatures\nstep start-scanner\nstep wait-scanner\nnote Still loading.\nok 4\n";
+        let notes = follow(out.as_bytes(), &|s| seen.borrow_mut().push(s));
+        assert_eq!(
+            *seen.borrow(),
+            [
+                Step::InstallClamav,
+                Step::Signatures,
+                Step::Services,
+                Step::WaitScanner
+            ]
+        );
+        assert_eq!(notes, ["Still loading."]);
+        // At most 20 notes, and no more than 1 MiB is read.
+        let many = "note x\n".repeat(50);
+        assert_eq!(follow(many.as_bytes(), &|_| {}).len(), 20);
+        let huge = "z".repeat(3 * 1024 * 1024) + "\nstep signatures\n";
+        let seen = std::cell::Cell::new(false);
+        follow(huge.as_bytes(), &|_| seen.set(true));
+        assert!(!seen.get(), "past the limit nothing more is read");
+    }
+
+    #[test]
+    fn a_software_request_is_one_fixed_word() {
+        for job in software::Job::ALL {
+            assert_eq!(
+                Request::Software(job).words().unwrap(),
+                [job.verb().to_string()]
+            );
+        }
     }
 }

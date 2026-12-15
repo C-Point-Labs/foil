@@ -1,12 +1,13 @@
 //! What needs the person's attention, as they would count it: an open
-//! threat, or a program open to the network. The same program on the same
-//! port over tcp and udp is one thing to a person, so it is one item, and one
-//! decision applies to every key in it.
+//! threat, a program open to the network, or any other check that counts
+//! against the verdict (no scanner, old signatures, the firewall off). The
+//! same program on the same port over tcp and udp is one thing to a person,
+//! so it is one item, and one decision applies to every key in it.
 
 use super::Target;
 use super::disc::open_threats;
 use crate::model::Model;
-use crate::status::Level;
+use crate::status::{Check, Kind, Level};
 
 /// One program on one port, over one or more protocols.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +134,9 @@ pub enum Item {
         top: String,
     },
     Port(PortGroup),
+    /// Anything else that counts against the verdict: no virus scanner,
+    /// old signatures, a failed scan, the firewall off.
+    Check(Check),
 }
 
 impl Item {
@@ -142,6 +146,7 @@ impl Item {
         match (self, other) {
             (Item::Threat { path: a, .. }, Item::Threat { path: b, .. }) => a == b,
             (Item::Port(a), Item::Port(b)) => a.keys[0] == b.keys[0],
+            (Item::Check(a), Item::Check(b)) => a.kind == b.kind,
             _ => false,
         }
     }
@@ -150,6 +155,7 @@ impl Item {
         match self {
             Item::Threat { folder, .. } => Target::Folder(folder.clone()),
             Item::Port(g) => g.target(),
+            Item::Check(c) => Target::Check(c.kind),
         }
     }
 
@@ -157,6 +163,7 @@ impl Item {
         match self {
             Item::Threat { path, .. } => file_name(path).to_string(),
             Item::Port(g) => g.name(),
+            Item::Check(c) => c.text.clone(),
         }
     }
 }
@@ -193,13 +200,51 @@ pub fn items(m: &Model) -> Vec<Item> {
             }
         })
         .collect();
-    v.extend(
-        port_groups(m)
-            .into_iter()
-            .filter(|g| !g.expected)
-            .map(Item::Port),
-    );
+    let ports: Vec<Item> = port_groups(m)
+        .into_iter()
+        .filter(|g| !g.expected)
+        .map(Item::Port)
+        .collect();
+    v.extend(check_items(m, !v.is_empty(), !ports.is_empty()));
+    v.extend(ports);
     v
+}
+
+/// Every other check that counts against the verdict, as an item of its
+/// own: the scanner, the signatures, the last scan, the firewall. Threats
+/// and open ports are items by themselves, except when the verdict counts
+/// them and no item shows them: then the check stands in, so nothing that
+/// turns the verdict is ever missing from the list.
+fn check_items(m: &Model, threats: bool, ports: bool) -> Vec<Item> {
+    m.verdict
+        .checks
+        .iter()
+        .filter(|c| c.needs_attention())
+        .filter(|c| match c.kind {
+            Kind::Threats => !threats,
+            Kind::OpenPorts => !ports,
+            _ => true,
+        })
+        .map(|c| Item::Check(c.clone()))
+        .collect()
+}
+
+/// The checks Foil offers to set up quietly (the map, the fast scanner),
+/// leaving out one whose fix an item already offers.
+pub fn setup_checks(m: &Model) -> Vec<Check> {
+    let offered: Vec<_> = items(m)
+        .iter()
+        .filter_map(|i| match i {
+            Item::Check(c) => c.kind.fix(),
+            _ => None,
+        })
+        .collect();
+    m.verdict
+        .checks
+        .iter()
+        .filter(|c| c.kind.setup() && c.kind.fix().is_none_or(|f| !offered.contains(&f)))
+        .cloned()
+        .collect()
 }
 
 /// One piece of the verdict sentence: plain text, or a link to a thing.
@@ -230,15 +275,22 @@ fn name_list(names: Vec<(String, Target)>) -> Vec<Piece> {
     out
 }
 
-/// The verdict as pieces: the data layer's sentence, with its part about
-/// open ports and threats rewritten from the items so each name is a link
-/// and tcp + udp of one program count once.
+/// The verdict as pieces, built from its checks: open ports and threats
+/// from the items, so each name is a link and tcp + udp of one program
+/// count once; every other check a link to its own page.
 pub fn verdict(m: &Model) -> Vec<Piece> {
     let text = &m.verdict.text;
-    let Some((head, body)) = text.split_once(": ") else {
+    let Some((head, _)) = text.split_once(": ") else {
         return vec![Piece::Text(text.clone())];
     };
-    if m.verdict.level == Level::Ok {
+    let level = m.verdict.level;
+    let named: Vec<&Check> = m
+        .verdict
+        .checks
+        .iter()
+        .filter(|c| c.level == level)
+        .collect();
+    if level == Level::Ok || named.is_empty() {
         return vec![Piece::Text(text.clone())];
     }
     let all = items(m);
@@ -254,11 +306,12 @@ pub fn verdict(m: &Model) -> Vec<Piece> {
         .filter(|i| matches!(i, Item::Threat { .. }))
         .collect();
     let mut out = vec![Piece::Text(format!("{head}: "))];
-    for (k, part) in body.split("; ").enumerate() {
+    for (k, check) in named.into_iter().enumerate() {
         if k > 0 {
             out.push(Piece::Text("; ".into()));
         }
-        if part.contains("open to your") && !ports.is_empty() {
+        let part = check.text.as_str();
+        if check.kind == Kind::OpenPorts && !ports.is_empty() {
             match ports.as_slice() {
                 [g] if g.unknown() => {
                     out.push(Piece::Link(format!("Port {}", g.port), g.target()));
@@ -281,9 +334,7 @@ pub fn verdict(m: &Model) -> Vec<Piece> {
                     ));
                 }
             }
-        } else if (part.contains("flagged as a threat") || part.contains("threats found"))
-            && !threats.is_empty()
-        {
+        } else if check.kind == Kind::Threats && !threats.is_empty() {
             match threats.as_slice() {
                 [t] => {
                     out.push(Piece::Link(t.name(), t.target()));
@@ -296,6 +347,9 @@ pub fn verdict(m: &Model) -> Vec<Piece> {
                     ));
                 }
             }
+        } else if check.kind.fix().is_some() {
+            // Its page says what is wrong and offers the fix.
+            out.push(Piece::Link(part.to_string(), Target::Check(check.kind)));
         } else {
             out.push(Piece::Text(part.to_string()));
         }
@@ -357,6 +411,59 @@ mod tests {
             )),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn every_other_check_in_the_verdict_links_to_its_own_page() {
+        use crate::status::Kind;
+        let m = super::super::demo::model("scanner-missing");
+        let p = verdict(&m);
+        assert_eq!(plain(&p), "Action needed: No virus scanner is installed");
+        assert!(p.contains(&Piece::Link(
+            "No virus scanner is installed".into(),
+            Target::Check(Kind::ScannerMissing)
+        )));
+        // It is an item of its own, first in the review.
+        assert_eq!(items(&m)[0].target(), Target::Check(Kind::ScannerMissing));
+        // The firewall off and open ports, both at "worth a look".
+        let m = super::super::demo::model("firewall-off");
+        let p = verdict(&m);
+        assert!(p.contains(&Piece::Link(
+            "The firewall is off".into(),
+            Target::Check(Kind::FirewallOff)
+        )));
+        assert!(
+            p.iter()
+                .any(|x| matches!(x, Piece::Link(_, Target::Port(_))))
+        );
+        // The map is never part of the verdict, nor an item.
+        let m = super::super::demo::model("no-map");
+        assert!(
+            !items(&m)
+                .iter()
+                .any(|i| i.target() == Target::Check(Kind::MapMissing))
+        );
+        assert_eq!(setup_checks(&m)[0].kind, Kind::MapMissing);
+    }
+
+    #[test]
+    fn a_counted_check_without_items_stands_in_for_them() {
+        use crate::status::{Check, Kind, Level};
+        let mut m = demo();
+        for p in &mut m.open_ports {
+            p.expected = true;
+        }
+        // The verdict counts open ports the window does not list (yet).
+        m.verdict.level = Level::Warn;
+        m.verdict.checks = vec![Check {
+            kind: Kind::OpenPorts,
+            level: Level::Warn,
+            text: "postgres on port 5432 is open to your network".into(),
+            about: vec![],
+        }];
+        let i = items(&m);
+        assert_eq!(i.len(), 1);
+        assert_eq!(i[0].target(), Target::Check(Kind::OpenPorts));
     }
 }
 
