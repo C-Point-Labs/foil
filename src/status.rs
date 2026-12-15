@@ -228,19 +228,6 @@ impl Verdict {
             ),
         }
     }
-
-    pub fn subline(&self) -> String {
-        let texts: Vec<&str> = if self.level == Level::Ok {
-            self.checks
-                .iter()
-                .filter(|c| !c.kind.setup() || c.kind == Kind::SlowScanner)
-                .map(|c| c.text.as_str())
-                .collect()
-        } else {
-            self.named().map(|c| c.text.as_str()).collect()
-        };
-        texts.join("  ·  ")
-    }
 }
 
 /// A check's words inside the verdict sentence, after "Worth a look: " or
@@ -603,6 +590,18 @@ mod tests {
     use super::*;
     use crate::scan::Finding;
 
+    /// The words of the checks the verdict names; every check's when all
+    /// is well.
+    fn named_words(v: &Verdict) -> String {
+        let all = v.level == Level::Ok;
+        v.checks
+            .iter()
+            .filter(|c| all || c.level == v.level)
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    }
+
     #[test]
     fn checks_read_as_part_of_one_sentence_and_names_keep_their_capitals() {
         assert_eq!(in_sentence("No scan yet"), "no scan yet");
@@ -664,7 +663,7 @@ mod tests {
         );
         assert_eq!(v.level, Level::Ok);
         assert_eq!(v.headline, "Protected");
-        assert!(v.subline().contains("Scan clean, 10 min ago"));
+        assert!(named_words(&v).contains("Scan clean, 10 min ago"));
         assert!(v.checks.iter().all(|c| c.kind.fix().is_none()));
     }
 
@@ -680,7 +679,7 @@ mod tests {
             NOW,
         );
         assert_eq!(v.level, Level::Bad);
-        assert_eq!(v.subline(), "eicar was flagged as a threat");
+        assert_eq!(named_words(&v), "eicar was flagged as a threat");
         assert_eq!(v.sentence(), "Action needed: eicar was flagged as a threat");
         let threats = v.named().next().unwrap();
         assert_eq!(threats.kind, Kind::Threats);
@@ -715,8 +714,8 @@ mod tests {
             NOW,
         );
         assert_eq!(v.level, Level::Warn);
-        assert!(v.subline().contains("Signatures updated 4 days ago"));
-        assert!(v.subline().contains("Last scan 10 days ago"));
+        assert!(named_words(&v).contains("Signatures updated 4 days ago"));
+        assert!(named_words(&v).contains("Last scan 10 days ago"));
     }
 
     fn kinds(v: &Verdict) -> Vec<Kind> {
