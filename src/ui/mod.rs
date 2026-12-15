@@ -310,6 +310,7 @@ fn notifications(gapp: &adw::Application, app: &Rc<App>) {
     window.connect_is_active_notify(move |w| {
         if w.is_active() {
             g.withdraw_notification(notify::ID);
+            g.withdraw_notification(notify::SETUP_ID);
         }
     });
 }
@@ -779,12 +780,19 @@ impl App {
             // how far it got (`Model::setup`), and the end says how it went.
             Action::SetUp(_) | Action::StopSetUp(_) => {
                 let weak = self.self_weak();
+                let action_was = action.clone();
                 glib::spawn_future_local(async move {
                     let result = gio::spawn_blocking(move || perform(action))
                         .await
                         .unwrap_or_else(|_| Err("Foil could not do that.".into()));
                     let Some(app) = weak.upgrade() else { return };
                     app.reload();
+                    // While the window is not in front, on the desktop too.
+                    if let Action::SetUp(job) = action_was
+                        && let Some(note) = notify::setup_ended(job, &result, &app.model.borrow())
+                    {
+                        app.notify(note);
+                    }
                     match (done, result) {
                         (Some(done), r) => done(&app, r),
                         (None, Ok(Some(line))) => app.tell(line, Tone::Plain, None),
@@ -1219,7 +1227,7 @@ impl App {
         });
         let uri = note.target.as_ref().map(target_uri).unwrap_or_default();
         n.set_default_action_and_target_value("app.show", Some(&uri.to_variant()));
-        gapp.send_notification(Some(notify::ID), &n);
+        gapp.send_notification(Some(note.id), &n);
     }
 
     /// The About dialog: name, version, what Foil is, and the data and

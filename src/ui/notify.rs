@@ -1,5 +1,7 @@
 //! Desktop notifications, while the window is not what the person looks at:
-//! a scan that finished or failed, and a threat found on the way.
+//! a scan that finished or failed, a threat found on the way, and something
+//! Foil set up in the background (the virus scanner, its signatures, the
+//! firewall, the city database) that finished or failed.
 //!
 //! Pure: what to say and whether to say it. The window sends them
 //! (`App::notify`), each opening the window on the page it is about.
@@ -7,14 +9,21 @@
 use super::Target;
 use super::attention::file_name;
 use super::text::plural;
+use crate::firewall::software::Job as Software;
 use crate::model::Model;
+use crate::setup::{Job, Task};
+use crate::status::{Fix, Kind};
 
-/// The one notification Foil keeps on the desktop: a newer one replaces it,
-/// so a threat found during a scan gives way to how the scan ended.
+/// The scan's notification on the desktop: a newer one replaces it, so a
+/// threat found during a scan gives way to how the scan ended.
 pub const ID: &str = "scan";
+/// What was set up: its own, so it does not replace how a scan went.
+pub const SETUP_ID: &str = "setup";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
+    /// Which notification it replaces: `ID` or `SETUP_ID`.
+    pub id: &'static str,
     pub title: String,
     pub body: String,
     /// The page the window opens on; `None`: the overview.
@@ -73,6 +82,7 @@ pub fn scan_finished(m: &Model) -> Note {
     let found = threats(m);
     if found.is_empty() {
         return Note {
+            id: ID,
             title: "Scan finished: nothing found".into(),
             body: format!(
                 "{} checked.",
@@ -84,6 +94,7 @@ pub fn scan_finished(m: &Model) -> Note {
     }
     let folders: Vec<&str> = found.iter().map(|(f, _)| *f).collect();
     Note {
+        id: ID,
         title: format!(
             "{} found in {}",
             plural(found.len(), "threat", "threats"),
@@ -98,6 +109,7 @@ pub fn scan_finished(m: &Model) -> Note {
 /// A scan that did not finish.
 pub fn scan_failed(reason: &str) -> Note {
     Note {
+        id: ID,
         title: "Scan failed".into(),
         body: reason.to_string(),
         target: None,
@@ -115,6 +127,7 @@ pub fn new_threats(before: &[String], m: &Model) -> Option<Note> {
     let (folder, path) = *new.first()?;
     let folders: Vec<&str> = new.iter().map(|(f, _)| *f).collect();
     Some(Note {
+        id: ID,
         title: match new.len() {
             1 => format!("Threat found in {}", where_(&folders)),
             n => format!("{n} threats found in {}", where_(&folders)),
@@ -128,10 +141,89 @@ pub fn new_threats(before: &[String], m: &Model) -> Option<Note> {
     })
 }
 
+/// Something set up in the background has ended: how it went, decided by
+/// the state its row is left in (`Task::finished`), never by its words.
+/// Done: what is in place now, opening the overview. Failed: why, opening
+/// the page of the check it was to fix, which offers it again. Stopped or
+/// cancelled by the person: nothing.
+pub fn setup_ended(job: Job, result: &Result<Option<String>, String>, m: &Model) -> Option<Note> {
+    let what = match job {
+        Job::Map => (
+            "Places are on the map",
+            "Could not download the city database",
+        ),
+        Job::Helper(Software::SetUpScanner) => (
+            "The virus scanner is set up",
+            "Could not set up the virus scanner",
+        ),
+        Job::Helper(Software::UpdateSignatures) => (
+            "The virus signatures are up to date",
+            "Could not update the virus signatures",
+        ),
+        Job::Helper(Software::InstallFirewall) => {
+            ("The firewall is on", "Could not install the firewall")
+        }
+    };
+    match (Task::finished(result), result) {
+        (Task::Failed(why), _) => Some(Note {
+            id: SETUP_ID,
+            title: what.1.into(),
+            body: why,
+            target: m
+                .verdict
+                .checks
+                .iter()
+                .find(|c| fixed_by(c.kind) == Some(job))
+                .map(|c| Target::Check(c.kind)),
+            urgent: true,
+        }),
+        (Task::Idle, Ok(line)) => Some(Note {
+            id: SETUP_ID,
+            title: what.0.into(),
+            body: line.clone().unwrap_or_else(|| job.done().into()),
+            target: None,
+            urgent: false,
+        }),
+        _ => None,
+    }
+}
+
+/// The background job that fixes a check, when one does.
+fn fixed_by(kind: Kind) -> Option<Job> {
+    match kind.fix()? {
+        Fix::Map => Some(Job::Map),
+        Fix::Helper(j) => Some(Job::Helper(j)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Threat;
+
+    #[test]
+    fn a_setup_that_ends_says_how_it_went_and_a_stopped_one_says_nothing() {
+        let m = super::super::demo::model("scanner-missing");
+        let job = Job::Helper(Software::SetUpScanner);
+        let n = setup_ended(job, &Ok(Some("The virus scanner is set up.".into())), &m).unwrap();
+        assert_eq!(n.title, "The virus scanner is set up");
+        assert_eq!((n.id, n.target, n.urgent), (SETUP_ID, None, false));
+        let n = setup_ended(job, &Err("The download did not finish.".into()), &m).unwrap();
+        assert_eq!(n.title, "Could not set up the virus scanner");
+        assert_eq!(n.body, "The download did not finish.");
+        assert_eq!(n.target, Some(Target::Check(Kind::ScannerMissing)));
+        assert!(n.urgent);
+        // Cancelled at the password prompt: the person did that.
+        assert_eq!(
+            setup_ended(job, &Err(crate::firewall::CANCELLED.into()), &m),
+            None
+        );
+        let m = super::super::demo::model("no-map");
+        let n = setup_ended(Job::Map, &Err("No connection.".into()), &m).unwrap();
+        assert_eq!(n.target, Some(Target::Check(Kind::MapMissing)));
+        assert_eq!(setup_ended(Job::Map, &Err("Stopped".into()), &m), None);
+    }
 
     #[test]
     fn foil_says_nothing_when_you_look_at_it_or_turned_it_off() {
