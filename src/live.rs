@@ -192,6 +192,7 @@ impl Live {
         });
         drop(shared);
         m.protection = crate::protect::protection(&fw);
+        m.quarantine = quarantined(&crate::quarantine::Quarantine::default());
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_loaded();
         enrich(&mut m, now, &mut lock(&self.seen));
@@ -282,9 +283,21 @@ impl Live {
                     })
                     .map_err(|e| format!("Could not save your choice: {e}"))
             }
+            // Its id, so the window can offer to put it back.
             Action::Quarantine { path } => scan::quarantine_finding(&path)
-                .map(|_| None)
+                .map(|e| Some(e.id))
                 .map_err(|e| format!("Could not quarantine {path}: {e}")),
+            Action::Restore { id } => scan::restore_quarantined(&id)
+                .map(|p| Some(p.display().to_string()))
+                .map_err(|e| e.to_string()),
+            Action::DeleteQuarantined { id } => crate::quarantine::Quarantine::default()
+                .delete(&id)
+                .map(|()| None)
+                .map_err(|e| format!("Could not delete it: {e}")),
+            Action::DeleteAllQuarantined => crate::quarantine::Quarantine::default()
+                .delete_all()
+                .map(|_| None)
+                .map_err(|e| format!("Could not empty the quarantine: {e}")),
             Action::Explain(subject) => self.explain(subject),
             Action::AddFolder { path } => self.edit_folders(|s, home| s.add(home, &path)),
             Action::RemoveFolder { path } => {
@@ -512,6 +525,16 @@ impl Live {
                     .ok_or("That file is not in the last scan result.")?;
                 f(&ai::Topic::Finding { finding })
             }
+            Subject::Quarantined { id } => {
+                let entry = crate::quarantine::Quarantine::default()
+                    .list()
+                    .into_iter()
+                    .find(|e| e.id == *id)
+                    .ok_or("That file is no longer in the quarantine.")?;
+                f(&ai::Topic::Finding {
+                    finding: &quarantined_finding(&entry),
+                })
+            }
         })
     }
 }
@@ -623,6 +646,7 @@ pub fn scan_progress(
             threats_found: last.map(|r| r.findings.len()),
             unchanged_skipped: w.map(|w| w.unchanged),
             unreadable: w.map(|w| w.unreadable_count),
+            skipped: w.map(|w| w.too_large + w.special),
             scanner: engine.map_or(ScannerKind::Unknown, kind),
             ..Default::default()
         };
@@ -675,6 +699,7 @@ pub fn scan_progress(
         threats_found: Some(p.threats as usize),
         unchanged_skipped: scanning.then_some(p.unchanged),
         unreadable: scanning.then_some(p.unreadable),
+        skipped: scanning.then_some(p.skipped),
         folders: per,
         scanner,
     }
@@ -827,6 +852,42 @@ pub fn assemble(i: Inputs) -> Model {
         settings: i.settings,
         // `Live::model` fills this in from the firewall.
         protection: crate::model::Protection::sample(),
+        // And this from the quarantine folder.
+        quarantine: Vec::new(),
+    }
+}
+
+/// The quarantine as the window shows it: each file, and why it cannot be
+/// put back now when it cannot.
+pub fn quarantined(q: &crate::quarantine::Quarantine) -> Vec<crate::model::Quarantined> {
+    q.list()
+        .into_iter()
+        .map(|e| crate::model::Quarantined {
+            blocked: q.restore_blocker(&e),
+            id: e.id,
+            original: e.original,
+            signature: e.signature,
+            sha256: e.sha256,
+            size: e.size,
+            time: e.time,
+        })
+        .collect()
+}
+
+/// A quarantined file as a finding, for a question about it: what the
+/// scanner said, where it was, and that it is in the quarantine now.
+pub fn quarantined_finding(e: &crate::quarantine::Entry) -> Finding {
+    Finding {
+        path: if e.original.is_empty() {
+            e.id.clone()
+        } else {
+            e.original.clone()
+        },
+        signature: e.signature.clone(),
+        sha256: e.sha256.clone(),
+        size: Some(e.size),
+        quarantined: true,
+        raw_path: None,
     }
 }
 

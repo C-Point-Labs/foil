@@ -8,7 +8,7 @@ use super::glyph::{self, Glyph};
 use super::text::{ago, clock, long, plural, short, thousands, took, total_files};
 use super::{App, Target};
 use crate::firewall::{Status as Firewall, Target as Block};
-use crate::model::{Action, AgentChoice, Confirm, Folder, Model, ScanState, Subject};
+use crate::model::{Action, AgentChoice, Confirm, Folder, Model, Quarantined, ScanState, Subject};
 use crate::protect::Act as Act_;
 use adw::prelude::*;
 use gtk::glib;
@@ -84,6 +84,16 @@ pub enum Cmd {
     Quarantine(String),
     /// Show the file in the file manager, selected in its folder.
     Reveal(String),
+    /// Open or close the overview's "Quarantine (n)" list.
+    ToggleQuarantine,
+    /// Show what putting this quarantined file back does, then ask.
+    PutBack(String),
+    /// Put this quarantined file back now (the Undo of quarantining it).
+    Restore(String),
+    /// Show what deleting this quarantined file does, then ask.
+    DeleteForGood(String),
+    /// Show what emptying the quarantine does, then ask.
+    DeleteAllQuarantined,
 }
 
 /// What the confirmation page asks about.
@@ -95,6 +105,12 @@ pub enum Ask {
     Quarantine { path: String },
     /// Quit while a scan runs.
     Quit,
+    /// Put a quarantined file back where it was.
+    Restore { id: String },
+    /// Delete a quarantined file for good.
+    Delete { id: String },
+    /// Delete every quarantined file for good.
+    DeleteAll,
 }
 
 /// Where quarantined files go, as the data layer puts them (`scan`).
@@ -126,6 +142,72 @@ pub fn quarantine_confirm(path: &str) -> Confirm {
         confirm: "Move to quarantine".into(),
         password: false,
         irreversible: false,
+    }
+}
+
+/// What putting a quarantined file back does, or the sentence why Foil
+/// cannot (something else is at its old place now, its folder is gone).
+pub fn restore_confirm(q: &Quarantined) -> Result<Confirm, String> {
+    if let Some(why) = &q.blocked {
+        return Err(format!(
+            "{why} Move or rename that file first if you want this one back."
+        ));
+    }
+    let name = q.name();
+    let folder = q
+        .original
+        .rsplit_once('/')
+        .map_or("its folder".to_string(), |(d, _)| {
+            super::text::home_short(d)
+        });
+    let flagged = if q.signature.is_empty() {
+        "The scanner flagged it before".to_string()
+    } else {
+        format!("The scanner flagged it as {}", q.signature)
+    };
+    Ok(Confirm {
+        question: format!("Put {name} back?"),
+        consequences: vec![
+            format!("Foil moves it back to {folder}, with the permissions it had."),
+            format!(
+                "{flagged}. Foil shows it as a threat again, and every scan flags it again, until you delete it or put it in quarantine again."
+            ),
+        ],
+        commands: Vec::new(),
+        confirm: "Put it back".into(),
+        password: false,
+        irreversible: false,
+    })
+}
+
+/// What deleting a quarantined file does: gone for good.
+pub fn delete_confirm(q: &Quarantined) -> Confirm {
+    Confirm {
+        question: format!("Delete {} for good?", q.name()),
+        consequences: vec![
+            "Foil removes it from its quarantine folder. It cannot be brought back, by Foil or otherwise.".into(),
+        ],
+        commands: Vec::new(),
+        confirm: "Delete for good".into(),
+        password: false,
+        irreversible: true,
+    }
+}
+
+/// What emptying the quarantine does.
+pub fn delete_all_confirm(n: usize) -> Confirm {
+    Confirm {
+        question: match n {
+            1 => "Delete the file in quarantine for good?".into(),
+            n => format!("Delete all {n} files in quarantine for good?"),
+        },
+        consequences: vec![
+            "Foil removes every file from its quarantine folder. None can be brought back.".into(),
+        ],
+        commands: Vec::new(),
+        confirm: "Delete all for good".into(),
+        password: false,
+        irreversible: true,
     }
 }
 
@@ -383,6 +465,9 @@ pub struct Overview {
     pub fixed: Vec<Fixed>,
     /// Every block Foil added to the firewall, each with "Remove".
     pub changes: Vec<Fixed>,
+    /// Files in quarantine, under a collapsed "Quarantine (n)".
+    pub quarantine: Vec<Row>,
+    pub quarantine_open: bool,
 }
 
 /// Check every file again, also those unchanged since they were last found
@@ -460,6 +545,7 @@ pub struct Folds {
     pub expected: bool,
     pub folders: bool,
     pub places: bool,
+    pub quarantine: bool,
 }
 
 pub fn overview(m: &Model, folds: Folds) -> Overview {
@@ -626,7 +712,122 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         scanning: matches!(m.scan, ScanState::Running { .. }),
         fixed,
         changes,
+        quarantine: m.quarantine.iter().map(|q| quarantine_item(m, q)).collect(),
+        quarantine_open: folds.quarantine,
     }
+}
+
+/// The search page's kind: one page, updated in place while typing.
+pub const SEARCH_KIND: &str = "Search";
+
+/// What was found for `query`: rows that open the same pages the window
+/// opens, under one line saying how many, or that nothing matches.
+pub fn search_page(m: &Model, query: &str) -> Detail {
+    let rows = super::search::find(m, query);
+    Detail {
+        kind: SEARCH_KIND.into(),
+        title: "Search".into(),
+        text: super::search::summary(query, rows.len()),
+        rows,
+        ..Default::default()
+    }
+}
+
+/// Before the very first scan the overview says so, instead of "the rest
+/// checks out", and asks for it.
+pub fn invite_first_scan(m: &Model, o: &mut Overview) {
+    if !matches!(m.scan, ScanState::Never) || o.rows.is_empty() {
+        return;
+    }
+    o.text = "Your files have not been scanned yet: Scan now (Space) checks them for viruses. The rest is below.".into();
+}
+
+/// A quarantined file as a row: its name, what it was flagged as, when.
+fn quarantine_item(m: &Model, q: &Quarantined) -> Row {
+    let when = format!("moved {}", ago(m.now.saturating_sub(q.time)));
+    Row {
+        glyph: "·",
+        icon: Some(Glyph::Threat),
+        tone: Tone::Muted,
+        label: q.name().to_string(),
+        sub: if q.signature.is_empty() {
+            when
+        } else {
+            format!("{} · {when}", q.signature)
+        },
+        target: Target::Quarantined(q.id.clone()),
+        button: None,
+    }
+}
+
+/// A file in quarantine: what it is, where it was, and what can be done
+/// with it.
+fn quarantine_page(m: &Model, id: &str) -> Option<Detail> {
+    let q = m.quarantine.iter().find(|q| q.id == id)?;
+    let name = q.name().to_string();
+    let age = m.now.saturating_sub(q.time);
+    let mut facts = vec![copyable("File name", name.clone())];
+    match q.original.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => facts.push(copyable_as(
+            "Was in",
+            super::text::home_short(dir),
+            dir.to_string(),
+        )),
+        _ => facts.push(fact("Was in", "not known")),
+    }
+    facts.push(copyable_as(
+        "Moved",
+        format!("{} · {}", ago(age), date(q.time)),
+        date(q.time),
+    ));
+    if !q.signature.is_empty() {
+        facts.push(copyable("Signature", q.signature.clone()));
+    }
+    facts.push(copyable_as(
+        "Size",
+        super::text::bytes(q.size),
+        q.size.to_string(),
+    ));
+    if let Some(h) = &q.sha256 {
+        facts.push(copyable("SHA-256", h.clone()));
+    }
+    let mut actions = Vec::new();
+    actions.push(Act {
+        label: "Put it back…".into(),
+        key: "p",
+        tone: Tone::Plain,
+        cmd: Cmd::PutBack(q.id.clone()),
+    });
+    actions.push(Act {
+        label: "Delete for good…".into(),
+        key: "Delete",
+        tone: Tone::Plain,
+        cmd: Cmd::DeleteForGood(q.id.clone()),
+    });
+    actions.push(explain(Subject::Quarantined { id: q.id.clone() }));
+    Some(Detail {
+        kind: "In quarantine".into(),
+        tone: Tone::Muted,
+        title: name,
+        text: match q.signature.as_str() {
+            "" => "Foil moved this file here, where it cannot run.".into(),
+            sig => format!(
+                "Foil moved this file here, where it cannot run, because the scanner flagged it as {sig}."
+            ),
+        },
+        note: q.blocked.clone(),
+        facts,
+        actions,
+        ..Default::default()
+    })
+}
+
+/// A moment as a local date and time: "12 Dec 2026, 14:05".
+fn date(secs: u64) -> String {
+    glib::DateTime::from_unix_local(secs as i64)
+        .and_then(|t| t.format("%-d %b %Y, %H:%M"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "unknown".into())
 }
 
 /// A block as the firewall names it, for the clipboard: "203.0.113.7" or
@@ -1342,9 +1543,14 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
     match unread.as_slice() {
         [] => {}
         [one] => facts.push(copyable("Could not be read", one.to_string())),
-        many => facts.push(fact(
+        // Every path is copied, one per line.
+        many => facts.push(copyable_as(
             "Could not be read",
             format!("{} files, e.g. {}", many.len(), file_name(many[0])),
+            many.iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
         )),
     }
     let mut sections = Vec::new();
@@ -1473,6 +1679,7 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
         Target::Address(a) => address_page(m, a)?,
         Target::Port(key) => port_page(m, key)?,
         Target::Folder(path) => folder_page(m, path, last_scan)?,
+        Target::Quarantined(id) => quarantine_page(m, id)?,
         Target::Scan(at) => {
             let s = &m.timeline.scans[super::timeline::scan_at(m, *at)?];
             let bad = s.threats > 0;
@@ -1568,8 +1775,8 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     None => "Not updated".into(),
                 },
                 text: match &m.scanner {
-                    Some(s) => format!(
-                        "{s} checks files against these signatures. Foil saw {} in the last 24 hours.",
+                    Some(_) => format!(
+                        "The virus scanner checks files against these signatures. Foil saw {} in the last 24 hours.",
                         plural(n, "update", "updates")
                     ),
                     None => "No virus scanner is installed, so nothing uses them.".into(),
@@ -1577,7 +1784,9 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                 facts: vec![
                     fact(
                         "Scanner",
-                        m.scanner.clone().unwrap_or_else(|| "none".into()),
+                        m.scanner
+                            .as_deref()
+                            .map_or("none", super::text::scanner_name),
                     ),
                     fact("Updates in 24 hours", n.to_string()),
                 ],
@@ -1783,6 +1992,9 @@ pub struct Inspector {
     legend: RefCell<Option<gtk::Widget>>,
     /// Who answers a question now.
     asker: RefCell<Asker>,
+    /// The search field, above the pages; shown while searching.
+    pub search: gtk::SearchEntry,
+    search_bar: gtk::Box,
 }
 
 /// One page as shown: header, scrolling middle (content, then the second opinion), footer.
@@ -1809,6 +2021,8 @@ struct View {
 fn page_id(p: &Page) -> String {
     match p {
         Page::Overview(_) => "overview".into(),
+        // One search page, whatever was typed: it updates in place.
+        Page::Detail(d) if d.kind == SEARCH_KIND => SEARCH_KIND.into(),
         Page::Detail(d) => format!("{}\u{1}{}\u{1}{}", d.kind, d.title, d.step.is_some()),
     }
 }
@@ -1985,7 +2199,21 @@ impl Inspector {
         root.add_css_class("foil-inspector");
         root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
         root.set_propagate_natural_width(false);
-        root.set_child(Some(&stack));
+        // The search field sits above the pages, so typing never rebuilds
+        // it; the pages under it change as it filters.
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Places, addresses, ports, folders, files"));
+        search.add_css_class("foil-field");
+        search.set_hexpand(true);
+        search.update_property(&[gtk::accessible::Property::Label("Search")]);
+        let search_bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        search_bar.add_css_class("foil-insp-search");
+        search_bar.append(&search);
+        search_bar.set_visible(false);
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        col.append(&search_bar);
+        col.append(&stack);
+        root.set_child(Some(&col));
         root.set_vexpand(true);
         Inspector {
             root,
@@ -1998,6 +2226,16 @@ impl Inspector {
             flow: Cell::new(false),
             legend: RefCell::new(None),
             asker: RefCell::new(Asker::default()),
+            search,
+            search_bar,
+        }
+    }
+
+    /// Show or hide the search field.
+    pub fn set_searching(&self, on: bool) {
+        self.search_bar.set_visible(on);
+        if !on && !self.search.text().is_empty() {
+            self.search.set_text("");
         }
     }
 
@@ -2704,11 +2942,17 @@ impl Inspector {
                 },
             ));
             if !o.scan_notes.is_empty() {
-                let notes = para(&o.scan_notes.join(" "), &["foil-muted", "foil-small"]);
+                // One line per kind of note, so each reads on its own.
+                let notes = gtk::Box::new(gtk::Orientation::Vertical, 4);
                 notes.set_margin_start(12);
                 notes.set_margin_end(12);
                 notes.set_margin_top(6);
                 notes.set_margin_bottom(6);
+                for n in &o.scan_notes {
+                    let l = para(n, &["foil-muted", "foil-small"]);
+                    selectable(&l);
+                    notes.append(&l);
+                }
                 rows.append(&notes);
             }
             if !o.scanning {
@@ -2727,6 +2971,34 @@ impl Inspector {
             }
         }
         page.append(&rows);
+        if !o.quarantine.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            rows.append(&self.fold(
+                app,
+                &format!("Quarantine ({})", o.quarantine.len()),
+                o.quarantine_open,
+                "Files Foil moved where they cannot run. Each can be put back or deleted.",
+                Cmd::ToggleQuarantine,
+            ));
+            if o.quarantine_open {
+                for r in &o.quarantine {
+                    let w = self.item_row(app, r, focus);
+                    rows_out.push((r.target.clone(), w.clone()));
+                    rows.append(&w);
+                }
+                rows.append(&self.act_row(
+                    app,
+                    &Act {
+                        label: "Delete all…".into(),
+                        key: "",
+                        tone: Tone::Plain,
+                        cmd: Cmd::DeleteAllQuarantined,
+                    },
+                ));
+            }
+            page.append(&rows);
+        }
         if !o.places.is_empty() {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
             rows.add_css_class("foil-rows");
@@ -2787,11 +3059,19 @@ impl Inspector {
     }
 
     fn detail_page(&self, app: &App, v: &View, d: &Detail, focus: Option<&Target>) {
+        // The search page's head is the search field above it.
+        let search = d.kind == SEARCH_KIND;
+        v.header.set_visible(!search);
+        if search {
+            v.body.add_css_class("foil-search-results");
+        }
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let back = button(
             &match (&d.step, &d.parent) {
                 (Some(_), _) => "← stop review".to_string(),
                 (None, Some((name, _))) => format!("← {name}"),
+                // Opened from search: back to what was found.
+                (None, None) if app.searching() => "← search".to_string(),
                 (None, None) => "← overview".to_string(),
             },
             Some("Esc"),
@@ -2829,7 +3109,10 @@ impl Inspector {
         v.header.append(&head);
 
         let page = &v.body;
-        let text = para(&d.text, &["foil-strong"]);
+        let text = para(
+            &d.text,
+            &[if search { "foil-muted" } else { "foil-strong" }],
+        );
         selectable(&text);
         page.append(&text);
         if let Some(n) = &d.note {
@@ -3462,9 +3745,191 @@ mod asker_tests {
                 expected: true,
                 folders: true,
                 places: true,
+                quarantine: true,
             },
         );
         let words = format!("{o:?}");
         assert!(!words.contains("Claude"), "{words}");
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    fn demo() -> Model {
+        super::super::demo::model("1")
+    }
+
+    #[test]
+    fn the_overview_folds_the_quarantine_and_hides_it_when_empty() {
+        let m = demo();
+        let o = overview(&m, Folds::default());
+        assert_eq!(o.quarantine.len(), 2);
+        assert!(!o.quarantine_open);
+        assert_eq!(o.quarantine[0].label, "old-invoice.pdf.exe");
+        assert_eq!(o.quarantine[0].sub, "Eicar-Test · moved 3 days ago");
+        assert_eq!(
+            o.quarantine[0].target,
+            Target::Quarantined(m.quarantine[0].id.clone())
+        );
+        let open = Folds {
+            quarantine: true,
+            ..Default::default()
+        };
+        assert!(overview(&m, open).quarantine_open);
+        let first = super::super::demo::model("first");
+        assert!(overview(&first, open).quarantine.is_empty());
+    }
+
+    #[test]
+    fn a_quarantined_file_shows_where_it_was_when_what_and_its_hash_all_copyable() {
+        let m = demo();
+        let q = &m.quarantine[0];
+        let d = detail(&m, &Target::Quarantined(q.id.clone())).unwrap();
+        assert_eq!(d.kind, "In quarantine");
+        assert_eq!(d.title, "old-invoice.pdf.exe");
+        assert!(d.text.contains("flagged it as Eicar-Test"), "{}", d.text);
+        let keys: Vec<&str> = d.facts.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "File name",
+                "Was in",
+                "Moved",
+                "Signature",
+                "Size",
+                "SHA-256"
+            ]
+        );
+        assert!(d.facts.iter().all(|f| f.copy.is_some()), "{:?}", d.facts);
+        assert_eq!(d.facts[1].copy.as_deref(), Some("/home/demo/Downloads"));
+        assert!(d.facts[2].value.starts_with("3 days ago · "));
+        assert_eq!(d.facts[4].copy.as_deref(), Some("68"));
+        assert_eq!(d.main_copy().as_deref(), Some("old-invoice.pdf.exe"));
+        let cmds: Vec<&Cmd> = d.actions.iter().map(|a| &a.cmd).collect();
+        assert_eq!(
+            cmds,
+            [
+                &Cmd::PutBack(q.id.clone()),
+                &Cmd::DeleteForGood(q.id.clone()),
+                &Cmd::Do(Action::Explain(Subject::Quarantined { id: q.id.clone() })),
+            ]
+        );
+        assert_eq!(
+            subject_of(&d),
+            Some(Subject::Quarantined { id: q.id.clone() })
+        );
+        // Nothing runs from the page itself: both ask first.
+        assert!(d.actions[0].label.ends_with('…') && d.actions[1].label.ends_with('…'));
+        assert!(detail(&m, &Target::Quarantined("nope".into())).is_none());
+    }
+
+    #[test]
+    fn putting_back_says_where_it_goes_and_that_it_will_be_flagged_again() {
+        let m = demo();
+        let q = &m.quarantine[0];
+        let d = confirmation(&Asked {
+            act: Ask::Restore { id: q.id.clone() },
+            confirm: restore_confirm(q),
+            busy: false,
+        });
+        assert_eq!(d.title, "Put old-invoice.pdf.exe back?");
+        assert!(
+            d.text.contains("back to /home/demo/Downloads"),
+            "{}",
+            d.text
+        );
+        assert!(d.text.contains("flagged it as Eicar-Test"), "{}", d.text);
+        assert!(d.text.contains("threat again"), "{}", d.text);
+        assert_eq!(d.kind, "Before Foil changes anything");
+        let cmds: Vec<&Cmd> = d.actions.iter().map(|a| &a.cmd).collect();
+        assert_eq!(cmds, [&Cmd::Confirm, &Cmd::Cancel]);
+        assert_eq!(d.actions[0].label, "Put it back");
+    }
+
+    #[test]
+    fn a_file_in_the_way_is_refused_in_a_plain_sentence() {
+        let m = demo();
+        let q = m.quarantine.iter().find(|q| q.blocked.is_some()).unwrap();
+        let d = detail(&m, &Target::Quarantined(q.id.clone())).unwrap();
+        assert!(
+            d.note
+                .as_deref()
+                .unwrap()
+                .starts_with("There is already a file")
+        );
+        let d = confirmation(&Asked {
+            act: Ask::Restore { id: q.id.clone() },
+            confirm: restore_confirm(q),
+            busy: false,
+        });
+        assert_eq!(d.title, "Foil will not do this");
+        assert!(
+            d.text.starts_with("There is already a file at"),
+            "{}",
+            d.text
+        );
+        assert!(
+            d.text
+                .ends_with("Move or rename that file first if you want this one back.")
+        );
+        assert_eq!(
+            d.actions.iter().map(|a| &a.cmd).collect::<Vec<_>>(),
+            [&Cmd::Cancel]
+        );
+    }
+
+    #[test]
+    fn deleting_for_good_is_marked_as_not_undoable_like_stopping_a_program() {
+        let m = demo();
+        let d = confirmation(&Asked {
+            act: Ask::Delete {
+                id: m.quarantine[0].id.clone(),
+            },
+            confirm: Ok(delete_confirm(&m.quarantine[0])),
+            busy: false,
+        });
+        assert_eq!((d.kind.as_str(), d.tone), ("Cannot be undone", Tone::Bad));
+        assert_eq!(d.title, "Delete old-invoice.pdf.exe for good?");
+        assert_eq!(
+            (d.actions[0].label.as_str(), d.actions[0].tone),
+            ("Delete for good", Tone::Bad)
+        );
+        let d = confirmation(&Asked {
+            act: Ask::DeleteAll,
+            confirm: Ok(delete_all_confirm(2)),
+            busy: false,
+        });
+        assert_eq!(d.title, "Delete all 2 files in quarantine for good?");
+        assert_eq!(d.kind, "Cannot be undone");
+        assert_eq!(
+            delete_all_confirm(1).question,
+            "Delete the file in quarantine for good?"
+        );
+    }
+
+    #[test]
+    fn a_file_from_an_older_foil_is_named_by_its_quarantine_name() {
+        let q = Quarantined {
+            id: "1700000000-3-setup.exe".into(),
+            original: String::new(),
+            signature: String::new(),
+            sha256: None,
+            size: 1,
+            time: 1_700_000_000,
+            blocked: Some("Foil does not know where this file came from.".into()),
+        };
+        assert_eq!(q.name(), "setup.exe");
+        let q = Quarantined {
+            id: "1700000000-my-file.exe".into(),
+            ..q
+        };
+        assert_eq!(q.name(), "my-file.exe");
+        let mut m = demo();
+        m.quarantine = vec![q.clone()];
+        let d = detail(&m, &Target::Quarantined(q.id.clone())).unwrap();
+        assert!(d.facts.contains(&fact("Was in", "not known")));
+        assert!(!d.facts.iter().any(|f| f.key == "Signature"));
     }
 }

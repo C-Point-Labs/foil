@@ -647,6 +647,8 @@ window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
 .foil-panel.rule-top { border-top: 1px solid @foil_hair; }
 .foil-inspector, .foil-inspector > viewport { background: none; }
 .foil-insp-head { padding: 16px 20px 10px 20px; }
+.foil-insp-search { padding: 16px 20px 6px 20px; }
+.foil-search-results { padding-top: 6px; }
 .foil-insp-body { padding: 4px 20px 16px 20px; }
 .foil-insp-foot { padding: 8px 20px 14px 20px; border-top: 1px solid @foil_hair; }
 .foil-insp-foot > .foil-rows { border-top: none; }

@@ -143,6 +143,9 @@ pub struct Settings {
     /// The model name to ask at `endpoint_url`.
     pub endpoint_model: String,
     pub answer_language: Language,
+    /// Tell the desktop when a scan ends or finds something while the
+    /// window is not in front.
+    pub notifications: bool,
     /// Keys from a newer Foil, kept as they are.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
@@ -160,6 +163,7 @@ impl Default for Settings {
             endpoint_url: String::new(),
             endpoint_model: String::new(),
             answer_language: Language::Auto,
+            notifications: true,
             unknown: serde_json::Map::new(),
         }
     }
@@ -178,6 +182,7 @@ pub enum Setting {
     EndpointUrl(String),
     EndpointModel(String),
     AnswerLanguage(Language),
+    Notifications(bool),
 }
 
 impl Settings {
@@ -218,6 +223,7 @@ impl Settings {
                 self.endpoint_model = m.to_string();
             }
             Setting::AnswerLanguage(l) => self.answer_language = l,
+            Setting::Notifications(b) => self.notifications = b,
         }
         Ok(())
     }
@@ -482,6 +488,27 @@ mod tests {
         );
         std::fs::write(&p, "[1, 2]").unwrap();
         assert!(Settings::load(&p).1.is_some());
+    }
+
+    #[test]
+    fn notifications_are_on_unless_turned_off_and_survive_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        // A file from before the setting existed: on.
+        std::fs::write(&p, r#"{"refresh_secs": 5}"#).unwrap();
+        assert!(Settings::load(&p).0.notifications);
+        let mut s = Settings::default();
+        assert!(s.notifications);
+        s.set(Setting::Notifications(false)).unwrap();
+        s.save(&p).unwrap();
+        let (back, _) = Settings::load(&p);
+        assert!(!back.notifications);
+        assert_eq!(back.changed(), vec!["notifications: false".to_string()]);
+        // A wrong type falls back to on, alone.
+        std::fs::write(&p, r#"{"notifications": "yes", "refresh_secs": 5}"#).unwrap();
+        let (s, _) = Settings::load(&p);
+        assert!(s.notifications);
+        assert_eq!(s.refresh_secs, 5);
     }
 
     #[test]

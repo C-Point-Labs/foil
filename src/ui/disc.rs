@@ -428,11 +428,13 @@ impl Painter for Disc {
         let word = if threats == 1 { "threat" } else { "threats" };
         let (big, options): (String, Vec<(String, String)>) = match &m.scan {
             ScanState::Running { .. } => running_centre(app, &m),
+            // Before the first scan: an invitation, not a zero.
             ScanState::Never => (
-                "–".into(),
+                String::new(),
                 vec![
-                    ("not scanned".into(), "press Space".into()),
-                    ("not scanned".into(), String::new()),
+                    ("No scan yet".into(), "press Space to scan".into()),
+                    ("No scan yet".into(), "press Space".into()),
+                    ("No scan yet".into(), String::new()),
                 ],
             ),
             _ if uncounted && threats == 0 => (

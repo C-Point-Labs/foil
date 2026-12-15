@@ -14,7 +14,9 @@ mod globe;
 mod glyph;
 mod inspector;
 mod labels;
+mod notify;
 mod prefs;
+mod search;
 use glyph::Glyph;
 mod text;
 mod timeline;
@@ -57,6 +59,8 @@ pub enum Target {
     Signatures,
     /// One remote address of a place, by address.
     Address(String),
+    /// A file in quarantine, by its id.
+    Quarantined(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +120,10 @@ pub struct App {
     folders_open: Cell<bool>,
     /// The overview's "Places (n)" list is open.
     places_open: Cell<bool>,
+    /// The overview's "Quarantine (n)" list is open.
+    quarantine_open: Cell<bool>,
+    /// What is typed in the side panel's search field, while it is open.
+    search: RefCell<Option<String>>,
     /// A model is being read off the main thread; another is wanted after it.
     reloading: Cell<bool>,
     reload_again: Cell<bool>,
@@ -126,6 +134,9 @@ pub struct App {
     layout_key: RefCell<String>,
     /// A scan was running at the last model: its end gets a notice.
     scan_was_running: Cell<bool>,
+    /// The open threats last seen, to tell a new one (`notify::new_threats`);
+    /// `None` until the first model is in.
+    known_threats: RefCell<Option<Vec<String>>>,
     /// The user stopped the scan (its end says so, not "finished").
     scan_stopped: Cell<bool>,
     /// The scan action failed with this sentence.
@@ -179,6 +190,8 @@ struct Widgets {
     scan_where: gtk::Label,
     /// Beside it, while the slow scanner does the work.
     scan_slow: gtk::Label,
+    /// Beside it, while files are left out ("3 skipped").
+    scan_skipped: gtk::Label,
     drawer: gtk::Revealer,
     drawer_box: gtk::Box,
     /// The attention list as part of the page, when everything is stacked.
@@ -215,14 +228,16 @@ struct Widgets {
     tools: gtk::Box,
 }
 
+/// A test window (offscreen, or the smoke run): it must not hand itself to
+/// a Foil the owner has open, nor notify on their desktop.
+fn standalone() -> bool {
+    std::env::var_os("FOIL_SMOKE_MS").is_some() || std::env::var_os("FOIL_STANDALONE").is_some()
+}
+
 pub fn run() -> glib::ExitCode {
-    // A test window (offscreen, or the smoke run) must not hand itself to a
-    // Foil the owner has open.
-    let standalone = std::env::var_os("FOIL_SMOKE_MS").is_some()
-        || std::env::var_os("FOIL_STANDALONE").is_some();
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(if standalone {
+        .flags(if standalone() {
             gio::ApplicationFlags::NON_UNIQUE
         } else {
             gio::ApplicationFlags::empty()
@@ -234,6 +249,7 @@ pub fn run() -> glib::ExitCode {
             return;
         }
         let app = build(gapp);
+        notifications(gapp, &app);
         let w = app.w.borrow().as_ref().map(|w| w.window.clone());
         if let Some(window) = w {
             let keep = RefCell::new(Some(app.clone()));
@@ -246,6 +262,50 @@ pub fn run() -> glib::ExitCode {
         }
     });
     app.run_with_args::<&str>(&[])
+}
+
+/// What Foil is, in one line, for the About dialog.
+const ABOUT: &str = "Security at a glance: a virus scan of your folders, who your computer talks to, and what is open to the network.";
+
+/// The data and programs Foil builds on, with their terms, for the About
+/// dialog. DB-IP's licence requires the attribution.
+const ABOUT_CREDITS: [(&str, &str); 3] = [
+    (
+        "Locations: DB-IP",
+        "Places on the globe come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
+    ),
+    (
+        "Coastlines: Natural Earth",
+        "The globe's land comes from Natural Earth's 1:110m land, in the public domain. <a href=\"https://www.naturalearthdata.com\">naturalearthdata.com</a>",
+    ),
+    (
+        "Virus scanner: ClamAV",
+        "Foil scans with ClamAV, an open source scanner installed on its own, under the GNU General Public License, version 2. <a href=\"https://www.clamav.net\">clamav.net</a>",
+    ),
+];
+
+/// What a notification does when clicked (`app.show`, with the page as a
+/// target string), and its withdrawal once the window is in front again.
+fn notifications(gapp: &adw::Application, app: &Rc<App>) {
+    glib::set_application_name("Foil");
+    let show = gio::SimpleAction::new("show", Some(glib::VariantTy::STRING));
+    let weak = Rc::downgrade(app);
+    show.connect_activate(move |_, v| {
+        if let Some(app) = weak.upgrade() {
+            let uri = v.and_then(|v| v.get::<String>()).unwrap_or_default();
+            app.show_from_notification(&uri);
+        }
+    });
+    gapp.add_action(&show);
+    let Some(window) = app.w.borrow().as_ref().map(|w| w.window.clone()) else {
+        return;
+    };
+    let g = gapp.clone();
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() {
+            g.withdraw_notification(notify::ID);
+        }
+    });
 }
 
 /// Motion follows `gtk-enable-animations`; `FOIL_STILL=1` turns it off too
@@ -1029,6 +1089,7 @@ impl App {
         if let Some(next) = next {
             self.sel.replace(next);
         }
+        self.new_threats();
         self.scan_ended();
         // How many labels there are decides how tall the drawings are:
         // measure again only when that changed.
@@ -1057,7 +1118,8 @@ impl App {
         }
         // Added folders have now been looked at.
         self.unscanned.borrow_mut().clear();
-        let text = if self.scan_stopped.replace(false) {
+        let stopped = self.scan_stopped.replace(false);
+        let text = if stopped {
             "Scan stopped. What was checked so far stays checked.".to_string()
         } else if let Some(e) = self.scan_error.borrow().clone() {
             format!("The scan did not finish: {e}")
@@ -1067,6 +1129,107 @@ impl App {
         let bad = self.scan_error.borrow().is_some()
             || !disc::open_threats(&self.model.borrow()).is_empty();
         self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
+        // A scan stopped on purpose needs no word on the desktop.
+        if !stopped {
+            let note = match self.scan_error.borrow().clone() {
+                Some(e) => notify::scan_failed(&e),
+                None => notify::scan_finished(&self.model.borrow()),
+            };
+            self.notify(note);
+        }
+    }
+
+    /// A threat found during a scan, while the window is not in front: say
+    /// so on the desktop at once rather than when the scan ends.
+    fn new_threats(&self) {
+        let m = self.model.borrow();
+        let now = notify::threat_paths(&m);
+        let before = self.known_threats.replace(Some(now));
+        let running = matches!(m.scan, ScanState::Running { .. });
+        if let Some(before) = before
+            && running
+            && let Some(note) = notify::new_threats(&before, &m)
+        {
+            drop(m);
+            self.notify(note);
+        }
+    }
+
+    /// The person is looking at Foil: its window is in front and drawn.
+    fn looking(&self) -> bool {
+        self.w.borrow().as_ref().is_some_and(|w| {
+            w.window.is_active() && w.window.is_visible() && !w.window.is_suspended()
+        })
+    }
+
+    /// Tell the desktop, when the settings allow it and the person is not
+    /// looking at the window already. Never from the demo or a test window:
+    /// those must not reach the desktop of the person running them.
+    fn notify(&self, note: notify::Note) {
+        let enabled = self.model.borrow().settings.notifications;
+        if self.demo || standalone() || !notify::should_notify(enabled, self.looking()) {
+            return;
+        }
+        let Some(gapp) = self
+            .w
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.window.application())
+        else {
+            return;
+        };
+        let n = gio::Notification::new(&note.title);
+        n.set_body(Some(&note.body));
+        n.set_icon(&gio::ThemedIcon::new(APP_ID));
+        n.set_priority(if note.urgent {
+            gio::NotificationPriority::High
+        } else {
+            gio::NotificationPriority::Normal
+        });
+        let uri = note.target.as_ref().map(target_uri).unwrap_or_default();
+        n.set_default_action_and_target_value("app.show", Some(&uri.to_variant()));
+        gapp.send_notification(Some(notify::ID), &n);
+    }
+
+    /// The About dialog: name, version, what Foil is, and the data and
+    /// programs it builds on, with their terms. No issue link: Foil's
+    /// repository is not public.
+    pub fn about(&self) {
+        let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
+            return;
+        };
+        let d = adw::AboutDialog::new();
+        d.set_application_name("Foil");
+        d.set_application_icon(APP_ID);
+        d.set_version(env!("CARGO_PKG_VERSION"));
+        d.set_developer_name("C-Point Labs");
+        d.set_comments(ABOUT);
+        for (title, text) in ABOUT_CREDITS {
+            d.add_legal_section(title, None, gtk::License::Custom, Some(text));
+        }
+        d.add_link("DB-IP", "https://db-ip.com");
+        d.add_link("Natural Earth", "https://www.naturalearthdata.com");
+        d.add_link("ClamAV", "https://www.clamav.net");
+        d.present(Some(&window));
+    }
+
+    /// A notification was clicked: the window in front, on its page.
+    fn show_from_notification(&self, uri: &str) {
+        let target = (!uri.is_empty())
+            .then(|| parse_target(uri, &self.model.borrow()))
+            .flatten();
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.window.present();
+        }
+        self.asked.replace(None);
+        self.triage.replace(None);
+        match target {
+            Some(t) => {
+                self.picked_at.set(now_us());
+                self.select(Some(t));
+            }
+            None => self.open_overview(),
+        }
     }
 
     /// Re-read the live model off the main thread. One read at a time; a
@@ -1220,8 +1383,101 @@ impl App {
                 }
                 Page::Detail(d)
             }
-            None => Page::Overview(inspector::overview(&m, self.folds())),
+            None => match self.search.borrow().as_deref() {
+                Some(q) => Page::Detail(inspector::search_page(&m, q)),
+                None => Page::Overview(self.overview(&m)),
+            },
         }
+    }
+
+    /// The search field is open.
+    pub fn searching(&self) -> bool {
+        self.search.borrow().is_some()
+    }
+
+    /// `/` or Ctrl+F: open the search field in the side panel, or go back
+    /// to it from a page opened from it, with what was typed selected.
+    fn open_search(&self) {
+        if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        self.asked.replace(None);
+        self.triage.replace(None);
+        if self.search.borrow().is_none() {
+            self.search.replace(Some(String::new()));
+        }
+        self.drawer.set(true);
+        self.focus.replace(None);
+        self.in_panel.set(false);
+        self.select(None);
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.inspector.set_searching(true);
+            w.inspector.search.grab_focus();
+        }
+        self.render();
+    }
+
+    /// Close the search: the field empties and the overview is back.
+    fn close_search(&self) {
+        self.search.replace(None);
+        let window = self.w.borrow().as_ref().map(|w| {
+            w.inspector.set_searching(false);
+            w.window.clone()
+        });
+        if let Some(win) = window {
+            gtk::prelude::GtkWindowExt::set_focus(&win, None::<&gtk::Widget>);
+        }
+        self.drawer.set(false);
+        self.select(None);
+        self.render();
+    }
+
+    /// What was typed changed: filter again.
+    fn search_changed(&self, text: String) {
+        if self.search.borrow().is_none() {
+            return;
+        }
+        self.search.replace(Some(text));
+        self.focus.replace(None);
+        if self.sel.borrow().is_some() {
+            self.select(None);
+        } else {
+            self.render();
+        }
+    }
+
+    /// Enter in the field: open the first thing found.
+    fn search_open_first(&self) {
+        let first = {
+            let q = self.search.borrow();
+            let Some(q) = q.as_deref() else { return };
+            search::find(&self.model.borrow(), q)
+                .into_iter()
+                .next()
+                .map(|r| r.target)
+        };
+        if let Some(t) = first {
+            self.picked_at.set(now_us());
+            self.select(Some(t));
+        }
+    }
+
+    /// Down from the field: into the rows found, as Tab would.
+    fn search_into_rows(&self) {
+        let w = self.w.borrow();
+        let Some(w) = w.as_ref() else { return };
+        if w.inspector.root.child_focus(gtk::DirectionType::TabForward) {
+            w.window.set_focus_visible(true);
+            self.in_panel.set(true);
+        }
+    }
+
+    /// The overview as the side panel shows it: with the folds as they
+    /// are, and before the first scan, an invitation to make it.
+    fn overview(&self, m: &Model) -> inspector::Overview {
+        let mut o = inspector::overview(m, self.folds());
+        inspector::invite_first_scan(m, &mut o);
+        o
     }
 
     /// The overview's folds as they are now.
@@ -1230,6 +1486,7 @@ impl App {
             expected: self.expected_open.get(),
             folders: self.folders_open.get(),
             places: self.places_open.get(),
+            quarantine: self.quarantine_open.get(),
         }
     }
 
@@ -1303,6 +1560,14 @@ impl App {
                 self.folders_open.set(!self.folders_open.get());
                 self.render();
             }
+            Cmd::ToggleQuarantine => {
+                self.quarantine_open.set(!self.quarantine_open.get());
+                self.render();
+            }
+            Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),
+            Cmd::Restore(id) => self.restore(id),
+            Cmd::DeleteForGood(id) => self.ask_own(inspector::Ask::Delete { id }),
+            Cmd::DeleteAllQuarantined => self.ask_own(inspector::Ask::DeleteAll),
             Cmd::PickFolder => self.pick_folder(),
             Cmd::AddFolder(p) => self.add_folder(p),
             Cmd::RemoveFolder(p) => self.remove_folder(p),
@@ -1362,10 +1627,22 @@ impl App {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
             return;
         }
-        let confirm = match &act {
-            inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
-            inspector::Ask::Quit => Ok(inspector::quit_confirm()),
-            inspector::Ask::Protect(_) => return,
+        let confirm = {
+            let m = self.model.borrow();
+            let held = |id: &str| m.quarantine.iter().find(|q| q.id == id).cloned();
+            let gone = || "That file is no longer in the quarantine.".to_string();
+            match &act {
+                inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
+                inspector::Ask::Quit => Ok(inspector::quit_confirm()),
+                inspector::Ask::Restore { id } => {
+                    held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
+                }
+                inspector::Ask::Delete { id } => {
+                    held(id).map_or_else(|| Err(gone()), |q| Ok(inspector::delete_confirm(&q)))
+                }
+                inspector::Ask::DeleteAll => Ok(inspector::delete_all_confirm(m.quarantine.len())),
+                inspector::Ask::Protect(_) => return,
+            }
         };
         self.notice.replace(None);
         self.asked.replace(Some(inspector::Asked {
@@ -1413,6 +1690,18 @@ impl App {
                 }
                 return;
             }
+            inspector::Ask::Restore { id } => {
+                self.restore(id);
+                return;
+            }
+            inspector::Ask::Delete { id } => {
+                self.delete_quarantined(Some(id));
+                return;
+            }
+            inspector::Ask::DeleteAll => {
+                self.delete_quarantined(None);
+                return;
+            }
             inspector::Ask::Quarantine { path } => {
                 let reviewing = self
                     .triage
@@ -1428,19 +1717,17 @@ impl App {
                     Some(Box::new(move |app: &App, r| {
                         app.asked.replace(None);
                         match r {
-                            // The notice has room for an Undo once Foil can
-                            // put a file back (`Cmd::Restore`, next round).
-                            Ok(_) => {
+                            // Undo puts it back at once.
+                            Ok(id) => {
                                 if reviewing {
                                     app.decide(Decision::Quarantined(path.clone()));
                                 }
                                 app.tell(
                                     format!(
-                                        "Moved {name} to quarantine, {}. It can be put back from there.",
-                                        inspector::quarantine_dir()
+                                        "Moved {name} to quarantine, where it cannot run. It is listed under Quarantine in the overview."
                                     ),
                                     Tone::Plain,
-                                    None,
+                                    id.map(Cmd::Restore),
                                 );
                             }
                             Err(e) => app.tell(e, Tone::Warn, None),
@@ -1463,6 +1750,91 @@ impl App {
                 }
             })),
         );
+    }
+
+    /// Put a quarantined file back where it was, and say so; a refusal is
+    /// shown in the warning tone.
+    fn restore(&self, id: String) {
+        let name = self
+            .model
+            .borrow()
+            .quarantine
+            .iter()
+            .find(|q| q.id == id)
+            .map_or("the file".to_string(), |q| text::quote(q.name()));
+        self.act_then(
+            Action::Restore { id },
+            Some(Box::new(move |app: &App, r| {
+                app.asked.replace(None);
+                match r {
+                    Ok(back) => {
+                        let place = back
+                            .as_deref()
+                            .and_then(|p| p.rsplit_once('/'))
+                            .map_or(String::new(), |(d, _)| {
+                                format!(" in {}", text::home_short(d))
+                            });
+                        app.leave_quarantined();
+                        app.tell(
+                            format!("Put {name} back{place}. Foil shows it as a threat again."),
+                            Tone::Warn,
+                            None,
+                        );
+                    }
+                    Err(e) => app.tell(e, Tone::Warn, None),
+                }
+            })),
+        );
+    }
+
+    /// Delete one quarantined file for good, or every one (`None`).
+    fn delete_quarantined(&self, id: Option<String>) {
+        let (action, done) = {
+            let m = self.model.borrow();
+            match id {
+                Some(id) => {
+                    let name = m
+                        .quarantine
+                        .iter()
+                        .find(|q| q.id == id)
+                        .map_or("the file".to_string(), |q| text::quote(q.name()));
+                    (
+                        Action::DeleteQuarantined { id },
+                        format!("Deleted {name} for good."),
+                    )
+                }
+                None => (
+                    Action::DeleteAllQuarantined,
+                    format!(
+                        "Deleted {} in quarantine for good.",
+                        match m.quarantine.len() {
+                            1 => "the file".to_string(),
+                            n => format!("all {n} files"),
+                        }
+                    ),
+                ),
+            }
+        };
+        self.act_then(
+            action,
+            Some(Box::new(move |app: &App, r| {
+                app.asked.replace(None);
+                match r {
+                    Ok(_) => {
+                        app.leave_quarantined();
+                        app.tell(done, Tone::Plain, None);
+                    }
+                    Err(e) => app.tell(e, Tone::Warn, None),
+                }
+            })),
+        );
+    }
+
+    /// The page of a file that left the quarantine goes with it.
+    fn leave_quarantined(&self) {
+        if matches!(self.sel.borrow().as_ref(), Some(Target::Quarantined(_))) {
+            self.sel.replace(None);
+        }
     }
 
     /// Start walking through everything that needs attention.
@@ -1518,6 +1890,11 @@ impl App {
         }
         if self.asked.replace(None).is_some() {
             self.render();
+            return;
+        }
+        // The search page goes back to the overview.
+        if self.sel.borrow().is_none() && self.triage.borrow().is_none() && self.searching() {
+            self.close_search();
             return;
         }
         // An address goes back to its place.
@@ -1821,6 +2198,11 @@ impl App {
         }
         w.scan_slow
             .set_visible(running && m.scan_progress.scanner == crate::model::ScannerKind::Fallback);
+        let skipped = text::scan_skipped(&m);
+        w.scan_skipped.set_visible(!skipped.is_empty());
+        if w.scan_skipped.label() != skipped {
+            w.scan_skipped.set_label(&skipped);
+        }
 
         w.net_summary.set_label(&text::net_summary(&m));
         w.files_summary.set_label(&text::files_summary(&m));
@@ -1911,7 +2293,7 @@ impl App {
         let stacked = w.mode.get().is_some_and(|m| m.stacked());
         if stacked {
             let m = self.model.borrow();
-            let ov = Page::Overview(inspector::overview(&m, self.folds()));
+            let ov = Page::Overview(self.overview(&m));
             let on_overview = matches!(page_now, Page::Overview(_));
             let extra = Extra {
                 opinion: self.opinion_for(&m, &Subject::Overview),
@@ -2304,12 +2686,15 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         notice: RefCell::new(None),
         folders_open: Cell::new(false),
         places_open: Cell::new(false),
+        quarantine_open: Cell::new(false),
+        search: RefCell::new(None),
         reloading: Cell::new(false),
         reload_again: Cell::new(false),
         reload_seq: Cell::new(0),
         applied_seq: Cell::new(0),
         layout_key: RefCell::new(String::new()),
         scan_was_running: Cell::new(false),
+        known_threats: RefCell::new(None),
         scan_stopped: Cell::new(false),
         scan_error: RefCell::new(None),
         look: RefCell::new((None, None)),
@@ -2571,12 +2956,18 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_where.set_hexpand(true);
     scan_where.set_xalign(0.0);
     scan_where.set_single_line_mode(true);
-    let scan_slow = label("slow scanner", &["foil-muted", "foil-small"]);
+    let scan_slow = label("slower scanner", &["foil-muted", "foil-small"]);
     scan_slow.set_tooltip_text(Some(
-        "The ClamAV service is not running, so Foil scans with clamscan, which loads every signature first and checks files more slowly.",
+        "The fast scanner is not running, so Foil uses the slower one, which loads every virus signature first and checks files more slowly.",
     ));
     scan_slow.set_visible(false);
     where_row.append(&scan_where);
+    let scan_skipped = label("", &["foil-muted", "foil-small", "foil-tnum"]);
+    scan_skipped.set_tooltip_text(Some(
+        "Files left out of this scan: sockets, pipes and device files, which hold nothing to scan, and files over the scanner's size limit.",
+    ));
+    scan_skipped.set_visible(false);
+    where_row.append(&scan_skipped);
     where_row.append(&scan_slow);
     files_panel.append(&where_row);
 
@@ -2597,6 +2988,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     left.append(&time_panel);
 
     let inspector = inspector::Inspector::new(&app);
+    search_field(&app, &inspector.search);
     let list = inspector::Inspector::new(&app);
     list.set_flow();
     // The programs' colours, once, at the end of the overview: click one to
@@ -2700,6 +3092,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         scan_bar,
         scan_where,
         scan_slow,
+        scan_skipped,
         drawer,
         drawer_box,
         list,
@@ -2803,7 +3196,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
-/// `sig`, `focus:<same forms>`, `shot:<png path>` (the whole page),
+/// `sig`, `quarantine:<n>`, `quarantine-fold`, `focus:<same forms>`,
+/// `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
 /// `right`, `esc`, `?`, `tab`, `enter`.
@@ -2880,9 +3274,21 @@ fn page_shot(app: &App, path: &str) {
 fn window_shot(app: &App, path: &str) {
     let w = app.w.borrow();
     let Some(w) = w.as_ref() else { return };
-    let Some(content) = w.window.content() else {
+    let Some(mut content) = w.window.content() else {
         return;
     };
+    // A dialog over the window (About) is drawn beside the content, not in
+    // it: take what holds both.
+    if let Some(d) = w.window.visible_dialog() {
+        let mut up = d.parent();
+        while let Some(p) = up {
+            if content.is_ancestor(&p) {
+                content = p;
+                break;
+            }
+            up = p.parent();
+        }
+    }
     let (pw, ph) = (content.width() as f32, content.height() as f32);
     let paint = gtk::WidgetPaintable::new(Some(&content));
     let snap = gtk::Snapshot::new();
@@ -2964,6 +3370,13 @@ fn demo_step(app: &Rc<App>, step: &str) {
             "tab" => app.tab(false),
             "copy" => app.copy_main(),
             "places" => app.run(Cmd::OpenPlaces),
+            "quarantine-fold" => app.run(Cmd::ToggleQuarantine),
+            "search" => app.open_search(),
+            "about" => app.about(),
+            "folders-fold" => app.run(Cmd::ToggleFolders),
+            "p" | "Delete" => {
+                app.key_action(step);
+            }
             "quit-ask" => app.quit(),
             s if s.starts_with("menu:") => {
                 if let Some(t) = parse(&s[5..])
@@ -3007,6 +3420,13 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             s if s.starts_with("hl:") => app.toggle_hl(&s[3..]),
+            // Search with these words typed.
+            s if s.starts_with("search:") => {
+                app.open_search();
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.inspector.search.set_text(&s[7..]);
+                }
+            }
             s if s.starts_with("opacity:") => {
                 if let Ok(p) = s[8..].parse() {
                     app.act(Action::SetSetting(model::Setting::BackgroundOpacity(p)));
@@ -3075,6 +3495,9 @@ enum KeyCmd {
     Menu,
     Home,
     AddFolder,
+    PutBack,
+    Delete,
+    Search,
     Refresh,
     Settings,
     Help,
@@ -3228,6 +3651,29 @@ const KEYS: &[Binding] = {
             what: "add a folder to scan",
         },
         Binding {
+            cmd: KeyCmd::Search,
+            keys: &[
+                (K::slash, false),
+                (K::KP_Divide, false),
+                (K::f, true),
+                (K::F, true),
+            ],
+            shown: "/  Ctrl+F",
+            what: "search places, addresses, ports, folders and files; Esc closes it",
+        },
+        Binding {
+            cmd: KeyCmd::PutBack,
+            keys: &[(K::p, false), (K::P, false)],
+            shown: "p",
+            what: "put a file in quarantine back where it was",
+        },
+        Binding {
+            cmd: KeyCmd::Delete,
+            keys: &[(K::Delete, false), (K::KP_Delete, false)],
+            shown: "Delete",
+            what: "delete a file in quarantine for good (asks first)",
+        },
+        Binding {
             cmd: KeyCmd::Refresh,
             keys: &[(K::r, true), (K::R, true), (K::F5, false)],
             shown: "Ctrl+R  F5",
@@ -3313,6 +3759,39 @@ fn selecting(window: &adw::ApplicationWindow) -> bool {
         .is_some_and(|l| l.selection_bounds().is_some())
 }
 
+/// The side panel's search field: every change filters again, Enter
+/// opens the first thing found, Down moves into what was found. Esc goes
+/// to the window (`keyboard`), which closes the search.
+fn search_field(app: &Rc<App>, entry: &gtk::SearchEntry) {
+    // Filter as soon as a key is typed: the list is short and local.
+    entry.set_search_delay(0);
+    let weak = Rc::downgrade(app);
+    entry.connect_search_changed(move |e| {
+        if let Some(app) = weak.upgrade() {
+            app.search_changed(e.text().to_string());
+        }
+    });
+    let weak = Rc::downgrade(app);
+    entry.connect_activate(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.search_open_first();
+        }
+    });
+    let keys = gtk::EventControllerKey::new();
+    let weak = Rc::downgrade(app);
+    keys.connect_key_pressed(move |_, key, _, _| {
+        use gtk::gdk::Key;
+        if !matches!(key, Key::Down | Key::KP_Down) {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.search_into_rows();
+        }
+        glib::Propagation::Stop
+    });
+    entry.add_controller(keys);
+}
+
 fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
     use gtk::gdk::Key;
     let keys = gtk::EventControllerKey::new();
@@ -3338,6 +3817,10 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
                 | Key::KP_Down
         ));
         if state.intersects(gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        // A dialog over the window (About) has every key, Esc included.
+        if win.visible_dialog().is_some() {
             return glib::Propagation::Proceed;
         }
         let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
@@ -3448,6 +3931,13 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::Yes => {
                 app.key_action("y");
             }
+            KeyCmd::PutBack => {
+                app.key_action("p");
+            }
+            KeyCmd::Search => app.open_search(),
+            KeyCmd::Delete => {
+                app.key_action("Delete");
+            }
             KeyCmd::No => {
                 app.key_action("n");
             }
@@ -3493,11 +3983,16 @@ fn escape(app: &App) {
         let parent = matches!(app.page(), Page::Detail(d) if d.parent.is_some());
         if parent {
             app.back();
+        } else if app.searching() {
+            // Back to what was found, the field ready for more typing.
+            app.open_search();
         } else if app.sliding() {
             app.close_drawer();
         } else {
             app.select(None);
         }
+    } else if app.searching() {
+        app.close_search();
     } else if app.sliding() && app.drawer.get() {
         app.close_drawer();
     } else if app.hl.borrow().is_some() {
@@ -3533,6 +4028,11 @@ fn parse_target(s: &str, m: &Model) -> Option<Target> {
         "scan-at" => Target::Scan(rest.parse().ok()?),
         "moment" => Target::Bucket(rest.parse().ok()?),
         "sig" => Target::Signatures,
+        "quarantined" => Target::Quarantined(rest.into()),
+        // By place in the list, for check steps.
+        "quarantine" => {
+            Target::Quarantined(m.quarantine.get(rest.parse::<usize>().ok()?)?.id.clone())
+        }
         _ => return None,
     })
 }
@@ -3546,6 +4046,7 @@ fn target_uri(t: &Target) -> String {
         Target::Scan(at) => format!("scan-at:{at}"),
         Target::Bucket(at) => format!("moment:{at}"),
         Target::Signatures => "sig".into(),
+        Target::Quarantined(id) => format!("quarantined:{id}"),
     }
 }
 
@@ -3604,6 +4105,7 @@ fn poll(app: &Rc<App>) {
     let weak = Rc::downgrade(app);
     let tick = Rc::new(Cell::new(0u32));
     let seen = Rc::new(Cell::new(model::revision()));
+    let pending = Rc::new(Cell::new(false));
     glib::timeout_add_local(Duration::from_millis(150), move || {
         let Some(app) = weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -3625,6 +4127,16 @@ fn poll(app: &Rc<App>) {
         if shown && (changed || (running || asking) && n.is_multiple_of(2) || n.is_multiple_of(13))
         {
             app.reload();
+            pending.set(false);
+        } else if !shown {
+            // Hidden: still follow the data layer, so a scan that ends or
+            // finds something can be told on the desktop; about once a
+            // second after a change, else every half minute.
+            pending.set(pending.get() || changed);
+            if pending.get() && n.is_multiple_of(7) || n.is_multiple_of(200) {
+                app.reload();
+                pending.set(false);
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -3860,5 +4372,51 @@ mod key_tests {
         let first = timeline::scan_time(m.now, &m.timeline.scans[0]);
         assert_eq!(parse_target("scan:0", &m), Some(Target::Scan(first)));
         assert_eq!(parse_target("scan:99", &m), None);
+    }
+
+    #[test]
+    fn a_notification_opens_the_page_it_names() {
+        let m = demo::model("threat");
+        let id = m.quarantine[0].id.clone();
+        for t in [
+            Target::Folder("/home/demo/Downloads/installers".into()),
+            Target::Quarantined(id),
+            Target::Port("tcp/5432/postgres".into()),
+        ] {
+            assert_eq!(parse_target(&target_uri(&t), &m), Some(t));
+        }
+        let note = notify::scan_finished(&m);
+        let uri = target_uri(note.target.as_ref().unwrap());
+        assert_eq!(parse_target(&uri, &m), note.target);
+    }
+
+    #[test]
+    fn the_about_dialog_credits_what_foil_uses_and_names_db_ip() {
+        let titles: Vec<&str> = ABOUT_CREDITS.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            titles,
+            [
+                "Locations: DB-IP",
+                "Coastlines: Natural Earth",
+                "Virus scanner: ClamAV"
+            ]
+        );
+        assert!(
+            ABOUT_CREDITS[0]
+                .1
+                .contains("Creative Commons Attribution 4.0")
+        );
+        assert!(ABOUT_CREDITS[1].1.contains("public domain"));
+        // Valid markup: the dialog shows it as such (links are a label's
+        // own addition to Pango's markup).
+        for (_, text) in ABOUT_CREDITS {
+            let mut plain = text.replace("</a>", "");
+            while let Some(i) = plain.find("<a ") {
+                let end = i + plain[i..].find('>').unwrap();
+                plain.replace_range(i..=end, "");
+            }
+            assert!(gtk::pango::parse_markup(&plain, '\0').is_ok(), "{text}");
+        }
+        assert!(!ABOUT.contains("daemon") && ABOUT.len() < 140);
     }
 }

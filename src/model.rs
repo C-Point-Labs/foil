@@ -178,6 +178,9 @@ pub struct ScanProgress {
     pub unchanged_skipped: Option<u64>,
     /// Files that could not be read (permissions, gone mid-scan).
     pub unreadable: Option<u64>,
+    /// Files left out because they hold nothing to scan (sockets, pipes,
+    /// device files) or are over the scanner's size limit.
+    pub skipped: Option<u64>,
     /// Each folder's own progress, in the order they are scanned.
     pub folders: Vec<FolderProgress>,
     pub scanner: ScannerKind,
@@ -320,6 +323,46 @@ pub struct Model {
     pub settings: Settings,
     /// The firewall, and every block Foil added to it.
     pub protection: Protection,
+    /// Files in Foil's quarantine, newest first.
+    pub quarantine: Vec<Quarantined>,
+}
+
+/// A file Foil moved into its quarantine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quarantined {
+    /// Its name inside the quarantine: what `Action::Restore` and
+    /// `Action::DeleteQuarantined` take.
+    pub id: String,
+    /// Where it was, as shown. Empty when Foil does not know.
+    pub original: String,
+    /// What the scanner flagged it as; empty when Foil does not know.
+    pub signature: String,
+    pub sha256: Option<String>,
+    /// Bytes.
+    pub size: u64,
+    /// When it was moved, in seconds since 1970.
+    pub time: u64,
+    /// Why it cannot be put back now (something else is at its old place,
+    /// its folder is gone), in one plain sentence.
+    pub blocked: Option<String>,
+}
+
+impl Quarantined {
+    /// Its own file name: from where it was, else from its name in the
+    /// quarantine without the time Foil put in front.
+    pub fn name(&self) -> &str {
+        match self.original.rsplit('/').next() {
+            Some(n) if !n.is_empty() => n,
+            _ => {
+                let rest = self.id.split_once('-').map_or(self.id.as_str(), |x| x.1);
+                // `{time}-{n}-{name}` when two had one name in one second.
+                match rest.split_once('-') {
+                    Some((n, name)) if n.chars().all(|c| c.is_ascii_digit()) => name,
+                    _ => rest,
+                }
+            }
+        }
+    }
 }
 
 /// An agent that can give the second opinion.
@@ -415,6 +458,18 @@ pub enum Action {
     /// approves the plain-words consequence, and firewall changes then ask
     /// for the password. Never sent on an agent's say-so.
     Protect(crate::protect::Act),
+    /// Put a quarantined file back where it came from. Refused (as a
+    /// sentence) when something else is there now or its folder is gone.
+    /// `perform` returns where it went.
+    Restore {
+        id: String,
+    },
+    /// Delete a quarantined file for good.
+    DeleteQuarantined {
+        id: String,
+    },
+    /// Delete every quarantined file for good.
+    DeleteAllQuarantined,
 }
 
 impl Action {
@@ -456,6 +511,10 @@ pub enum Subject {
     },
     Threat {
         path: String,
+    },
+    /// A file in the quarantine, by its id.
+    Quarantined {
+        id: String,
     },
 }
 
@@ -795,6 +854,7 @@ pub fn demo() -> Model {
         settings: Settings::default(),
         protection: Protection::sample(),
         programs: Vec::new(),
+        quarantine: Vec::new(),
     };
     m.programs = program_totals(&m.places, &m.timeline.programs);
     for (i, p) in m.programs.iter_mut().enumerate() {

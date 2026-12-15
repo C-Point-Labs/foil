@@ -1185,7 +1185,9 @@ fn run_in(
                 // or still loading its signatures): scan without it.
                 engine = Engine::Standalone;
                 meter.set_engine(engine);
-                meter.p.current = "Starting the slow scanner: clamd does not answer".into();
+                // Shown in the window: plain words.
+                meter.p.current =
+                    "Starting the slower scanner: the fast one does not answer".into();
                 progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
             Ok(Some(codes)) => break (tally, merge_codes(&codes), false),
@@ -1477,9 +1479,59 @@ pub fn quarantine_finding_in(
     })
 }
 
+/// Put a quarantined file back where it was, and show it in the saved
+/// report as a threat again when the last scan found it. Returns where it
+/// went. Refuses, in a sentence, when it cannot go back.
+pub fn restore_quarantined(id: &str) -> std::io::Result<PathBuf> {
+    restore_quarantined_in(&report_path(), &Quarantine::default(), id)
+}
+
+/// Restore and mark under the report's lock, like `quarantine_finding_in`.
+pub fn restore_quarantined_in(
+    report_path: &Path,
+    q: &Quarantine,
+    id: &str,
+) -> std::io::Result<PathBuf> {
+    crate::expected::with_lock(report_path, || {
+        let back = q.restore(id)?;
+        if let Some(mut report) = load_report_at(report_path)
+            && let Some(f) = report
+                .findings
+                .iter_mut()
+                .find(|f| f.quarantined && f.fs_path() == back)
+        {
+            f.quarantined = false;
+            crate::expected::write_private(report_path, &serde_json::to_vec_pretty(&report)?)?;
+        }
+        Ok(back)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_put_back_is_a_threat_again_in_the_saved_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("last-scan.json");
+        let q = Quarantine::at(tmp.path().join("q"));
+        let bad = tmp.path().join("bad.exe");
+        std::fs::write(&bad, "x").unwrap();
+        let r = report(
+            now(),
+            vec![Finding::new(bad.to_str().unwrap().as_bytes(), "Eicar")],
+        );
+        save_report_in(&p, &q, &r).unwrap();
+        let e = quarantine_finding_in(&p, &q, bad.to_str().unwrap()).unwrap();
+        assert!(load_report_at(&p).unwrap().findings[0].quarantined);
+        assert_eq!(restore_quarantined_in(&p, &q, &e.id).unwrap(), bad);
+        assert!(bad.exists());
+        assert!(!load_report_at(&p).unwrap().findings[0].quarantined);
+        assert!(q.list().is_empty());
+        // Gone from the quarantine: nothing to put back.
+        assert!(restore_quarantined_in(&p, &q, &e.id).is_err());
+    }
 
     #[test]
     fn parses_findings_and_errors() {
