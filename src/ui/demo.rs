@@ -576,14 +576,11 @@ fn set_quarantined(m: &mut Model, path: &str, on: bool) -> Option<Threat> {
 fn set_up(m: &mut Model, job: Job) {
     use crate::firewall::software::Job as H;
     match job {
+        // Every place found again, also after the first window put them
+        // all under "Unknown location".
         Job::Map => {
             m.geo_db = true;
-            let placed = model::demo().places;
-            for p in &mut m.places {
-                if let Some(q) = placed.iter().find(|q| q.label == p.label) {
-                    p.at = q.at;
-                }
-            }
+            m.places = model::demo().places;
         }
         Job::Helper(H::SetUpScanner) => {
             m.scanner = Some("clamd".into());

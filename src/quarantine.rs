@@ -47,12 +47,6 @@ impl Entry {
             None => Some(PathBuf::from(&self.original)),
         }
     }
-
-    /// Whether `restore` can put it back (Foil knows where it came from).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn can_restore(&self) -> bool {
-        !self.original.is_empty()
-    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -612,7 +606,8 @@ mod tests {
         std::fs::write(q.dir().join("1700000000-old.exe"), "x").unwrap();
         let l = q.list();
         assert_eq!(l.len(), 1);
-        assert!(!l[0].can_restore());
+        assert!(l[0].original.is_empty());
+        assert!(q.restore_blocker(&l[0]).is_some());
         let err = q.restore("1700000000-old.exe").unwrap_err().to_string();
         assert!(err.contains("does not know"), "{err}");
         q.delete("1700000000-old.exe").unwrap();
