@@ -150,7 +150,8 @@ pub fn uninstall_confirm(package: &str) -> Confirm {
         commands: vec![crate::uninstall::command(package).join(" ")],
         confirm: "Open the terminal".into(),
         password: false,
-        irreversible: true,
+        // Nothing is removed by this yes: the package manager asks again.
+        irreversible: false,
     }
 }
 
@@ -1568,9 +1569,13 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
             tone: Tone::Plain,
             cmd: Cmd::Reveal(path.to_string()),
         });
-        // A program file of the user's own can go where it cannot run. What
-        // the system installed is the package manager's to remove.
-        if super::text::home_short(path).starts_with("~/") {
+        // What a package installed is the package manager's to remove. A
+        // program file from anywhere else (a home folder, `/tmp`) can go
+        // where it cannot run, when it is the user's own.
+        let packaged = ["/usr/", "/opt/", "/bin/", "/sbin/", "/lib/", "/lib64/"]
+            .iter()
+            .any(|d| path.starts_with(d));
+        if !packaged {
             actions.push(Act {
                 label: "Quarantine its program file…".into(),
                 key: "",
@@ -1579,7 +1584,7 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
             });
         } else if m.processes.packages {
             actions.push(Act {
-                label: "Uninstall…".into(),
+                label: "Uninstall its package…".into(),
                 key: "",
                 tone: Tone::Plain,
                 cmd: Cmd::Uninstall(path.to_string()),
@@ -1777,7 +1782,13 @@ pub fn confirmation(p: &Asked) -> Detail {
             "Working…".into()
         });
     } else {
-        if c.password || c.irreversible || own {
+        // A pause needs no password and can be taken back, and still it is
+        // a yes of its own.
+        let held = matches!(
+            p.act,
+            Ask::Protect(Act_::PauseProcess { .. } | Act_::ResumeProcess { .. })
+        );
+        if c.password || c.irreversible || own || held {
             actions.push(Act {
                 label: c.confirm.clone(),
                 key: "y",
@@ -4100,8 +4111,12 @@ impl Inspector {
 }
 
 /// What a confirmation's exact commands are: the helper's software steps
-/// (installing, signatures, services), or a change to the firewall.
+/// (installing, signatures, services), the command a terminal opens with,
+/// or a change to the firewall.
 fn code_head(code: &[String]) -> &'static str {
+    if code.iter().any(|c| c.starts_with("/usr/bin/sudo ")) {
+        return "The exact command, in your terminal";
+    }
     let software = [
         "/usr/bin/pacman ",
         "/usr/bin/freshclam",
@@ -4697,6 +4712,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_asks_with_a_yes_of_its_own() {
+        for act in [
+            Act_::PauseProcess {
+                name: "tool".into(),
+                pid: 4242,
+                start: 9,
+            },
+            Act_::ResumeProcess {
+                name: "tool".into(),
+                pid: 4242,
+                start: 9,
+            },
+        ] {
+            let d = confirmation(&Asked {
+                confirm: Ok(crate::protect::sample(&act)),
+                act: Ask::Protect(act),
+                busy: false,
+            });
+            assert_eq!(d.kind, "Before Foil changes anything");
+            assert!(
+                d.actions
+                    .iter()
+                    .any(|a| a.key == "y" && matches!(a.cmd, Cmd::Confirm)),
+                "{:?}",
+                d.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+            );
+            assert!(d.actions.iter().any(|a| a.key == "n"));
+        }
+    }
+
+    #[test]
     fn stopping_a_program_is_marked_as_not_undoable() {
         let act = Act_::StopProgram {
             name: "lerd".into(),
@@ -5135,6 +5181,16 @@ mod asker_tests {
             code_head(&["ufw prepend deny out to 203.0.113.7".into()]),
             "The exact change to the firewall"
         );
+        let c = uninstall_confirm("firefox");
+        assert_eq!(
+            code_head(&c.commands),
+            "The exact command, in your terminal"
+        );
+        assert_eq!(
+            c.commands,
+            ["/usr/bin/sudo /usr/bin/pacman -Rns -- firefox"]
+        );
+        assert!(!c.irreversible && !c.password);
     }
 }
 

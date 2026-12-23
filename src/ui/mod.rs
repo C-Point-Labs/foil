@@ -3550,7 +3550,7 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             "r" => app.start_review(),
-            "b" | "c" | "s" | "k" | "y" | "n" => {
+            "b" | "c" | "s" | "k" | "y" | "n" | "z" => {
                 app.key_action(step);
             }
             "esc" => escape(app),
@@ -3613,6 +3613,14 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             s if s.starts_with("hl:") => app.toggle_hl(&s[3..]),
+            // The action row of the page shown whose label starts so.
+            s if s.starts_with("act:") => {
+                if let Page::Detail(d) = app.page()
+                    && let Some(a) = d.actions.into_iter().find(|a| a.label.starts_with(&s[4..]))
+                {
+                    app.run(a.cmd);
+                }
+            }
             // Search with these words typed.
             s if s.starts_with("search:") => {
                 app.open_search();

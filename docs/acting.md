@@ -5,7 +5,7 @@ Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the fi
 - A place on the map: **Block this address** (nothing on this computer can reach it any more; open TCP connections are closed, and with `conntrack` installed all other open traffic too).
 - An open port: **Close this port** (other computers can no longer connect; the program keeps working here). A port that may belong to a Docker container is never called closed: Docker lets other computers reach it past the firewall's rules.
 - A program behind a port or a place: **Stop** it (your own programs only; Foil cannot undo it).
-- A running program, from its own page: **Pause** and **Resume** it, **Stop** it, **Quarantine its program file** (a file of your own), or **Uninstall** the package it came from (in a terminal, with the package manager's own command). See [Running programs](programs.md).
+- A running program, from its own page: **Pause** and **Resume** it, **Stop** it, **Quarantine its program file** (a file of your own), or **Uninstall its package**: the package it came from (in a terminal, with the package manager's own command). See [Running programs](programs.md).
 - A file the scanner flagged: **Move to quarantine**, and from there **Put it back** or **Delete for good**. See [Scanning and quarantine](scanning.md).
 - The firewall being off: **Turn on**. Foil never turns it off.
 
@@ -18,7 +18,7 @@ Every action first shows what will happen in plain words, with the exact firewal
 | Turn the firewall on | the firewall check | no (Foil never turns it off) | yes |
 | Pause, resume | a running program of your own | **Resume** | no |
 | Stop | a running program of your own | no | no |
-| Quarantine a program file | a program file in your home folder | **Put it back** | no |
+| Quarantine a program file | a program file of your own, outside the system's folders | **Put it back** | no |
 | Uninstall | a program from a package | install it again | in the terminal |
 | Move to quarantine | a file the scanner flagged | **Put it back** | no |
 | Delete for good | a file in quarantine | no | no |

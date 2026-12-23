@@ -12,7 +12,7 @@
 - Programs are run with argument lists, never through a shell.
 - Pausing, resuming and stopping a program are signals sent as you, to exactly one process of your own, checked by its id and start time right before; never to Foil itself or to what the desktop stands on.
 - Uninstalling goes through no helper of Foil's: Foil asks pacman which package owns a file, accepts only a plain package name as the answer, and opens your terminal with `sudo pacman -Rns -- <package>`. What is removed is decided there, between you and the package manager.
-- A file goes to quarantine by your own choice only when it is a regular file of your own inside your home folder; anything else is refused.
+- A file goes to quarantine by your own choice only when it is a regular file that you own, never a link; the system's files and other users' are refused.
 - Locations are looked up offline in the local database: no DNS lookups, no web service. Private, loopback and link-local addresses are never looked up. Where your own machine is comes from the system time zone.
 - What Foil remembers stays on this machine, private to you (`0700` directories, `0600` files); see "What Foil remembers" below. Foil only records while it runs: its window, or the background watch.
 - The background watch is a service of your own user, with no more rights than the window. The file manager entries and the bar's shield run this Foil by its full path with a fixed list of words; the shield starts nothing until it is clicked, and shows text from Foil's status file as plain text only.
