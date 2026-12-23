@@ -744,6 +744,12 @@ button.foil-pick.off { opacity: 0.55; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
 .foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }
 .foil-promise { margin-top: 8px; }
+button.foil-link {
+  padding: 10px 0; margin: 0; min-height: 0; border: none; border-radius: 0;
+  border-bottom: 1px solid @foil_hair; background: none; box-shadow: none;
+  font-weight: 400; color: @foil_fg; transition: background-color 120ms;
+}
+button.foil-link:hover { background-color: @foil_hover; }
 button.foil-row.foil-act { border-bottom: none; padding: 0; min-height: 0; }
 button.foil-row.foil-act:hover { background-color: @foil_hover; }
 .foil-seg > button {

@@ -209,17 +209,23 @@ fn section(title: &str) -> gtk::Label {
     l
 }
 
-/// A row that leads somewhere else: the panel gives way to it.
+/// A row that leads somewhere else: the panel gives way to it. Spaced and
+/// ruled like every other setting, with an arrow where a switch would be.
 fn link_row(title: &str, line: &str, go: impl Fn() + 'static) -> gtk::Button {
     let row = gtk::Button::new();
-    row.add_css_class("foil-row");
-    row.add_css_class("foil-act");
-    row.add_css_class("foil-set");
+    row.add_css_class("foil-link");
     row.set_focus_on_click(false);
     row.set_cursor_from_name(Some("pointer"));
-    let inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    inner.append(&text(title, &["foil-strong"]));
-    inner.append(&text(line, &["foil-muted", "foil-small"]));
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let words = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    words.set_hexpand(true);
+    words.append(&text(title, &["foil-strong"]));
+    words.append(&text(line, &["foil-muted", "foil-small"]));
+    inner.append(&words);
+    let arrow = gtk::Label::new(Some("→"));
+    arrow.add_css_class("foil-muted");
+    arrow.set_valign(gtk::Align::Center);
+    inner.append(&arrow);
     row.set_child(Some(&inner));
     row.connect_clicked(move |_| go());
     row
@@ -708,10 +714,7 @@ impl Prefs {
         let weak = Rc::downgrade(app);
         body.append(&link_row(
             "Update Foil…",
-            &format!(
-                "This is {}. Gets the newest from GitHub, in a terminal.",
-                crate::version()
-            ),
+            "The newest from GitHub, in a terminal.",
             move || {
                 if let Some(app) = weak.upgrade() {
                     app.close_prefs();
@@ -722,7 +725,7 @@ impl Prefs {
         let weak = Rc::downgrade(app);
         body.append(&link_row(
             "Remove Foil…",
-            "All of it. Says first what goes, and asks what to keep.",
+            "Says first what goes, and asks what to keep.",
             move || {
                 if let Some(app) = weak.upgrade() {
                     app.close_prefs();
@@ -731,12 +734,16 @@ impl Prefs {
             },
         ));
         let weak = Rc::downgrade(app);
-        body.append(&link_row("About Foil", "Licence and credits.", move || {
-            if let Some(app) = weak.upgrade() {
-                app.close_prefs();
-                app.about();
-            }
-        }));
+        body.append(&link_row(
+            "About Foil",
+            &format!("{} · licence and credits", crate::version()),
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.close_prefs();
+                    app.about();
+                }
+            },
+        ));
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
