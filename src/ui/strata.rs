@@ -737,8 +737,39 @@ impl Painter for Strata {
         if let Some(left) = m.scan_progress.secs_left.filter(|_| scanning) {
             note.push((crate::ui::text::time_left(left), t.muted));
         }
+        // The programs whose file is in none of these folders (`/usr`,
+        // `/opt`): a line of their own under the files, where their threads
+        // start, and a click away from the list of them.
+        let elsewhere = groups
+            .iter()
+            .filter(|x| {
+                x.members
+                    .first()
+                    .and_then(|p| p.path())
+                    .and_then(|p| folder_of(p, &m.folders))
+                    .is_none()
+            })
+            .count();
+        let system_line = format!("{elsewhere} system");
+        if elsewhere > 0 {
+            note.push((system_line.clone(), t.muted));
+        }
         let b = caption(cr, out, &g, z0, "Files", "3", &note, &t, false);
-        out.link(Shape::Rect(b.0, b.1, b.2, b.3), Cmd::OpenFolders);
+        // Where the threads of those programs start: a mark after the line.
+        let mut system_at = None;
+        if elsewhere > 0 {
+            let (lw, lh) = pen::size(&pen::text(&out.pc.clone(), &system_line, NOTE, false));
+            let ly = b.1 + b.3 - 4.0 - lh - 1.0;
+            let at = (b.0 + 6.0 + lw + 9.0, ly + lh / 2.0);
+            cr.rectangle(at.0 - 3.0, at.1 - 3.0, 6.0, 6.0);
+            pen::set(cr, t.muted);
+            let _ = cr.fill();
+            system_at = Some(at);
+            out.link(Shape::Rect(b.0, b.1, b.2, ly - b.1), Cmd::OpenFolders);
+            out.hit(Target::Programs, Shape::Rect(b.0, ly, b.2, lh + 5.0));
+        } else {
+            out.link(Shape::Rect(b.0, b.1, b.2, b.3), Cmd::OpenFolders);
+        }
         taken.push(b);
 
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
@@ -918,42 +949,18 @@ impl Painter for Strata {
             let (x0, y0, x1, _) = cell(x.cells[0]);
             g.p((x0 + x1) / 2.0, y0, z1)
         };
-        // Everything else runs from a file outside those folders (`/usr`,
-        // `/opt`): the system's own, a tray beside the sheet. The programs
-        // that talk, work or count get their thread from there, so no
-        // program that stands out hangs loose.
-        let (sx0, sx1, sd) = (-106.0, -66.0, 60.0);
-        let elsewhere = groups.iter().filter(|x| seed_of(x).is_none()).count();
-        if elsewhere > 0 {
-            let sys = g.corners(sx0, 0.0, sx1, sd, z0);
-            poly(cr, &sys);
-            pen::set_a(cr, t.fg, 0.06);
-            let _ = cr.fill();
-            poly(cr, &sys);
-            pen::set_a(cr, t.muted, 0.8);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
-            let name = pen::text(&pc, "system", NOTE, false);
-            let n = pen::text(&pc, &elsewhere.to_string(), NOTE, false);
-            let (nw, _) = pen::size(&name);
-            let at = g.p(sx0, 0.0, z0);
-            let lx = at.0.max(4.0);
-            out.text(&name, lx, at.1 + 5.0, t.muted);
-            out.text(&n, lx + nw + 7.0, at.1 + 5.0, t.muted);
-        }
-        let tray_cell = |x: &Group| -> (f64, f64, f64, f64) {
-            let k = spot(x.name) as usize;
-            let cx = sx0 + 6.0 + (k % 3) as f64 * 11.0;
-            let cy = 8.0 + ((k / 3) % 3) as f64 * 16.0;
-            (cx, cy, cx + 8.0, cy + 12.0)
-        };
         for x in &groups {
-            // A thread from the tray is quieter: it passes the captions.
-            let ((x0, y0, x1, y1), quiet) = match seed_of(x) {
-                Some((_, c, r)) => (file_cell(c, r), 1.0),
-                None if x.bad => (tray_cell(x), 1.0),
-                None if x.conns > 0 || x.cpu >= 1.0 => (tray_cell(x), 0.45),
-                None => continue,
+            // A program from elsewhere has its thread from the line that
+            // counts them, quieter: it passes the captions.
+            let (cell, from, quiet) = match (seed_of(x), system_at) {
+                (Some((_, c, r)), _) => {
+                    let (x0, y0, x1, y1) = file_cell(c, r);
+                    let from = g.p((x0 + x1) / 2.0, (y0 + y1) / 2.0, z0);
+                    (Some((x0, y0, x1, y1)), from, 1.0)
+                }
+                (None, Some(at)) if x.bad => (None, at, 1.0),
+                (None, Some(at)) if x.conns > 0 || x.cpu >= 1.0 => (None, at, 0.4),
+                _ => continue,
             };
             let col = colour(x);
             let fade = if focused && !stands_out(x.name) {
@@ -961,10 +968,11 @@ impl Painter for Strata {
             } else {
                 1.0
             };
-            poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
-            pen::set_a(cr, if x.conns > 0 || x.bad { col } else { t.strong }, fade);
-            let _ = cr.fill();
-            let from = g.p((x0 + x1) / 2.0, (y0 + y1) / 2.0, z0);
+            if let Some((x0, y0, x1, y1)) = cell {
+                poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
+                pen::set_a(cr, if x.conns > 0 || x.bad { col } else { t.strong }, fade);
+                let _ = cr.fill();
+            }
             let to = pillar_foot(x);
             if x.bad {
                 rise(cr, from, to);

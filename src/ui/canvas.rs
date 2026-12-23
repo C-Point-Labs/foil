@@ -187,10 +187,24 @@ mod imp {
             // point near the edge is moved in rather than painted over the
             // panel's header or the list above.
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+            let bg = app.tones.get().bg;
+            let halo = gtk::gdk::RGBA::new(bg.0 as f32, bg.1 as f32, bg.2 as f32, 0.85);
             for (layout, x, y, c, a) in &out.texts {
                 let (tw, th) = layout.pixel_size();
                 let x = x.min(w - tw as f64).max(0.0);
                 let y = y.min(h - th as f64).max(0.0);
+                // A halo in the window's own colour under every word, as on a
+                // printed map: a name over the dotted land, a thread or a
+                // block stays readable, whatever is drawn beneath it.
+                for (dx, dy) in HALO {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(
+                        x.round() as f32 + dx,
+                        y.round() as f32 + dy,
+                    ));
+                    snapshot.append_layout(layout, &halo);
+                    snapshot.restore();
+                }
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(x.round() as f32, y.round() as f32));
                 let rgba = gtk::gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, *a as f32);
@@ -208,6 +222,18 @@ mod imp {
         }
     }
 }
+
+/// Where the halo under a word is drawn: a ring two pixels out.
+const HALO: [(f32, f32); 8] = [
+    (-2.0, 0.0),
+    (2.0, 0.0),
+    (0.0, -2.0),
+    (0.0, 2.0),
+    (-1.5, -1.5),
+    (1.5, -1.5),
+    (-1.5, 1.5),
+    (1.5, 1.5),
+];
 
 glib::wrapper! {
     pub struct Canvas(ObjectSubclass<imp::Canvas>)
