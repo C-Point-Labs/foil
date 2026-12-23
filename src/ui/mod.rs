@@ -4405,6 +4405,7 @@ fn watch_theme(app: &Rc<App>) {
                 if let Some(app) = weak.upgrade() {
                     app.apply_theme();
                     app.render();
+                    crate::icons::refresh();
                 }
             });
         });
