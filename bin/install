@@ -94,8 +94,18 @@ uninstall() {
   # the locks. The history and the record are asked about below.
   rm -f "$state_home/foil/status.json" "$state_home/foil/watch.json" \
     "$state_home/foil"/*.lock "$state_home/foil"/.*.lock
-  # The icon, unless an icon set links its own drawing there.
-  [[ -L $icon ]] || rm -f "$icon"
+  # The icon. On Omarchy the icon set drew its own from the template that
+  # just went: have it look again, so its drawing and the link to it go too.
+  if command -v omarchy-theme-set-icons >/dev/null; then
+    omarchy-theme-set-icons >/dev/null 2>&1 || true
+  fi
+  # What is left is Foil's plain icon, or a link to a drawing that is gone.
+  # A link that still leads somewhere is an icon set's or your own: kept.
+  if [[ ! -L $icon || ! -e $icon ]]; then
+    rm -f "$icon"
+  fi
+  # What Foil cached (older versions kept their icons there).
+  rm -rf -- "${XDG_CACHE_HOME:-$HOME/.cache}/foil"
   update-desktop-database -q "$apps" 2>/dev/null || true
   gtk-update-icon-cache -qtf "$icons" 2>/dev/null || true
   echo "Removed Foil, its launcher entry and icon."
@@ -133,7 +143,7 @@ uninstall() {
   fi
 
   # Said plainly, so a half-done removal is never taken for a whole one.
-  if [[ -e $bin_dir/foil || -e $helper_installed ]]; then
+  if [[ -e $bin_dir/foil || -e $helper_installed || -e $icon || -L $icon ]]; then
     echo "Foil is not fully removed: see above." >&2
     return 1
   fi
