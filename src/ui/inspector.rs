@@ -146,7 +146,7 @@ pub fn remove_foil_confirm() -> Confirm {
     Confirm {
         question: "Remove Foil from this computer?".into(),
         consequences: vec![
-            "Foil opens a terminal that takes away, in this order: its firewall helper with every block Foil added (this asks for your password), the background watch, the shield in the bar, Scan With Foil in the file manager, and Foil itself.".into(),
+            "Foil opens a terminal that takes away, in this order: its firewall helper with every block Foil added (this asks for your password), the background watch, the mark in the bar, Scan With Foil in the file manager, and Foil itself.".into(),
             "It then asks about each thing Foil kept: your settings, the history, the quarantine and the city database. Each is kept unless you say otherwise.".into(),
             "This window closes. The terminal ends by saying whether Foil is really gone.".into(),
             "Foil cannot undo this; installing it again brings it back, with whatever you kept.".into(),

@@ -1,5 +1,5 @@
 //! Foil towards the desktop when it has no window: the background watch,
-//! the file manager's menu entry, the bar's shield.
+//! the file manager's menu entry, the bar's mark.
 //!
 //! Notifications go to the desktop's notification service over the session
 //! bus (`org.freedesktop.Notifications`). A click on one comes back as an

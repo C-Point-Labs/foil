@@ -48,7 +48,7 @@ foil --uninstall
 This too needs nothing but Foil itself: no source folder, no download. In this order:
 
 1. The firewall helper, with every block Foil added. This is the one step that asks for your password. When it is declined or fails, nothing else is removed, so Foil is still there to try again with.
-2. Foil's place in the desktop: the file manager's menu entry, the shield in the bar, the background watch.
+2. Foil's place in the desktop: the file manager's menu entry, the mark in the bar, the background watch.
 3. Foil itself, its launcher entry, icon and status file.
 4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
 5. The source in `~/.local/src/foil`, unless it holds changes of your own.
@@ -71,7 +71,7 @@ git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 
 This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry, the icon and Foil's place in the desktop. `bin/install --uninstall` removes Foil, its launcher entry, icon, its place in the desktop and its firewall helper (with every block Foil added), and the status file, so nothing goes on saying "protected" with no Foil to check. Then it asks about each thing Foil kept: your settings, the history and last scan, the quarantine and the city database.
 
-Installing also puts Foil where you will meet it, without a password and all inside your home folder (see [Foil in the desktop](desktop.md)): **Scan With Foil** in the file manager, the shield in Omarchy's bar, and the background watch. `--no-menu`, `--no-bar` and `--no-watch` leave one out; `foil --integrate` does the same by itself, and `foil --integrate remove` takes all three away.
+Installing also puts Foil where you will meet it, without a password and all inside your home folder (see [Foil in the desktop](desktop.md)): **Scan With Foil** in the file manager, the mark in Omarchy's bar, and the background watch. `--no-menu`, `--no-bar` and `--no-watch` leave one out; `foil --integrate` does the same by itself, and `foil --integrate remove` takes all three away.
 
 The one thing installing asks your password for is Foil's helper, the small program that changes the firewall and sets up the software Foil stands on (see [Security model](security.md)). Decline it and nothing is broken: Foil sets the helper up from its window the first time it needs it. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 

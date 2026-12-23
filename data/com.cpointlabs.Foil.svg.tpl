@@ -1,29 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <title>Foil</title>
-  <desc>A shield in the main color for what Foil guards, scans and connections alike, with a globe's meridian and equator on it and one dark arc from this machine to its destination in the highlight, with a hard shadow.</desc>
+  <desc>Three sheets above each other in the main color, each with a hard shadow, for the files, the running programs and the network Foil shows, and one thread in the highlight that runs up through them from a file to the place it talks to.</desc>
   <defs>
     <linearGradient id="main" x1="0" y1="0" x2="1" y2="1">
       <stop stop-color="{{ icon_main }}"/>
       <stop offset="1" stop-color="{{ icon_main_end }}"/>
     </linearGradient>
-    <path id="shield" d="M256 84L404 134V258C404 346 338 402 256 430C174 402 108 346 108 258V134Z" stroke-linejoin="round" stroke-width="24"/>
-    <clipPath id="inside">
-      <use href="#shield"/>
-    </clipPath>
+    <path id="sheet" d="M256 -84L460 0L256 84L52 0Z" stroke-linejoin="round" stroke-width="22"/>
+    <path id="thread" d="M190 366C190 264 334 250 334 148" fill="none" stroke-linecap="round"/>
   </defs>
-  <g transform="translate(256 256) scale(1.2) translate(-256 -256)">
-    <!-- The shield; one hard shadow. -->
-    <use href="#shield" fill="{{ icon_shadow }}" stroke="{{ icon_shadow }}" transform="translate(0 10)"/>
-    <use href="#shield" fill="url(#main)" stroke="url(#main)"/>
-    <!-- A meridian and the equator. -->
-    <g clip-path="url(#inside)" fill="none" stroke="{{ icon_shadow }}" stroke-width="13" opacity=".3">
-      <ellipse cx="256" cy="246" rx="68" ry="200"/>
-      <path d="M90 246H422"/>
-    </g>
-    <!-- The connection: from here to where it lands. -->
-    <path d="M186 318C192 178 290 150 342 200" fill="none" stroke="{{ icon_shadow }}" stroke-width="24" stroke-linecap="round"/>
-    <circle cx="186" cy="318" r="31" fill="{{ icon_shadow }}"/>
-    <circle cx="342" cy="200" r="37" fill="{{ icon_shadow }}"/>
-    <circle cx="342" cy="200" r="22" fill="{{ icon_mark }}"/>
-  </g>
+  <!-- The sheets, from the files at the bottom to the network on top; a hard shadow under each. -->
+  <use href="#sheet" y="384" fill="{{ icon_shadow }}" stroke="{{ icon_shadow }}"/>
+  <use href="#sheet" y="366" fill="url(#main)" stroke="url(#main)"/>
+  <use href="#sheet" y="276" fill="{{ icon_shadow }}" stroke="{{ icon_shadow }}"/>
+  <use href="#sheet" y="258" fill="url(#main)" stroke="url(#main)"/>
+  <use href="#sheet" y="168" fill="{{ icon_shadow }}" stroke="{{ icon_shadow }}"/>
+  <use href="#sheet" y="150" fill="url(#main)" stroke="url(#main)"/>
+  <!-- The thread: from a file up to where it lands. -->
+  <use href="#thread" stroke="{{ icon_shadow }}" stroke-width="50"/>
+  <circle cx="334" cy="148" r="46" fill="{{ icon_shadow }}"/>
+  <use href="#thread" stroke="{{ icon_mark }}" stroke-width="24"/>
+  <circle cx="334" cy="148" r="28" fill="{{ icon_mark }}"/>
 </svg>

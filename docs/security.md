@@ -15,7 +15,7 @@
 - A file goes to quarantine by your own choice only when it is a regular file that you own, never a link; the system's files and other users' are refused.
 - Locations are looked up offline in the local database: no DNS lookups, no web service. Private, loopback and link-local addresses are never looked up. Where your own machine is comes from the system time zone.
 - What Foil remembers stays on this machine, private to you (`0700` directories, `0600` files); see "What Foil remembers" below. Foil only records while it runs: its window, or the background watch.
-- The background watch is a service of your own user, with no more rights than the window. The file manager entries and the bar's shield run this Foil by its full path with a fixed list of words; the shield starts nothing until it is clicked, and shows text from Foil's status file as plain text only.
+- The background watch is a service of your own user, with no more rights than the window. The file manager entries and the bar's mark run this Foil by its full path with a fixed list of words; the mark starts nothing until it is clicked, and shows text from Foil's status file as plain text only.
 - Folder counts are taken during a scan, never follow symbolic links and stop at 250,000 files.
 - No secrets are stored by Foil; the API key file is only read, and only when it is private.
 
@@ -34,11 +34,11 @@
 | `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, when you added it. |
 | `~/.local/state/foil/claude-cwd` | The empty folder an agent runs in, with the last question for a terminal agent. |
 | `~/.local/state/foil/activity.jsonl` | What Foil did: the last 300 scans, quarantine moves, ports that opened and first connections of a program (its name, one address it reached, the port and the place), with the paths and threats they name (at most 12 each). Off with **Keep history**; **Clear history** clears it. |
-| `~/.local/state/foil/status.json` | The verdict in one small file for the bar's shield: what needs attention, whether the watch runs, the latest thing Foil did. |
+| `~/.local/state/foil/status.json` | The verdict in one small file for the bar's mark: what needs attention, whether the watch runs, the latest thing Foil did. |
 | `~/.local/state/foil/watch.json` | What the running background watch covers: how many folders and Steam libraries, since when. Gone when it stops. |
 | `~/.local/state/foil/steam.json` | Per Steam game: the version Foil last checked, so a game is checked once per install or update. |
 | `~/.local/state/foil/programs.json` | The names of the programs Foil has seen connected to the internet (5,000 at most), so each is told once. Names only: no addresses, no times. Not written while **Keep history** is off; **Clear history** clears it, and the next look takes note afresh without telling. |
-| `~/.local/state/foil/bar-placed` | An empty file: the shield was put on the bar once. |
+| `~/.local/state/foil/bar-placed` | An empty file: the mark was put on the bar once. |
 | `~/.local/state/foil/menus` | The file managers Foil added its menu entry to, so one that arrives later gets it too and one you removed it from does not get it back. |
 
 A settings, folder or expected-ports file that cannot be read is kept beside it as `.bak` and the defaults apply. `bin/install --uninstall` offers to delete each of these.

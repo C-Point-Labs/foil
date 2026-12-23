@@ -34,6 +34,42 @@ pub struct Latest {
     pub level: String,
 }
 
+/// How each of the window's sheets stands: "ok", "warn" or "bad". The
+/// bar's mark shows which one needs a look.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sheets {
+    pub network: String,
+    pub programs: String,
+    pub files: String,
+}
+
+impl Default for Sheets {
+    fn default() -> Sheets {
+        Sheets::of(&[])
+    }
+}
+
+impl Sheets {
+    /// The worst check on each sheet.
+    pub fn of(checks: &[status::Check]) -> Sheets {
+        let worst = |sheet| {
+            checks
+                .iter()
+                .filter(|c| c.kind.sheet() == Some(sheet))
+                .map(|c| c.level)
+                .max()
+                .unwrap_or(status::Level::Ok)
+                .css()
+                .to_string()
+        };
+        Sheets {
+            network: worst(status::Sheet::Network),
+            programs: worst(status::Sheet::Programs),
+            files: worst(status::Sheet::Files),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     /// The format's version.
@@ -48,6 +84,9 @@ pub struct Status {
     pub sentence: String,
     /// Each thing that needs attention, in the verdict's words.
     pub attention: Vec<String>,
+    /// Which sheet each of those is on.
+    #[serde(default)]
+    pub sheets: Sheets,
     /// Threats that are still where they were found.
     pub threats: usize,
     /// "on" (running), "stopped" (wanted, not running) or "off".
@@ -104,6 +143,7 @@ pub fn status_of(
             .filter(|c| c.needs_attention())
             .map(|c| c.text.clone())
             .collect(),
+        sheets: Sheets::of(&v.checks),
         threats: report.map_or(0, |r| r.findings.iter().filter(|f| !f.quarantined).count()),
         watch: match watch {
             State::Running => "on",
@@ -271,6 +311,15 @@ mod tests {
         assert_eq!(s.headline, "Worth a look");
         assert_eq!(s.sentence, "Worth a look: no scan yet");
         assert_eq!(s.attention, vec!["No scan yet".to_string()]);
+        // No scan is about the files; the other sheets are all right.
+        assert_eq!(
+            (
+                s.sheets.network.as_str(),
+                s.sheets.programs.as_str(),
+                s.sheets.files.as_str()
+            ),
+            ("ok", "ok", "warn")
+        );
         assert_eq!((s.watch.as_str(), s.last_scan, s.threats), ("on", 0, 0));
         assert_eq!(s.busy.as_deref(), Some("Checking new files"));
         assert_eq!(

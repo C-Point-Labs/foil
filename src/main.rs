@@ -42,7 +42,7 @@ Usage:
                        it does not), folder:PATH, port:KEY or check:NAME
   foil --status [--json]
                        One line on whether this computer is protected (exit 1 if not);
-                       --json prints what the shield in the bar reads
+                       --json prints what the mark in the bar reads
   foil --activity [N]  What Foil did, newest first: the last 20 entries, or N
   foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
   foil --scan [--full] [PATH…]
@@ -56,7 +56,7 @@ Usage:
                        The background watch: checks files as they arrive, games Steam
                        installs or updates, and your folders once a day
   foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]
-                       Add \"Scan With Foil\" to the file manager, the shield to Omarchy's
+                       Add \"Scan With Foil\" to the file manager, the mark to Omarchy's
                        bar, and start the background watch (bin/install runs this);
                        remove takes all three away
   foil --geoip         Download or refresh the DB-IP city database for the map

@@ -4,7 +4,7 @@
   "name": "Foil",
   "version": "0.1.0",
   "author": "C-Point Labs",
-  "description": "Foil's verdict as a shield in the bar: calm when nothing needs you, the urgent color when something does.",
+  "description": "Foil's verdict as its three sheets in the bar: all bright when nothing needs you, and the sheet that does stands out, in the urgent color when action is needed.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": { "displayName": "Foil", "description": "Whether this computer is protected, as Foil sees it. Click to open Foil.", "category": "Status", "allowMultiple": false, "defaultSection": "right" }

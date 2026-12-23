@@ -9,7 +9,7 @@
 # and sets up Foil's place in the desktop again.
 #
 # Foil then puts itself where you will meet it (foil --integrate): "Scan With
-# Foil" in the file manager's right-click menu (Folio, or Files), its shield
+# Foil" in the file manager's right-click menu (Folio, or Files), its mark
 # in Omarchy's bar, and the background watch, a service of your own that
 # checks files as they arrive, games Steam installs or updates, and your
 # folders once a day. All of it lives in your home folder and needs no

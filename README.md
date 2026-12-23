@@ -23,7 +23,7 @@ On [Omarchy](https://omarchy.org), in a terminal:
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
 ```
 
-That is all. It builds Foil from source (a few minutes the first time, and it shows what it is doing). Then Foil is in the app launcher (Super+Space), its shield is in the bar and the background watch runs.
+That is all. It builds Foil from source (a few minutes the first time, and it shows what it is doing). Then Foil is in the app launcher (Super+Space), its mark is in the bar and the background watch runs.
 
 - **Password**: asked once, for the small helper that changes the firewall. Decline it and Foil asks again the first time you block something.
 - **Update**: in Foil, the gear, then **Check for updates**. Foil builds the new version in the background and restarts itself. Or `foil --update`.
@@ -92,7 +92,7 @@ What Foil does not do: it does not stop a file from being opened before it is ch
 | [Running programs](docs/programs.md) | The signs Foil looks for |
 | [Scanning and quarantine](docs/scanning.md) | What is scanned, where quarantined files go |
 | [Doing something about it](docs/acting.md) | Every action, and how it is undone |
-| [Foil in the desktop](docs/desktop.md) | The file manager, the background watch, the bar's shield |
+| [Foil in the desktop](docs/desktop.md) | The file manager, the background watch, the bar's mark |
 | [Second opinion](docs/second-opinion.md) | The agents, and exactly what is sent |
 | [Command line](docs/command-line.md) | `foil --status`, `foil --scan` and the rest |
 | [Developing Foil](docs/develop.md) | Tests, screenshots, a map of the source |

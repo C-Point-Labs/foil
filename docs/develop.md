@@ -56,7 +56,7 @@ Overrides for testing:
 | `src/files.rs` | **Scan With Foil** for file managers: `--menu`, and Folio's plugin commands |
 | `src/beacon.rs` | Foil's status in one file, for the bar and `--status` |
 | `src/desk.rs` | Desktop notifications and opening the window from a process that has none |
-| `src/integrate.rs` | Foil's place in the desktop: the file manager entries, the bar's shield, the watch (`integrations/` holds their files) |
+| `src/integrate.rs` | Foil's place in the desktop: the file manager entries, the bar's mark, the watch (`integrations/` holds their files) |
 | `src/settings.rs` | Settings, from `settings.json` |
 | `src/status.rs` | The checks behind the verdict, each with its fix; the one-line verdict, and `--self-check` |
 | `src/setup.rs` | Setting up from the window in the background: the city database, the helper's software requests, and how far each got |

@@ -3,10 +3,12 @@ import qs.Commons
 import qs.Ui
 import "omakit"
 
-// Foil's shield in the bar. It shows the verdict Foil's window gives, read
-// from the one small file Foil writes it to. The file is followed, never
-// polled: no timer and no program runs while the shield sits there. A click
-// opens Foil; a right-click opens the list of what Foil did.
+// Foil's mark in the bar: its three sheets, the network on top, the running
+// programs in the middle, the files at the bottom. It shows the verdict
+// Foil's window gives, and on which sheet, read from the one small file Foil
+// writes it to. The file is followed, never polled: no timer and no program
+// runs while the mark sits there. A click opens Foil; a right-click opens the
+// list of what Foil did.
 //
 // It uses nothing of the shell beyond the bar's own button, so it runs on
 // every Omarchy that has plugins, and its words are English, as Foil's are.
@@ -24,15 +26,17 @@ BarWidget {
   // The state word of a click that could not open Foil; empty otherwise.
   property string problem: ""
 
-  // A check mark when nothing needs attention, an exclamation mark when
-  // something does, a magnifier while Foil checks something, and an empty
-  // shield when Foil is not watching or has not looked yet.
-  readonly property string glyph: {
-    if (!seen.known) return "\u{F0499}"
-    if (seen.level === "bad") return "\u{F0ECC}"
-    if (seen.busy !== "") return "\u{F0D9A}"
-    if (seen.level === "warn") return "\u{F0ECC}"
-    return seen.watch === "on" ? "\u{F0565}" : "\u{F0499}"
+  // While Foil checks something the mark is the font's sheets under a
+  // magnifier; a threat is never hidden behind it.
+  readonly property bool searching: seen.known && seen.busy !== "" && seen.level !== "bad"
+  readonly property string glyph: "\u{F1206}"
+  // Faded as a whole: Foil has not looked, is not watching, or what needs a
+  // look is the watch itself and no sheet.
+  readonly property bool faded: {
+    if (!seen.known) return true
+    if (seen.busy !== "") return false
+    if (seen.level === "ok") return seen.watch !== "on"
+    return seen.sheets.every(level => level === "ok")
   }
 
   // The verdict, then what needs attention, then what Foil is doing or the
@@ -65,7 +69,7 @@ BarWidget {
   // tooltip holds, and a file that is not Foil's status reads as no status.
   function read(report) {
     var s = parsed(report)
-    if (!isStatus(s)) return { known: false, level: "", headline: "", attention: [], more: 0, watch: "off", busy: "", latest: "" }
+    if (!isStatus(s)) return { known: false, level: "", headline: "", attention: [], sheets: ["ok", "ok", "ok"], more: 0, watch: "off", busy: "", latest: "" }
     var items = Array.isArray(s.attention) ? s.attention : []
     var shown = firstLines(items)
     return {
@@ -73,6 +77,7 @@ BarWidget {
       level: s.level,
       headline: line(s.headline, 40),
       attention: shown,
+      sheets: sheetLevels(s.sheets),
       more: Math.max(0, items.length - shown.length),
       watch: ["on", "stopped", "off"].indexOf(s.watch) < 0 ? "off" : s.watch,
       busy: line(s.busy, lineLength - 5),
@@ -91,6 +96,13 @@ BarWidget {
   function isStatus(s) {
     if (!s || typeof s !== "object") return false
     return s.v === 1 && ["ok", "warn", "bad"].indexOf(s.level) >= 0
+  }
+
+  // How the three sheets stand, from the top one down. A file without them
+  // (an older Foil's) or with anything else in their place reads as all right.
+  function sheetLevels(sheets) {
+    var of = sheets && typeof sheets === "object" ? sheets : {}
+    return [of.network, of.programs, of.files].map(level => level === "warn" || level === "bad" ? level : "ok")
   }
 
   // The first three things that need attention, a line each.
@@ -141,13 +153,28 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
+    // The text is what makes the button a button; it is painted only while
+    // Foil checks something, and the mark is drawn in its slot otherwise.
     text: root.glyph
-    active: root.seen.level === "bad" || root.problem !== ""
-    dimmed: !root.seen.known || (root.seen.level === "ok" && root.seen.watch !== "on" && root.seen.busy === "")
+    labelVisible: root.searching
+    fixedWidth: root.bar && root.bar.vertical ? -1 : Style.bar.iconSlot
+    fixedHeight: root.bar && root.bar.vertical ? Style.bar.iconSlot : -1
+    active: root.problem !== ""
+    dimmed: root.faded
     tooltipText: root.tip
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) recordOpener.start()
       else if (mouseButton !== Qt.MiddleButton) opener.start()
+    }
+
+    Mark {
+      anchors.centerIn: parent
+      visible: !root.searching
+      size: Style.bar.iconSize
+      scale: button.pressScale
+      color: root.problem !== "" ? button.activeColor : button.foreground
+      urgent: button.activeColor
+      levels: root.seen.sheets
     }
   }
 }

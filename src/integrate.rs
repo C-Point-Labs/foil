@@ -1,5 +1,5 @@
 //! Foil's place in the desktop, put there by Foil itself: "Scan With Foil"
-//! in the file manager, the shield in Omarchy's bar, and the background
+//! in the file manager, the mark in Omarchy's bar, and the background
 //! watch. `foil --integrate` sets up all three (what `bin/install` runs),
 //! `foil --integrate remove` takes them away again; each can be left out.
 //!
@@ -41,7 +41,7 @@ fn watch_line(can_scan: bool) -> &'static str {
 
 /// The widget's files, as they are in this program. `Paths.qml` is not
 /// among them: it is written with this computer's paths (`bar_paths`).
-const BAR_FILES: [(&str, &str); 7] = [
+const BAR_FILES: [(&str, &str); 8] = [
     (
         "manifest.json",
         include_str!("../integrations/omarchy/com.cpointlabs.foil/manifest.json"),
@@ -54,6 +54,10 @@ const BAR_FILES: [(&str, &str); 7] = [
     (
         "BarWidget.qml",
         include_str!("../integrations/omarchy/com.cpointlabs.foil/BarWidget.qml"),
+    ),
+    (
+        "Mark.qml",
+        include_str!("../integrations/omarchy/com.cpointlabs.foil/Mark.qml"),
     ),
     (
         "StatusFile.qml",
@@ -347,7 +351,7 @@ pub fn bar_dir() -> PathBuf {
     config_home().join("omarchy/plugins").join(BAR_ID)
 }
 
-/// Remembers that the shield was put on the bar once, so a later install
+/// Remembers that the mark was put on the bar once, so a later install
 /// leaves it where the person moved it, or off the bar when they took it
 /// away.
 fn bar_placed() -> PathBuf {
@@ -383,7 +387,7 @@ pub fn bar_paths(foil: &str, status: &str) -> String {
     )
 }
 
-/// Put the shield on the bar, at the right. The shell is first told to
+/// Put the mark on the bar, at the right. The shell is first told to
 /// read its plugins again, and gets a moment to do so: it does not know a
 /// widget that was written an instant ago.
 fn put_on_bar() -> bool {
@@ -491,7 +495,7 @@ pub fn cli(args: &[String]) -> ExitCode {
         }
     }
 
-    // The watch first: the shield then starts out with it running.
+    // The watch first: the mark then starts out with it running.
     if has("--no-watch") {
         println!("Background watch: left as it is.");
     } else if !crate::settings::current().watch {
@@ -517,16 +521,16 @@ pub fn cli(args: &[String]) -> ExitCode {
                 // whether they take it off the bar, is theirs to decide.
                 let placed = bar_placed();
                 if !fresh && placed.exists() {
-                    println!("Bar: Foil's shield is up to date.");
+                    println!("Bar: Foil's mark is up to date.");
                 } else if put_on_bar() {
                     let _ = std::fs::create_dir_all(crate::scan::state_dir())
                         .and_then(|()| std::fs::write(&placed, ""));
                     println!(
-                        "Bar: Foil's shield is on the bar. It turns to the warning colour when something needs you; a click opens Foil."
+                        "Bar: Foil's mark is on the bar. It shows which of Foil's three sheets needs you; a click opens Foil."
                     );
                 } else {
                     println!(
-                        "Bar: Foil's shield is installed, but the bar did not answer, so it is not on it yet. The next install puts it there."
+                        "Bar: Foil's mark is installed, but the bar did not answer, so it is not on it yet. The next install puts it there."
                     );
                 }
             }
@@ -620,7 +624,7 @@ pub fn facts() -> Vec<String> {
         format!(
             "bar:      {}",
             match (there(bar_dir()), on_path("omarchy")) {
-                (true, _) => "Foil's shield is installed in Omarchy's shell",
+                (true, _) => "Foil's mark is installed in Omarchy's shell",
                 (false, true) => "not in Omarchy's bar (foil --integrate adds it)",
                 (false, false) => "no Omarchy shell here",
             }
@@ -757,6 +761,7 @@ mod tests {
         // with it.
         for (component, file) in [
             ("StatusFile {", "StatusFile.qml"),
+            ("Mark {", "Mark.qml"),
             ("Run {", "omakit/Run.qml"),
         ] {
             assert!(qml.contains(component), "{component}");

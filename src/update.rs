@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn the_end_of_an_update_is_read_from_what_it_said() {
         let said: Vec<String> = [
-            "Bar: Foil's shield is up to date.",
+            "Bar: Foil's mark is up to date.",
             "Now installed: foil 0.1.0 (f08bbb4d4ac9)",
         ]
         .map(String::from)

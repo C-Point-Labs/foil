@@ -69,7 +69,46 @@ pub enum Kind {
     SuspiciousPrograms,
 }
 
+/// One of the window's three sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    Network,
+    Programs,
+    Files,
+}
+
 impl Kind {
+    /// The sheet a check is about; none for what is about Foil itself
+    /// (the map's database, the background watch).
+    pub fn sheet(self) -> Option<Sheet> {
+        match self {
+            Kind::Scanner
+            | Kind::ScannerMissing
+            | Kind::SlowScanner
+            | Kind::Signatures
+            | Kind::NoSignatures
+            | Kind::OldSignatures
+            | Kind::Scan
+            | Kind::NoScan
+            | Kind::ScanFailed
+            | Kind::OldScan
+            | Kind::Threats => Some(Sheet::Files),
+            Kind::Ports
+            | Kind::OpenPorts
+            | Kind::Firewall
+            | Kind::FirewallOff
+            | Kind::FirewallMissing
+            | Kind::FirewallUnreadable => Some(Sheet::Network),
+            Kind::SuspiciousPrograms => Some(Sheet::Programs),
+            Kind::MapMissing
+            | Kind::MapUnreadable
+            | Kind::MapOld
+            | Kind::Watch
+            | Kind::WatchStopped
+            | Kind::WatchOff => None,
+        }
+    }
+
     pub const ALL: [Kind; 24] = [
         Kind::Scanner,
         Kind::ScannerMissing,
