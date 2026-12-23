@@ -918,9 +918,42 @@ impl Painter for Strata {
             let (x0, y0, x1, _) = cell(x.cells[0]);
             g.p((x0 + x1) / 2.0, y0, z1)
         };
+        // Everything else runs from a file outside those folders (`/usr`,
+        // `/opt`): the system's own, a tray beside the sheet. The programs
+        // that talk, work or count get their thread from there, so no
+        // program that stands out hangs loose.
+        let (sx0, sx1, sd) = (-106.0, -66.0, 60.0);
+        let elsewhere = groups.iter().filter(|x| seed_of(x).is_none()).count();
+        if elsewhere > 0 {
+            let sys = g.corners(sx0, 0.0, sx1, sd, z0);
+            poly(cr, &sys);
+            pen::set_a(cr, t.fg, 0.06);
+            let _ = cr.fill();
+            poly(cr, &sys);
+            pen::set_a(cr, t.muted, 0.8);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+            let name = pen::text(&pc, "system", NOTE, false);
+            let n = pen::text(&pc, &elsewhere.to_string(), NOTE, false);
+            let (nw, _) = pen::size(&name);
+            let at = g.p(sx0, 0.0, z0);
+            let lx = at.0.max(4.0);
+            out.text(&name, lx, at.1 + 5.0, t.muted);
+            out.text(&n, lx + nw + 7.0, at.1 + 5.0, t.muted);
+        }
+        let tray_cell = |x: &Group| -> (f64, f64, f64, f64) {
+            let k = spot(x.name) as usize;
+            let cx = sx0 + 6.0 + (k % 3) as f64 * 11.0;
+            let cy = 8.0 + ((k / 3) % 3) as f64 * 16.0;
+            (cx, cy, cx + 8.0, cy + 12.0)
+        };
         for x in &groups {
-            let Some((_, c, r)) = seed_of(x) else {
-                continue;
+            // A thread from the tray is quieter: it passes the captions.
+            let ((x0, y0, x1, y1), quiet) = match seed_of(x) {
+                Some((_, c, r)) => (file_cell(c, r), 1.0),
+                None if x.bad => (tray_cell(x), 1.0),
+                None if x.conns > 0 || x.cpu >= 1.0 => (tray_cell(x), 0.45),
+                None => continue,
             };
             let col = colour(x);
             let fade = if focused && !stands_out(x.name) {
@@ -928,7 +961,6 @@ impl Painter for Strata {
             } else {
                 1.0
             };
-            let (x0, y0, x1, y1) = file_cell(c, r);
             poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
             pen::set_a(cr, if x.conns > 0 || x.bad { col } else { t.strong }, fade);
             let _ = cr.fill();
@@ -941,7 +973,11 @@ impl Painter for Strata {
                 let _ = cr.stroke();
             }
             rise(cr, from, to);
-            pen::set_a(cr, col, if x.bad { 1.0 } else { 0.75 } * fade * threads);
+            pen::set_a(
+                cr,
+                col,
+                if x.bad { 1.0 } else { 0.75 } * fade * threads * quiet,
+            );
             cr.set_line_width(if x.bad { 2.0 } else { 1.1 });
             let _ = cr.stroke();
         }
