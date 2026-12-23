@@ -22,6 +22,35 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 `FOIL_SRC` puts the source somewhere else, and `FOIL_REF` installs another branch or a tag.
 
+## Updating
+
+```sh
+foil --update
+```
+
+The installed Foil carries the install script, so this needs nothing but Foil itself. It fetches the newest source into `~/.local/src/foil`, and:
+
+- when the Foil you have is built from exactly that source, it says so and builds nothing (`foil --version` names the commit; `--force` builds again all the same);
+- it only ever moves the source forward, and stops when that folder holds changes of your own;
+- it builds first and puts the new Foil in place in one move afterwards, so a build that fails leaves the Foil you have as it was;
+- it restarts the background watch on the new Foil and leaves your settings, history and quarantine alone.
+
+## Removing
+
+```sh
+foil --uninstall
+```
+
+This too needs nothing but Foil itself: no source folder, no download. In this order:
+
+1. The firewall helper, with every block Foil added. This is the one step that asks for your password. When it is declined or fails, nothing else is removed, so Foil is still there to try again with.
+2. Foil's place in the desktop: the file manager's menu entry, the shield in the bar, the background watch.
+3. Foil itself, its launcher entry, icon and status file.
+4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
+5. The source in `~/.local/src/foil`, unless it holds changes of your own.
+
+It ends with **Foil is removed.**, or says what is still there. When Foil itself is already gone but something of it is left, the install line with `--uninstall` fetches the same script and finishes the job.
+
 ## By hand
 
 ```sh

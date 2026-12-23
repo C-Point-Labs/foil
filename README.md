@@ -11,7 +11,7 @@ and your network, as three sheets in one window.
 
 [![CI](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml/badge.svg)](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml)
 
-[Install](#install) · [What you see](#three-sheets-one-window) · [Acting on it](#do-something-about-it) · [Keys](#keys) · [Security model](docs/security.md)
+[Install](#install) · [Made for Omarchy](#made-for-omarchy) · [What you see](#three-sheets-one-window) · [Acting on it](#do-something-about-it) · [Keys](#keys) · [Security model](docs/security.md)
 
 <img src="docs/img/overview.webp" alt="Foil's window: a map of the places this computer talks to, above a sheet of running programs, above a sheet of scanned files, with the last 24 hours below and what needs attention on the right">
 
@@ -20,6 +20,9 @@ and your network, as three sheets in one window.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
 ```
+
+> [!NOTE]
+> **Foil is made for [Omarchy](https://omarchy.org)** (Arch Linux with Hyprland), and that is where it is tested and supported. It does not run on macOS or Windows. [Other Linux systems](#made-for-omarchy): partly, and by hand.
 
 Foil is a native app (Rust, GTK 4, libadwaita) that answers one question, *is this computer all right?*, and lets you act on the answer without opening a terminal. It scans your files with ClamAV, watches every running program for what malware does, shows every connection and open port with the program behind it, and keeps doing so in the background. Nothing leaves your computer unless you ask an AI agent for a second opinion, and Foil itself never runs as root.
 
@@ -84,7 +87,7 @@ Everything Foil changed is listed under **Changes Foil made**, each with **Remov
 
 ## Install
 
-On Omarchy (or any Arch Linux with GTK 4.14+ and libadwaita 1.5+):
+On Omarchy:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
@@ -104,13 +107,34 @@ git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 
 | | |
 |---|---|
-| **Update** | Run the same line again (or `git pull && bin/install`). |
-| **Remove** | `curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get \| bash -s -- --uninstall` (or `bin/install --uninstall`). It takes away Foil, its place in the desktop, its firewall helper and every block Foil added, and asks before deleting your settings, history and quarantine. |
+| **Update** | `foil --update`. It gets the newest source, builds it and puts it in place; when you already have the newest, it says so and builds nothing. A build that fails leaves the Foil you have untouched. (The install line again does the same.) |
+| **Remove** | `foil --uninstall`. It takes away Foil, its place in the desktop, its firewall helper with every block Foil added, and the source it was built from, and asks about each thing Foil kept: your settings, the history, the quarantine, the city database. `--purge` deletes those without asking, `--keep-data` keeps them. It ends by saying whether Foil is really gone. |
 | **Password** | Asked once, for the small helper that changes the firewall: the only part that runs as root. Decline it and Foil sets the helper up from its window the first time you block something. |
 | **Virus scanner** | Foil scans with ClamAV, and installs it from its window when it is missing. |
 | **Map** | The city database for the map (DB-IP, about 125 MB) is a one-click download in the window, or add `--geoip` to the install. Lookups stay offline. |
 
 Options, the first run and what each step does: [Installing, updating and removing](docs/install.md).
+
+## Made for Omarchy
+
+Foil is built on what Omarchy brings, and sets itself up with it:
+
+| Foil uses | For | Without it |
+|---|---|---|
+| `pacman` | Installing the virus scanner and the firewall from the window, uninstalling a program's package, knowing which program files no package installed | You install ClamAV and ufw yourself; those rows and that sign are absent |
+| `ufw` | Reading the firewall, blocking an address, closing a port | No firewall check and no blocking |
+| systemd (user services) and polkit | The background watch; the password prompt for the firewall helper | No background watch; no firewall changes |
+| `/proc` | Connections, open ports and running programs | Nothing: this is why Foil is Linux only |
+| Omarchy's theme, bar and Folio | Foil in your theme's colours, the shield in the bar, **Scan With Foil** in the file manager | Foil looks like a plain libadwaita app; Files (Nautilus) still gets the menu entry |
+
+So, where does it run?
+
+| System | |
+|---|---|
+| **Omarchy** | Yes. Everything on this page, and the only system Foil is tested on by hand. |
+| **Arch Linux and its relatives** (EndeavourOS, CachyOS, Manjaro) | Should work: the same package manager and the same paths. Without Omarchy there is no shield in the bar and no theme to follow. Not tested. |
+| **Other Linux** (Fedora, Debian, Ubuntu) | Partly, and by hand. Foil builds and passes its tests on Ubuntu 24.04 on every push, and scanning, the network and the running programs need nothing of Arch. But the one-line install refuses without `pacman`, and nothing that installs or uninstalls software works. Install GTK 4.14+, libadwaita 1.5+, Rust 1.89+ and ClamAV yourself, then `bin/install`. Not supported. |
+| **macOS, Windows, BSD** | No. Foil reads Linux's `/proc`, changes `ufw` and runs as a systemd service. |
 
 ## Keys
 
@@ -160,6 +184,8 @@ foil --self-check        # every check Foil does, no window
 foil --scan [PATH...]    # scan, and save the result for the dashboard; exit 1 if infected
 foil --processes         # running programs that look suspicious, and why
 foil --activity          # what Foil did, newest first
+foil --update            # the newest Foil from GitHub; builds nothing when you have it
+foil --uninstall         # remove Foil; asks about your settings, history and quarantine
 ```
 
 All of them, with the firewall commands: [Command line](docs/command-line.md).

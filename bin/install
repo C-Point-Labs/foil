@@ -21,8 +21,18 @@
 # addresses anywhere.
 # --uninstall removes Foil again; it asks before deleting your settings,
 # history, quarantine and the city database, and keeps them by default.
+# With --purge it deletes them without asking, with --keep-data it keeps
+# them without asking. The installed Foil carries this script, so
+# `foil --uninstall` does the same with no source folder at all.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+# In Foil's source when run from it. Removing Foil needs no source: the
+# installed Foil runs this script by itself (foil --uninstall).
+root=$(dirname "$0")/..
+in_source=0
+if [[ -f $root/Cargo.toml && -d $root/helper ]]; then
+  cd "$root"
+  in_source=1
+fi
 
 if ((EUID == 0)); then
   echo "Run bin/install as yourself, not as root or with sudo: Foil installs into your home folder and asks for your password itself when it needs it." >&2
@@ -63,13 +73,21 @@ ask() {
 }
 
 uninstall() {
+  # The helper first: it is the one part that needs your password. Without
+  # it nothing else is taken away, so Foil is still there to try again with.
+  if [[ -x $helper_installed ]]; then
+    echo "Removing Foil's firewall helper needs your password (it is the only part that runs as root):"
+    if ! remove_helper; then
+      echo "The firewall helper was not removed, so nothing else was either. Run foil --uninstall again." >&2
+      return 1
+    fi
+  fi
   # While Foil is still there to do it: out of the file manager's menu and
   # the bar, and the background watch stopped.
   if [[ -x $bin_dir/foil ]]; then
     "$bin_dir/foil" --integrate remove ||
       echo "Foil could not take itself out of the file manager, the bar or its background watch; see above." >&2
   fi
-  remove_helper || echo "The firewall helper was not removed; run bin/install --remove-helper to try again." >&2
   rm -f "$bin_dir/foil" "$apps/$app.desktop" "$metainfo/$app.metainfo.xml" "$helper_staged" "$papercraft"
   # What says how things are right now would go on saying it with nobody
   # there to keep it true: the verdict for the bar, the watch's note and
@@ -91,7 +109,9 @@ uninstall() {
   [[ -e $geoip ]] && what+=("the city database for the map") && where+=("$geoip")
   local i
   for i in "${!what[@]}"; do
-    if ask "Also delete ${what[i]} (${where[i]})?"; then
+    if [[ $data == keep ]]; then
+      echo "Kept ${what[i]} in ${where[i]}."
+    elif [[ $data == purge ]] || ask "Also delete ${what[i]} (${where[i]})?"; then
       rm -rf -- "${where[i]}"
       echo "Deleted ${where[i]}."
     else
@@ -99,9 +119,28 @@ uninstall() {
     fi
   done
   rmdir "$data_home/foil" 2>/dev/null || true
+
+  # The source the one-line install fetched (bin/get), when nothing in it
+  # is your own. Last: this script may be running from it.
+  local src=${FOIL_SRC:-$HOME/.local/src/foil}
+  if [[ -d $src/.git && -f $src/bin/install && -f $src/data/$app.desktop ]]; then
+    if [[ -z $(git -C "$src" status --porcelain 2>/dev/null) ]]; then
+      cd / && rm -rf -- "$src"
+      echo "Removed Foil's source ($src)."
+    else
+      echo "Kept $src: it holds changes of your own."
+    fi
+  fi
+
+  # Said plainly, so a half-done removal is never taken for a whole one.
+  if [[ -e $bin_dir/foil || -e $helper_installed ]]; then
+    echo "Foil is not fully removed: see above." >&2
+    return 1
+  fi
+  echo "Foil is removed."
 }
 
-build=1 geoip=0 helper=1
+build=1 geoip=0 helper=1 mode=install data=ask
 integrate=()
 for arg in "$@"; do
   case $arg in
@@ -109,11 +148,21 @@ for arg in "$@"; do
     --geoip) geoip=1 ;;
     --no-helper) helper=0 ;;
     --no-menu | --no-bar | --no-watch) integrate+=("$arg") ;;
-    --remove-helper) remove_helper; exit 0 ;;
-    --uninstall) uninstall; exit 0 ;;
-    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall]" >&2; exit 2 ;;
+    --remove-helper) mode=remove-helper ;;
+    --uninstall) mode=uninstall ;;
+    --purge) data=purge ;;
+    --keep-data) data=keep ;;
+    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
   esac
 done
+case $mode in
+  remove-helper) remove_helper; exit ;;
+  uninstall) uninstall; exit ;;
+esac
+if ((!in_source)); then
+  echo "Installing needs Foil's source: run bin/install inside it, or foil --update." >&2
+  exit 1
+fi
 
 if ((build)); then
   # The helper first: Foil carries its SHA-256 and only ever sets up a copy
@@ -121,8 +170,15 @@ if ((build)); then
   (cd helper && cargo build --release --locked --quiet)
   FOIL_HELPER_SHA256=$(sha256sum helper/target/release/foil-helper | cut -d' ' -f1)
   export FOIL_HELPER_SHA256
+  # The commit this Foil is built from, for `foil --version` and so that an
+  # update knows when there is nothing new.
+  FOIL_COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
+  export FOIL_COMMIT
   cargo build --release --locked --quiet
-  install -Dm755 target/release/foil "$bin_dir/foil"
+  # In place in one move: a Foil that is running keeps its own file, and a
+  # build that failed above has changed nothing.
+  install -Dm755 target/release/foil "$bin_dir/foil.new"
+  mv -f "$bin_dir/foil.new" "$bin_dir/foil"
 
   # The helper: a copy Foil can set up from its window, and (with your
   # password) the root-owned one the firewall changes go through (the one

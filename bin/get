@@ -10,7 +10,11 @@
 #
 # Everything after "bash -s --" goes to bin/install: --geoip, --no-helper,
 # --no-menu, --no-bar, --no-watch, and --uninstall to remove Foil again
-# (the source folder goes with it).
+# (the source folder goes with it; --purge also deletes your settings,
+# history and quarantine without asking). When the Foil that is installed
+# is already built from the newest source, nothing is built; --force builds
+# it again all the same. An installed Foil does both by itself:
+# foil --update and foil --uninstall.
 #
 #   FOIL_SRC   where the source goes (default ~/.local/src/foil)
 #   FOIL_REPO  where it comes from (default the repository on GitHub)
@@ -29,23 +33,37 @@ main() {
     exit 1
   fi
 
-  local arg uninstall=0
+  local arg uninstall=0 force=0
+  local -a pass=()
   for arg in "$@"; do
-    [[ $arg == --uninstall ]] && uninstall=1
+    case $arg in
+      --uninstall) uninstall=1 ;;
+      --force) force=1 ;;
+      *) pass+=("$arg") ;;
+    esac
   done
 
   if ((uninstall)); then
-    if [[ -x $src/bin/install ]]; then
-      # With the terminal as input, so its questions can be answered.
-      if (exec </dev/tty) 2>/dev/null; then
-        "$src/bin/install" --uninstall </dev/tty
-      else
-        "$src/bin/install" --uninstall
-      fi
-      remove_source "$src"
+    # With the terminal as input, so its questions can be answered.
+    local tty=/dev/stdin
+    (exec </dev/tty) 2>/dev/null && tty=/dev/tty
+    local help=""
+    [[ -x $HOME/.local/bin/foil ]] && help=$("$HOME/.local/bin/foil" --help 2>/dev/null || true)
+    if [[ $help == *--uninstall* ]]; then
+      # The installed Foil removes itself; it needs nothing from here.
+      "$HOME/.local/bin/foil" "$@" <"$tty"
+    elif [[ -x $src/bin/install ]]; then
+      FOIL_SRC=$src "$src/bin/install" "$@" <"$tty"
     else
-      echo "Foil's source is not in $src, so there is nothing here to uninstall it with. Run bin/install --uninstall in the folder you installed it from." >&2
-      exit 1
+      # Neither Foil nor its source is here: fetch the script that removes
+      # what an install leaves behind, run it, and take it away again.
+      command -v git >/dev/null || { echo "git is needed to fetch Foil's uninstaller." >&2; exit 1; }
+      local tmp
+      tmp=$(mktemp -d)
+      # shellcheck disable=SC2064
+      trap "rm -rf -- '$tmp'" EXIT
+      git clone --quiet --depth 1 --branch "$ref" "$repo" "$tmp/foil"
+      FOIL_SRC=$src "$tmp/foil/bin/install" "$@" <"$tty"
     fi
     return
   fi
@@ -91,20 +109,19 @@ main() {
     git clone --quiet --depth 1 --branch "$ref" "$repo" "$src"
   fi
 
-  echo "Building Foil (a first build takes a few minutes)"
-  "$src/bin/install" "$@"
-}
-
-# The source folder, when it is the one this script made: a git checkout
-# with nothing in it that git does not know.
-remove_source() {
-  local src=$1
-  if [[ -d $src/.git && -z $(git -C "$src" status --porcelain 2>/dev/null) ]]; then
-    rm -rf -- "$src"
-    echo "Removed Foil's source ($src)."
-  else
-    echo "Kept $src: it holds changes of your own."
+  # Nothing new, and the Foil that is installed is built from exactly this:
+  # leave it. --force builds again all the same.
+  local head installed=""
+  head=$(git -C "$src" rev-parse --short=12 HEAD)
+  [[ -x $HOME/.local/bin/foil ]] && installed=$("$HOME/.local/bin/foil" --version 2>/dev/null || true)
+  if ((!force)) && ((${#pass[@]} == 0)) && [[ $installed == *"($head)"* ]]; then
+    echo "Foil is up to date: $installed"
+    return
   fi
+
+  echo "Building Foil (a first build takes a few minutes)"
+  "$src/bin/install" "${pass[@]}"
+  echo "Now installed: $("$HOME/.local/bin/foil" --version 2>/dev/null || echo "see above")"
 }
 
 main "$@"

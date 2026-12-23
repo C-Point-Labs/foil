@@ -68,6 +68,13 @@ Usage:
   foil --processes [--all] [--json]
                        The running programs Foil finds suspicious, and why;
                        exit 1 when one is
+  foil --update [--force]
+                       Get the newest Foil from GitHub, build and install it;
+                       nothing is built when this one is the newest
+  foil --uninstall [--purge | --keep-data]
+                       Remove Foil, its place in the desktop and its firewall
+                       helper. Asks about your settings, history and quarantine;
+                       --purge deletes them, --keep-data keeps them
   foil --version
 ";
 
@@ -90,9 +97,11 @@ fn main() -> std::process::ExitCode {
         Some("--processes") => procs::cli(&args[1..]),
         Some("--firewall" | "--block" | "--unblock") => firewall::cli(&args),
         Some("--version") => {
-            println!("foil {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", version());
             std::process::ExitCode::SUCCESS
         }
+        Some("--update") => script(include_str!("../bin/get"), &args[1..]),
+        Some("--uninstall") => script(include_str!("../bin/install"), &args),
         Some("-h" | "--help") => {
             print!("{HELP}");
             std::process::ExitCode::SUCCESS
@@ -102,6 +111,62 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(3)
         }
     }
+}
+
+/// "foil 0.1.0 (commit)": the commit when `bin/install` built this Foil.
+fn version() -> String {
+    match option_env!("FOIL_COMMIT").filter(|c| !c.is_empty()) {
+        Some(c) => format!("foil {} ({c})", env!("CARGO_PKG_VERSION")),
+        None => format!("foil {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// Run one of the install scripts this Foil carries (`bin/get` to update,
+/// `bin/install` to uninstall), so neither needs the source folder to be
+/// anywhere. The script goes to a file only this user can read, in a folder
+/// of its own, and takes this process's place with the terminal as it is.
+fn script(text: &str, args: &[String]) -> std::process::ExitCode {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::process::CommandExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    // bin/install steps to the folder above its own: give it one.
+    let dir = base.join(format!("foil-script-{}", std::process::id()));
+    let made = std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .and_then(|()| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.join("bin"))
+        })
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(dir.join("bin/run"))
+        })
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = made {
+        eprintln!("foil: could not prepare the script: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    // Bash reads the whole of a script this small before it runs it, so
+    // the script takes its own folder away first thing.
+    let err = std::process::Command::new("/usr/bin/bash")
+        .arg("-c")
+        .arg(r#"script=$(cat "$1/bin/run") && rm -rf -- "$1" && shift && eval "$script""#)
+        .arg("foil")
+        .arg(&dir)
+        .args(args)
+        .exec();
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("foil: could not run the script: {err}");
+    std::process::ExitCode::FAILURE
 }
 
 /// The window, in this process, on `page` when one is given.
