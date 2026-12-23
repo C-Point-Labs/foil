@@ -2,6 +2,7 @@
 <component type="desktop-application">
   <id>com.cpointlabs.Foil</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
   <name>Foil</name>
   <summary>Security at a glance for your desktop</summary>
   <description>

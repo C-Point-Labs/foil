@@ -1263,9 +1263,8 @@ impl App {
         gapp.send_notification(Some(note.id), &n);
     }
 
-    /// The About dialog: name, version, what Foil is, and the data and
-    /// programs it builds on, with their terms. No issue link: Foil's
-    /// repository is not public.
+    /// The About dialog: name, version, what Foil is, its licence and where
+    /// it lives, and the data and programs it builds on, with their terms.
     pub fn about(&self) {
         let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
             return;
@@ -1275,6 +1274,9 @@ impl App {
         d.set_application_icon(APP_ID);
         d.set_version(env!("CARGO_PKG_VERSION"));
         d.set_developer_name("C-Point Labs");
+        d.set_license_type(gtk::License::MitX11);
+        d.set_website("https://github.com/C-Point-Labs/foil");
+        d.set_issue_url("https://github.com/C-Point-Labs/foil/issues");
         d.set_comments(ABOUT);
         for (title, text) in ABOUT_CREDITS {
             d.add_legal_section(title, None, gtk::License::Custom, Some(text));

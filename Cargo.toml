@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Security at a glance for Omarchy: virus scan, network monitor, firewall and an AI second opinion"
 repository = "https://github.com/C-Point-Labs/foil"
+license = "MIT"
 # let-chains need 1.88; File::lock (history, quarantine and report locks) 1.89.
 rust-version = "1.89"
 

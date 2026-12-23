@@ -209,3 +209,7 @@ bin/shots OUT     # the real window offscreen, at several widths and states, as 
 - IP geolocation by [DB-IP](https://db-ip.com), "IP to City Lite", licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded on request (from the window, `foil --geoip` or `bin/install --geoip`), not included in Foil.
 - Coastlines from [Natural Earth](https://www.naturalearthdata.com) 1:110m land, public domain, simplified by `design/land.py`.
 - Virus scanning by [ClamAV](https://www.clamav.net).
+
+## License
+
+[MIT](LICENSE) © 2026 C-Point Labs.
