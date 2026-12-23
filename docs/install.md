@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 ## Updating
 
-From the window: the gear, **Foil**, **Update Foil…**. It opens a terminal with the command below, so the build shows its progress there.
+From the window: the gear, then **Update** at the foot of the panel. It opens a terminal with the command below, so the build shows its progress there.
 
 ```sh
 foil --update
@@ -39,7 +39,7 @@ The installed Foil carries the install script, so this needs nothing but Foil it
 
 ## Removing
 
-From the window: the gear, **Foil**, **Remove Foil…**. The page says everything that goes, then opens a terminal with the command below; the window closes.
+From the window: the gear, then **Remove…** at the foot of the panel. The page says everything that goes, then opens a terminal with the command below; the window closes.
 
 ```sh
 foil --uninstall

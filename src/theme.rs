@@ -744,12 +744,15 @@ button.foil-pick.off { opacity: 0.55; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
 .foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }
 .foil-promise { margin-top: 8px; }
-button.foil-link {
-  padding: 10px 0; margin: 0; min-height: 0; border: none; border-radius: 0;
-  border-bottom: 1px solid @foil_hair; background: none; box-shadow: none;
-  font-weight: 400; color: @foil_fg; transition: background-color 120ms;
+.foil-sec-cap {
+  margin-top: 26px; margin-bottom: 2px; font-size: 0.8em; font-weight: 600;
+  letter-spacing: 0.1em; text-transform: uppercase; color: @foil_muted;
 }
-button.foil-link:hover { background-color: @foil_hover; }
+.foil-sheet-foot {
+  padding: 10px 24px; border-top: 1px solid @foil_hair;
+  background-color: alpha(@foil_fg, 0.03);
+}
+.foil-sheet-foot button.foil-b.quiet { padding: 0 8px; }
 button.foil-row.foil-act { border-bottom: none; padding: 0; min-height: 0; }
 button.foil-row.foil-act:hover { background-color: @foil_hover; }
 .foil-seg > button {

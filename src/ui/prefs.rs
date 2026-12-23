@@ -199,36 +199,18 @@ fn setting(title: &str, line: &str, control: &impl IsA<gtk::Widget>, beside: boo
     if !beside {
         b.append(control);
     }
-    b.append(&text(line, &["foil-muted", "foil-small"]));
+    // A name that says it all needs no line under it.
+    if !line.is_empty() {
+        b.append(&text(line, &["foil-muted", "foil-small"]));
+    }
     b
 }
 
 fn section(title: &str) -> gtk::Label {
-    let l = text(title, &["foil-h2", "foil-sec"]);
+    // A quiet caption, so the settings under it are what stands out.
+    let l = text(title, &["foil-sec-cap"]);
     l.set_accessible_role(gtk::AccessibleRole::Heading);
     l
-}
-
-/// A row that leads somewhere else: the panel gives way to it. Spaced and
-/// ruled like every other setting, with an arrow where a switch would be.
-fn link_row(title: &str, line: &str, go: impl Fn() + 'static) -> gtk::Button {
-    let row = gtk::Button::new();
-    row.add_css_class("foil-link");
-    row.set_focus_on_click(false);
-    row.set_cursor_from_name(Some("pointer"));
-    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let words = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    words.set_hexpand(true);
-    words.append(&text(title, &["foil-strong"]));
-    words.append(&text(line, &["foil-muted", "foil-small"]));
-    inner.append(&words);
-    let arrow = gtk::Label::new(Some("→"));
-    arrow.add_css_class("foil-muted");
-    arrow.set_valign(gtk::Align::Center);
-    inner.append(&arrow);
-    row.set_child(Some(&inner));
-    row.connect_clicked(move |_| go());
-    row
 }
 
 /// What a confirmed action did, and how to take it back, if it can be.
@@ -449,12 +431,7 @@ impl Prefs {
                 send(Setting::BackgroundOpacity(p));
             });
         }
-        body.append(&setting(
-            "Background opacity",
-            "How much of the desktop shows through.",
-            &slider,
-            false,
-        ));
+        body.append(&setting("Background opacity", "", &slider, false));
         let motion = {
             let send = send.clone();
             Seg::new("Motion", &["System", "On", "Off"], move |i| {
@@ -478,12 +455,7 @@ impl Prefs {
                 send(Setting::RefreshSecs(REFRESH_CHOICES[i]))
             })
         };
-        body.append(&setting(
-            "Refresh",
-            "How often connections are read.",
-            &refresh.root,
-            true,
-        ));
+        body.append(&setting("Refresh", "", &refresh.root, true));
         let show_local = gtk::Switch::new();
         show_local.update_property(&[gtk::accessible::Property::Label("Count local connections")]);
         {
@@ -606,7 +578,7 @@ impl Prefs {
                 .connect_active_notify(move |s| send(Setting::Notifications(s.is_active())));
         }
         body.append(&setting(
-            "Notifications",
+            "Desktop notifications",
             "When a scan ends or finds a threat while Foil is not in front.",
             &notifications,
             true,
@@ -660,7 +632,7 @@ impl Prefs {
         ));
 
         // Scan.
-        body.append(&section("Scan"));
+        body.append(&section("Reset"));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset folders to Foil's defaults",
@@ -690,7 +662,6 @@ impl Prefs {
                 (Action::ResetExpected, back)
             },
         ));
-        body.append(&section("All settings"));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset all settings",
@@ -708,49 +679,52 @@ impl Prefs {
             },
         ));
 
-        // Foil itself, last: which one this is, getting the newest, and
-        // taking it off this computer.
-        body.append(&section("Foil"));
-        let weak = Rc::downgrade(app);
-        body.append(&link_row(
-            "Update Foil…",
-            "The newest from GitHub, in a terminal.",
-            move || {
-                if let Some(app) = weak.upgrade() {
-                    app.close_prefs();
-                    app.run(inspector::Cmd::UpdateFoil);
-                }
-            },
-        ));
-        let weak = Rc::downgrade(app);
-        body.append(&link_row(
-            "Remove Foil…",
-            "Says first what goes, and asks what to keep.",
-            move || {
-                if let Some(app) = weak.upgrade() {
-                    app.close_prefs();
-                    app.run(inspector::Cmd::RemoveFoil);
-                }
-            },
-        ));
-        let weak = Rc::downgrade(app);
-        body.append(&link_row(
-            "About Foil",
-            &format!("{} · licence and credits", crate::version()),
-            move || {
-                if let Some(app) = weak.upgrade() {
-                    app.close_prefs();
-                    app.about();
-                }
-            },
-        ));
-
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_vexpand(true);
         scroll.set_child(Some(&body));
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
+        // Foil itself, always in view under the settings: which one this
+        // is, getting the newest, and taking it off this computer.
+        let foot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        foot.add_css_class("foil-sheet-foot");
+        let which = text(
+            &crate::version(),
+            &["foil-muted", "foil-small", "foil-tnum"],
+        );
+        which.set_wrap(false);
+        which.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        which.set_hexpand(true);
+        which.set_tooltip_text(Some(
+            "The Foil that is running, and the commit it was built from",
+        ));
+        foot.append(&which);
+        let update = inspector::button("Update", None);
+        update.set_tooltip_text(Some("Get the newest Foil from GitHub, in a terminal"));
+        let about = inspector::button("About", None);
+        about.add_css_class("quiet");
+        let remove = inspector::button("Remove…", None);
+        remove.add_css_class("quiet");
+        remove.set_tooltip_text(Some("Says what goes, then asks"));
+        for (b, what) in [(&update, 0), (&about, 1), (&remove, 2)] {
+            b.set_valign(gtk::Align::Center);
+            let weak = Rc::downgrade(app);
+            b.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.close_prefs();
+                    match what {
+                        0 => app.run(inspector::Cmd::UpdateFoil),
+                        1 => app.about(),
+                        _ => app.run(inspector::Cmd::RemoveFoil),
+                    }
+                }
+            });
+        }
+        foot.append(&about);
+        foot.append(&remove);
+        foot.append(&update);
+        sheet.append(&foot);
         // As wide as the side panel it takes the place of, and narrower with
         // the window.
         let clamp = adw::Clamp::new();
