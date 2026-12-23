@@ -89,8 +89,6 @@ pub enum Cmd {
     /// Find the package this program file came from, show what removing
     /// it does, then ask.
     Uninstall(String),
-    /// Get the newest Foil, in a terminal.
-    UpdateFoil,
     /// Show what removing Foil does, then ask.
     RemoveFoil,
     /// Show the file in the file manager, selected in its folder.

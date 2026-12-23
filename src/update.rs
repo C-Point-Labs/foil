@@ -1,0 +1,188 @@
+//! Foil updating itself from its window: the same `foil --update` as in a
+//! terminal, run in the background, with each step said as it starts and
+//! the new Foil opened in place of this one at the end.
+//!
+//! Nothing here needs a password. The one part of an install that does (the
+//! firewall helper, when it changed) is left out when nobody can be asked,
+//! and Foil sets it up from its window the first time it is needed.
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// How an update ended well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// This Foil is the newest: nothing was built.
+    Newest,
+    /// A newer Foil is in place, at `exe`; this one still runs.
+    Installed { version: String, exe: PathBuf },
+}
+
+/// What a line of the update's output means for the person waiting.
+pub fn step_of(line: &str) -> Option<&'static str> {
+    // A step's line is bold in a terminal: the words are what counts.
+    let line = line.trim();
+    let line = line.strip_prefix("\u{1b}[1m").unwrap_or(line);
+    if line.starts_with("Updating Foil's source") || line.starts_with("Getting Foil's source") {
+        Some("Getting the newest")
+    } else if line.starts_with("1/3") {
+        Some("Building the helper")
+    } else if line.starts_with("2/3") {
+        Some("Building Foil")
+    } else if line.starts_with("3/3") {
+        Some("Installing")
+    } else if line.starts_with("Getting the city database") {
+        Some("Getting the city database")
+    } else {
+        None
+    }
+}
+
+/// The version an update's output says is in place now.
+fn installed_version(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("Now installed: "))
+        .map(str::to_string)
+}
+
+/// The sentence to show when the update failed: what it last said.
+fn reason(errors: &[String], lines: &[String]) -> String {
+    let last = |v: &[String]| {
+        v.iter()
+            .rev()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    last(errors)
+        .or_else(|| last(lines))
+        .unwrap_or_else(|| "The update stopped without saying why.".into())
+}
+
+/// Update Foil, blocking (call it off the main thread). `step` is told what
+/// is being done as each part starts.
+pub fn run(step: &dyn Fn(&'static str)) -> Result<Outcome, String> {
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file())
+        .ok_or("Foil could not find its own program file.")?;
+    step("Looking for a newer Foil");
+    // In a session of its own, so nothing in it can ask for a password on
+    // the terminal Foil may have been started from, where nobody would
+    // see the question: the update goes on without that step instead.
+    let start = |mut c: Command| {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let mut apart = Command::new("setsid");
+    apart.arg("--wait").arg(&exe).arg("--update");
+    let mut plain = Command::new(&exe);
+    plain.arg("--update");
+    let mut child = start(apart)
+        .or_else(|_| start(plain))
+        .map_err(|e| format!("Foil could not start its update: {e}."))?;
+    let stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || -> Vec<String> {
+        stderr
+            .map(|e| BufReader::new(e).lines().map_while(Result::ok).collect())
+            .unwrap_or_default()
+    });
+    let mut lines = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(s) = step_of(&line) {
+                step(s);
+            }
+            lines.push(line);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("The update could not be followed: {e}."))?;
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(reason(&errors, &lines));
+    }
+    if lines.iter().any(|l| l.starts_with("Foil is up to date")) {
+        return Ok(Outcome::Newest);
+    }
+    match installed_version(&lines) {
+        Some(version) => Ok(Outcome::Installed { version, exe }),
+        None => Err(reason(&errors, &lines)),
+    }
+}
+
+/// Open the Foil at `exe` as soon as this one has ended. The caller ends
+/// this Foil right after: a second window of the same Foil would only bring
+/// the old one to the front.
+pub fn open_after_this_one(exe: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"n=0; while kill -0 "$1" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n+1)); done; exec "$2""#)
+        .arg("foil-restart")
+        .arg(std::process::id().to_string())
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group: it outlives this Foil.
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Foil could not open itself again: {e}. Open it from the launcher."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_step_of_the_update_is_said_in_plain_words() {
+        assert_eq!(
+            step_of("Updating Foil's source in /home/a/.local/src/foil"),
+            Some("Getting the newest")
+        );
+        assert_eq!(
+            step_of("1/3  Building the firewall helper"),
+            Some("Building the helper")
+        );
+        assert_eq!(
+            step_of("\u{1b}[1m2/3  Building Foil (a first build…)\u{1b}[0m"),
+            Some("Building Foil")
+        );
+        assert_eq!(
+            step_of("3/3  Installing (built in 12 s)"),
+            Some("Installing")
+        );
+        assert_eq!(step_of("   Compiling foil v0.1.0"), None);
+    }
+
+    #[test]
+    fn the_end_of_an_update_is_read_from_what_it_said() {
+        let said: Vec<String> = [
+            "Bar: Foil's shield is up to date.",
+            "Now installed: foil 0.1.0 (f08bbb4d4ac9)",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            installed_version(&said).as_deref(),
+            Some("foil 0.1.0 (f08bbb4d4ac9)")
+        );
+        assert_eq!(installed_version(&[]), None);
+        // A failure says what the update last said, errors first.
+        let errors = vec!["error: could not compile `foil`".to_string(), String::new()];
+        assert_eq!(reason(&errors, &said), "error: could not compile `foil`");
+        assert_eq!(
+            reason(&[], &said),
+            "Now installed: foil 0.1.0 (f08bbb4d4ac9)"
+        );
+        assert!(reason(&[], &[]).contains("without saying why"));
+    }
+}

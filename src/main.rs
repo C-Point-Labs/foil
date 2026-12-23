@@ -30,6 +30,7 @@ mod steam;
 mod theme;
 mod ui;
 mod uninstall;
+mod update;
 mod watch;
 
 const HELP: &str = "Foil: security at a glance for Omarchy
@@ -102,6 +103,22 @@ fn main() -> std::process::ExitCode {
         }
         Some("--update") => script(include_str!("../bin/get"), &args[1..]),
         Some("--uninstall") => script(include_str!("../bin/install"), &args),
+        // The update as the window runs it, a line per step: for checking
+        // that path without a window.
+        Some("--update-steps") => match update::run(&|step| println!("step: {step}")) {
+            Ok(update::Outcome::Newest) => {
+                println!("newest");
+                std::process::ExitCode::SUCCESS
+            }
+            Ok(update::Outcome::Installed { version, exe }) => {
+                println!("installed: {version} at {}", exe.display());
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some("-h" | "--help") => {
             print!("{HELP}");
             std::process::ExitCode::SUCCESS

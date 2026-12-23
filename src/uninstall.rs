@@ -119,44 +119,32 @@ pub fn open(package: &str) -> Result<(), String> {
     }
 }
 
-/// What Foil does to itself from its window, in the user's terminal: there
-/// the build shows its progress, the password is asked, and the questions
-/// about what to keep are answered.
+/// Foil removing itself, in the user's terminal: there the password is
+/// asked and the questions about what to keep are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Own {
-    Update,
     Remove,
 }
 
 impl Own {
-    fn word(self) -> &'static str {
-        match self {
-            Own::Update => "--update",
-            Own::Remove => "--uninstall",
-        }
-    }
-
     /// The command as the page that asks shows it.
     pub fn command(self) -> String {
-        format!("foil {}", self.word())
+        "foil --uninstall".into()
     }
 
     /// Arguments for `xdg-terminal-exec`: a titled window that stays open
     /// when the command ends, so what it did stays readable.
     pub fn terminal_args(self, foil: &std::path::Path) -> Vec<String> {
         vec![
-            match self {
-                Own::Update => "--title=Foil: update".to_string(),
-                Own::Remove => "--title=Foil: remove".to_string(),
-            },
+            "--title=Foil: remove".to_string(),
             "--hold".into(),
             "--".into(),
             foil.display().to_string(),
-            self.word().into(),
+            "--uninstall".into(),
         ]
     }
 
-    /// Open the user's terminal with this Foil updating or removing itself.
+    /// Open the user's terminal with this Foil removing itself.
     pub fn open(self) -> Result<(), String> {
         let foil = std::env::current_exe()
             .ok()
@@ -238,19 +226,18 @@ mod tests {
     }
 
     #[test]
-    fn foil_updates_and_removes_itself_by_its_own_file() {
+    fn foil_removes_itself_by_its_own_file() {
         let foil = std::path::Path::new("/home/a/.local/bin/foil");
         assert_eq!(
-            Own::Update.terminal_args(foil),
+            Own::Remove.terminal_args(foil),
             [
-                "--title=Foil: update",
+                "--title=Foil: remove",
                 "--hold",
                 "--",
                 "/home/a/.local/bin/foil",
-                "--update"
+                "--uninstall"
             ]
         );
-        assert_eq!(Own::Remove.terminal_args(foil)[4], "--uninstall");
         assert_eq!(Own::Remove.command(), "foil --uninstall");
     }
 }

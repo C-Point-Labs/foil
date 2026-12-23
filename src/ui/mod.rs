@@ -930,6 +930,16 @@ impl App {
         w.prefs.open();
     }
 
+    /// End this Foil so the new one can open in its place: a scan in
+    /// progress is stopped, then the application quits.
+    fn end_for_restart(&self) {
+        self.scan_stopped.set(true);
+        self.act(Action::StopScan);
+        if let Some(app) = gtk::gio::Application::default() {
+            app.quit();
+        }
+    }
+
     fn close_prefs(&self) {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
@@ -1613,27 +1623,6 @@ impl App {
         match cmd {
             Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
                 self.ask_own(inspector::Ask::Quarantine { path });
-            }
-            Cmd::UpdateFoil => {
-                if self.demo {
-                    self.tell(
-                        "A terminal would open with foil --update.".to_string(),
-                        Tone::Plain,
-                        None,
-                    );
-                    return;
-                }
-                self.act_then(
-                    Action::Own(crate::uninstall::Own::Update),
-                    Some(Box::new(|app: &App, r| match r {
-                        Ok(_) => app.tell(
-                            "A terminal is open with the update. When it says Foil is installed, close this window and open Foil again to use the new one.".to_string(),
-                            Tone::Plain,
-                            None,
-                        ),
-                        Err(e) => app.tell(e, Tone::Warn, None),
-                    })),
-                );
             }
             Cmd::RemoveFoil => self.ask_own(inspector::Ask::RemoveFoil),
             Cmd::Uninstall(path) => {

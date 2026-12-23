@@ -1,7 +1,7 @@
 //! Settings: a centred sheet over the dimmed window, in Foil's own hairline
 //! style. Every change is in force at once; there is no Save button.
 
-use super::{App, inspector};
+use super::{App, Tone, inspector};
 use crate::model::{Action, AgentChoice, AgentInfo, Language, Model, Motion, Setting, Settings};
 use crate::settings::{OPACITY_MAX, OPACITY_MIN, REFRESH_CHOICES};
 use gtk::glib;
@@ -700,25 +700,123 @@ impl Prefs {
             "The Foil that is running, and the commit it was built from",
         ));
         foot.append(&which);
-        let update = inspector::button("Update", None);
-        update.set_tooltip_text(Some("Get the newest Foil from GitHub, in a terminal"));
+        let update = gtk::Button::with_label("Update");
+        update.add_css_class("foil-b");
+        update.set_focus_on_click(false);
+        update.set_cursor_from_name(Some("pointer"));
+        update.set_valign(gtk::Align::Center);
+        update.set_tooltip_text(Some(
+            "Get the newest Foil from GitHub. It is built here, and Foil opens again on it.",
+        ));
         let about = inspector::button("About", None);
         about.add_css_class("quiet");
         let remove = inspector::button("Remove…", None);
         remove.add_css_class("quiet");
         remove.set_tooltip_text(Some("Says what goes, then asks"));
-        for (b, what) in [(&update, 0), (&about, 1), (&remove, 2)] {
+        for (b, about_it) in [(&about, true), (&remove, false)] {
             b.set_valign(gtk::Align::Center);
             let weak = Rc::downgrade(app);
             b.connect_clicked(move |_| {
                 if let Some(app) = weak.upgrade() {
                     app.close_prefs();
-                    match what {
-                        0 => app.run(inspector::Cmd::UpdateFoil),
-                        1 => app.about(),
-                        _ => app.run(inspector::Cmd::RemoveFoil),
+                    if about_it {
+                        app.about();
+                    } else {
+                        app.run(inspector::Cmd::RemoveFoil);
                     }
                 }
+            });
+        }
+        // Update: in the background, each step said here as it starts. When
+        // a newer Foil is in place the same button opens it, in place of
+        // this one. No terminal, nothing to start again by hand.
+        {
+            use crate::update::Outcome;
+            type Shared =
+                std::sync::Arc<std::sync::Mutex<(&'static str, Option<Result<Outcome, String>>)>>;
+            let ready: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
+            let weak = Rc::downgrade(app);
+            let (which, said) = (which.clone(), said.clone());
+            update.connect_clicked(move |btn| {
+                let Some(app) = weak.upgrade() else { return };
+                // A newer Foil is in place: open it and end this one.
+                if let Some(exe) = ready.borrow().clone() {
+                    match crate::update::open_after_this_one(&exe) {
+                        Ok(()) => app.end_for_restart(),
+                        Err(e) => {
+                            said.set_label(&e);
+                            said.set_visible(true);
+                        }
+                    }
+                    return;
+                }
+                if app.demo {
+                    which.set_label("A demo: nothing to update");
+                    return;
+                }
+                said.set_visible(false);
+                btn.set_sensitive(false);
+                btn.set_label("Updating…");
+                let shared: Shared = Default::default();
+                {
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let s2 = shared.clone();
+                        let r = crate::update::run(&move |step| {
+                            s2.lock().unwrap_or_else(|e| e.into_inner()).0 = step;
+                        });
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(r);
+                    });
+                }
+                let began = std::time::Instant::now();
+                let (btn, which, said, ready, weak) = (
+                    btn.clone(),
+                    which.clone(),
+                    said.clone(),
+                    ready.clone(),
+                    weak.clone(),
+                );
+                glib::timeout_add_local(Duration::from_millis(200), move || {
+                    let (step, done) = {
+                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        (s.0, s.1.take())
+                    };
+                    let Some(done) = done else {
+                        let t = began.elapsed().as_secs();
+                        which.set_label(&format!("{step}… {}:{:02}", t / 60, t % 60));
+                        return glib::ControlFlow::Continue;
+                    };
+                    btn.set_sensitive(true);
+                    match done {
+                        Ok(Outcome::Newest) => {
+                            which.set_label(&format!("Up to date · {}", crate::version()));
+                            btn.set_label("Update");
+                        }
+                        Ok(Outcome::Installed { version, exe }) => {
+                            which.set_label(&format!("Ready: {version}"));
+                            btn.set_label("Restart Foil");
+                            btn.add_css_class("pri");
+                            btn.set_tooltip_text(Some("Open the new Foil in place of this one"));
+                            ready.replace(Some(exe));
+                            if let Some(app) = weak.upgrade() {
+                                app.tell(
+                                    "A newer Foil is in place. Restart Foil, under Settings, to use it.",
+                                    Tone::Plain,
+                                    None,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            which.set_label("The update did not work");
+                            btn.set_label("Try again");
+                            said.set_label(&format!(
+                                "The update did not work; the Foil you have is untouched. {e}"
+                            ));
+                            said.set_visible(true);
+                        }
+                    }
+                    glib::ControlFlow::Break
+                });
             });
         }
         foot.append(&about);

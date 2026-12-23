@@ -107,7 +107,7 @@ git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 
 | | |
 |---|---|
-| **Update** | In the window: the gear, then **Update** at the foot of the panel (it opens a terminal that shows the build as it goes). Or `foil --update` yourself. It gets the newest source, builds it and puts it in place; when you already have the newest, it says so and builds nothing. A build that fails leaves the Foil you have untouched. (The install line again does the same.) |
+| **Update** | In the window: the gear, then **Update** at the foot of the panel. Foil gets and builds the newest in the background, says each step there, and **Restart Foil** opens the new one in place of the old. Or `foil --update` yourself. It gets the newest source, builds it and puts it in place; when you already have the newest, it says so and builds nothing. A build that fails leaves the Foil you have untouched. (The install line again does the same.) |
 | **Remove** | In the window: the gear, then **Remove…** at the foot of the panel (it says what goes, then opens a terminal). Or `foil --uninstall` yourself. It takes away Foil, its place in the desktop, its firewall helper with every block Foil added, and the source it was built from, and asks about each thing Foil kept: your settings, the history, the quarantine, the city database. `--purge` deletes those without asking, `--keep-data` keeps them. It ends by saying whether Foil is really gone. |
 | **Password** | Asked once, for the small helper that changes the firewall: the only part that runs as root. Decline it and Foil sets the helper up from its window the first time you block something. |
 | **Virus scanner** | Foil scans with ClamAV, and installs it from its window when it is missing. |
