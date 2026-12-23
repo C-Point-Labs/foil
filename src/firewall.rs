@@ -795,6 +795,7 @@ fn demo_facts() -> software::Facts {
         services: false,
         socket: None,
         ufw: variant != "firewall-missing",
+        lists: true,
     }
 }
 

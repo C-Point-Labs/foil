@@ -1,0 +1,21 @@
+{
+  "Scan With Foil": "Scan With Foil",
+  "Foil is scanning %1…": "Foil is scanning %1…",
+  "1 threat": "1 threat",
+  "%1 threats": "%1 threats",
+  "Nothing was selected to scan.": "Nothing was selected to scan.",
+  "Threat found: %1 (%2). Foil is open on it.": "Threat found: %1 (%2). Foil is open on it.",
+  "%1 threats found in %2. Foil is open on them.": "%1 threats found in %2. Foil is open on them.",
+  "Foil could not scan %1: %2": "Foil could not scan %1: %2",
+  "%1 is over the scanner's size limit, so it was not scanned.": "%1 is over the scanner's size limit, so it was not scanned.",
+  "%1 could not be read, so it was not scanned.": "%1 could not be read, so it was not scanned.",
+  "%1 holds nothing to scan.": "%1 holds nothing to scan.",
+  "No threats in %1. It has not changed since Foil last found it clean.": "No threats in %1. It has not changed since Foil last found it clean.",
+  "No threats in %1.": "No threats in %1.",
+  "%1 holds no files to scan.": "%1 holds no files to scan.",
+  "No threats in %1: 1 file checked.": "No threats in %1: 1 file checked.",
+  "No threats in %1: %2 files checked.": "No threats in %1: %2 files checked.",
+  "No threats in %1: %2 checked, %3 not scanned (too large or unreadable).": "No threats in %1: %2 checked, %3 not scanned (too large or unreadable).",
+  "Foil has no virus scanner yet. Foil is open: it can install one there.": "Foil has no virus scanner yet. Foil is open: it can install one there.",
+  "Foil's scanner has no virus signatures yet. Foil is open: it can download them there.": "Foil's scanner has no virus signatures yet. Foil is open: it can download them there."
+}

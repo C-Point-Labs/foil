@@ -16,6 +16,7 @@ mod inspector;
 mod labels;
 mod notify;
 mod prefs;
+mod record;
 mod search;
 use glyph::Glyph;
 mod text;
@@ -64,6 +65,14 @@ pub enum Target {
     /// One check behind the verdict (no scanner, the firewall off, the city
     /// database missing): its page says what is wrong and offers the fix.
     Check(crate::status::Kind),
+    /// What Foil did: every scan with what set it off, newest first.
+    Activity,
+    /// What Foil checks and how, and what it does not.
+    Coverage,
+    /// A running program, by `procs::Program::key`.
+    Process(String),
+    /// Every running program, those with a sign first.
+    Programs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +145,9 @@ pub struct App {
     /// Each read of the model is numbered; an older one never replaces a newer.
     reload_seq: Cell<u64>,
     applied_seq: Cell<u64>,
+    /// The page the window was started on (`foil --show PAGE`), until the
+    /// first model is read: only then is there something to show on it.
+    start_page: RefCell<Option<String>>,
     /// What the drawings' labels were last sized for (see `after_change`).
     layout_key: RefCell<String>,
     /// A scan was running at the last model: its end gets a notice.
@@ -240,7 +252,11 @@ fn standalone() -> bool {
     std::env::var_os("FOIL_SMOKE_MS").is_some() || std::env::var_os("FOIL_STANDALONE").is_some()
 }
 
-pub fn run() -> glib::ExitCode {
+/// Open the window, on `page` when one is given (the same names a click on
+/// a notification carries). With a Foil window open already, that one
+/// comes forward on the page and this returns.
+pub fn run(page: Option<String>) -> glib::ExitCode {
+    let page = page.filter(|p| !p.is_empty());
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(if standalone() {
@@ -249,13 +265,32 @@ pub fn run() -> glib::ExitCode {
             gio::ApplicationFlags::empty()
         })
         .build();
-    app.connect_activate(|gapp| {
+    // A window opened by another Foil since this one was asked for: the
+    // page goes there, as a click on a notification would send it.
+    if let Some(page) = &page
+        && app.register(gio::Cancellable::NONE).is_ok()
+        && app.is_remote()
+    {
+        app.activate_action("show", Some(&page.to_variant()));
+        return glib::ExitCode::SUCCESS;
+    }
+    app.connect_activate(move |gapp| {
         if let Some(w) = gapp.active_window() {
             w.present();
             return;
         }
         let app = build(gapp);
         notifications(gapp, &app);
+        if let Some(page) = &page {
+            app.start_on(page.clone());
+        }
+        // A file manager that came after Foil was installed gets its entry
+        // (the background watch does the same at login, when it runs).
+        if !standalone() && std::env::var_os("FOIL_DEMO").is_none() {
+            std::thread::spawn(|| {
+                crate::integrate::keep_up();
+            });
+        }
         let w = app.w.borrow().as_ref().map(|w| w.window.clone());
         if let Some(window) = w {
             let keep = RefCell::new(Some(app.clone()));
@@ -381,6 +416,9 @@ impl App {
         }
         self.notice.replace(None);
         let old = self.sel.replace(t.clone());
+        if self.showing_programs() {
+            self.reload();
+        }
         self.prev_sel.replace(old);
         self.fade_start.set(now_us());
         self.render();
@@ -1158,10 +1196,14 @@ impl App {
         // Added folders have now been looked at.
         self.unscanned.borrow_mut().clear();
         let stopped = self.scan_stopped.replace(false);
+        // A scan of one folder says what it scanned, not what the list holds.
+        let chosen = self.model.borrow().chosen_scan.clone();
         let text = if stopped {
             "Scan stopped. What was checked so far stays checked.".to_string()
         } else if let Some(e) = self.scan_error.borrow().clone() {
             format!("The scan did not finish: {e}")
+        } else if let Some(c) = &chosen {
+            c.text.clone()
         } else {
             text::scan_summary(&self.model.borrow())
         };
@@ -1170,9 +1212,10 @@ impl App {
         self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
         // A scan stopped on purpose needs no word on the desktop.
         if !stopped {
-            let note = match self.scan_error.borrow().clone() {
-                Some(e) => notify::scan_failed(&e),
-                None => notify::scan_finished(&self.model.borrow()),
+            let note = match (self.scan_error.borrow().clone(), &chosen) {
+                (Some(e), _) => notify::scan_failed(&e),
+                (None, Some(c)) if c.found == 0 => notify::chosen_scan_clean(&c.text),
+                (None, _) => notify::scan_finished(&self.model.borrow()),
             };
             self.notify(note);
         }
@@ -1252,7 +1295,18 @@ impl App {
         d.present(Some(&window));
     }
 
-    /// A notification was clicked: the window in front, on its page.
+    /// Start on `page`: once the first model is read, or at once on the
+    /// sample data, which is all there from the start.
+    fn start_on(&self, page: String) {
+        if self.demo {
+            self.show_from_notification(&page);
+        } else {
+            self.start_page.replace(Some(page));
+        }
+    }
+
+    /// A notification was clicked, or a page was asked for from outside
+    /// (the bar, the file manager): the window in front, on its page.
     fn show_from_notification(&self, uri: &str) {
         let target = (!uri.is_empty())
             .then(|| parse_target(uri, &self.model.borrow()))
@@ -1271,6 +1325,24 @@ impl App {
         }
     }
 
+    /// The window shows running programs now, so they are worth reading.
+    fn showing_programs(&self) -> bool {
+        let shown = self
+            .w
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.window.is_visible() && !w.window.is_suspended());
+        shown
+            && matches!(
+                &*self.sel.borrow(),
+                Some(
+                    Target::Programs
+                        | Target::Process(_)
+                        | Target::Check(crate::status::Kind::SuspiciousPrograms)
+                )
+            )
+    }
+
     /// Re-read the live model off the main thread. One read at a time; a
     /// request during one is done right after it, and a result older than
     /// the one shown is dropped.
@@ -1278,6 +1350,7 @@ impl App {
         if self.demo {
             return;
         }
+        crate::procs::set_looking(self.showing_programs());
         if self.reloading.replace(true) {
             self.reload_again.set(true);
             return;
@@ -1296,6 +1369,11 @@ impl App {
                 if *app.model.borrow() != m {
                     app.model.replace(m);
                     app.after_change();
+                }
+                // The page the window was started on, now that it is read.
+                let page = app.start_page.take();
+                if let Some(page) = page {
+                    app.show_from_notification(&page);
                 }
             }
             if app.reload_again.replace(false) {
@@ -2815,6 +2893,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         reload_again: Cell::new(false),
         reload_seq: Cell::new(0),
         applied_seq: Cell::new(0),
+        start_page: RefCell::new(None),
         layout_key: RefCell::new(String::new()),
         scan_was_running: Cell::new(false),
         known_threats: RefCell::new(None),
@@ -3529,6 +3608,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     w.prefs.show_agents();
                 }
             }
+            "prefs-background" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.prefs.show_background();
+                }
+            }
             s if s.starts_with("agent:") => {
                 let choice = match &s[6..] {
                     "off" => Some(model::AgentChoice::Off),
@@ -4166,6 +4250,10 @@ fn parse_target(s: &str, m: &Model) -> Option<Target> {
             Target::Quarantined(m.quarantine.get(rest.parse::<usize>().ok()?)?.id.clone())
         }
         "check" => Target::Check(crate::status::Kind::from_name(rest)?),
+        "activity" => Target::Activity,
+        "coverage" => Target::Coverage,
+        "process" => Target::Process(rest.into()),
+        "programs" => Target::Programs,
         _ => return None,
     })
 }
@@ -4181,6 +4269,10 @@ fn target_uri(t: &Target) -> String {
         Target::Signatures => "sig".into(),
         Target::Quarantined(id) => format!("quarantined:{id}"),
         Target::Check(k) => format!("check:{}", k.name()),
+        Target::Activity => "activity".into(),
+        Target::Coverage => "coverage".into(),
+        Target::Process(k) => format!("process:{k}"),
+        Target::Programs => "programs".into(),
     }
 }
 

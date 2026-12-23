@@ -95,7 +95,10 @@ impl Painter for Disc {
         let running = matches!(m.scan, ScanState::Running { .. });
         // No folder has a count yet: unknown, not zero. Shown as a quiet,
         // empty ring instead of equal slices that claim to mean something.
-        let uncounted = !running && !m.folders.is_empty() && m.folders.iter().all(|f| !f.counted);
+        let uncounted = !running
+            && !m.folders.is_empty()
+            && m.folders.iter().all(|f| !f.counted)
+            && super::text::counting(&m);
 
         let labels: Vec<_> = segs
             .iter()
@@ -104,7 +107,10 @@ impl Painter for Disc {
                     pen::text(&out.pc, &s.folder.label, 0.68, true),
                     pen::text(
                         &out.pc,
-                        &if !s.folder.counted {
+                        &if !s.folder.counted && s.folder.outside {
+                            // Nobody counts it: only a file in it was scanned.
+                            "not listed".to_string()
+                        } else if !s.folder.counted {
                             "counting…".to_string()
                         } else {
                             format!("{} files", thousands(s.folder.files))

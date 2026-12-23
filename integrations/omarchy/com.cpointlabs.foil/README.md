@@ -1,0 +1,26 @@
+# Foil's shield in Omarchy's bar
+
+This widget belongs to Foil, the security window for your desktop. It shows in the bar what Foil's window says about this computer:
+
+- a check mark: everything checks out, and Foil's background watch runs;
+- an exclamation mark: something needs you (in the bar's urgent colour when action is needed);
+- a magnifier: Foil is checking something right now;
+- a dim outline: the background watch is off, or Foil has not looked at this computer yet.
+
+The tooltip names what needs attention and the latest thing Foil did. A click opens Foil; a right click opens the list of what Foil did.
+
+## What it does on your computer
+
+- It reads one file, `~/.local/state/foil/status.json`, which Foil keeps up to date. It follows that file: there is no timer, and nothing runs while the shield sits in the bar.
+- A click starts Foil's window (`foil --show`) by the full path in `Paths.qml`, through the Run block in `omakit/`: a fixed list of words, no shell, a closed environment and a deadline.
+- It uses no network and writes nothing. Text from the status file is shown as plain text, cut to what a tooltip holds.
+
+## Installing
+
+Foil puts this folder in `~/.config/omarchy/plugins/com.cpointlabs.foil/` and the shield on the bar when Foil is installed (`bin/install` in Foil's repository, or `foil --integrate`). `Paths.qml` is written then, with the paths of this computer. The widget needs Foil: by itself the shield stays a dim outline.
+
+Where the shield sits is yours. Move it with `omarchy bar move com.cpointlabs.foil --section left` (or `center`, `right`); Foil leaves it where you put it.
+
+## Removing
+
+`foil --integrate remove` takes the shield off the bar and deletes this folder; uninstalling Foil (`bin/install --uninstall`) does the same. To take it off the bar and keep the rest of Foil as it is, run `omarchy plugin disable com.cpointlabs.foil`; installing Foil again does not put it back.

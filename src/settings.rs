@@ -146,6 +146,19 @@ pub struct Settings {
     /// Tell the desktop when a scan ends or finds something while the
     /// window is not in front.
     pub notifications: bool,
+    /// Keep watch while the window is closed (`watch`): check new and
+    /// changed files in the folder list as they arrive, check a game when
+    /// Steam installs or updates it, scan the folder list once a day, and
+    /// keep the 24-hour record going. Off: Foil only works while its window
+    /// is open.
+    pub watch: bool,
+    /// Move a file the background watch flags to quarantine at once,
+    /// instead of leaving that choice to the user. It can be put back.
+    pub quarantine_new: bool,
+    /// Tell the desktop when the background watch sees a program connected
+    /// to the internet that Foil had no note of (`outbound`). The record of
+    /// what Foil did says it either way.
+    pub first_connections: bool,
     /// Keys from a newer Foil, kept as they are.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
@@ -164,6 +177,9 @@ impl Default for Settings {
             endpoint_model: String::new(),
             answer_language: Language::Auto,
             notifications: true,
+            watch: true,
+            quarantine_new: false,
+            first_connections: true,
             unknown: serde_json::Map::new(),
         }
     }
@@ -183,6 +199,10 @@ pub enum Setting {
     EndpointModel(String),
     AnswerLanguage(Language),
     Notifications(bool),
+    /// Also starts or stops the background watch (`live`).
+    Watch(bool),
+    QuarantineNew(bool),
+    FirstConnections(bool),
 }
 
 impl Settings {
@@ -224,6 +244,9 @@ impl Settings {
             }
             Setting::AnswerLanguage(l) => self.answer_language = l,
             Setting::Notifications(b) => self.notifications = b,
+            Setting::Watch(b) => self.watch = b,
+            Setting::QuarantineNew(b) => self.quarantine_new = b,
+            Setting::FirstConnections(b) => self.first_connections = b,
         }
         Ok(())
     }
@@ -350,6 +373,13 @@ pub fn current() -> Settings {
 /// Why the settings file was not used, when it could not be read.
 pub fn problem() -> Option<String> {
     store().read().unwrap_or_else(|e| e.into_inner()).1.clone()
+}
+
+/// Read the settings from disk again: for a Foil that runs for days (the
+/// background watch) while another one, the window, changes them.
+pub fn reload() {
+    let fresh = Settings::load(&path());
+    *store().write().unwrap_or_else(|e| e.into_inner()) = fresh;
 }
 
 /// Change the settings and save them; in force at once.
@@ -509,6 +539,45 @@ mod tests {
         let (s, _) = Settings::load(&p);
         assert!(s.notifications);
         assert_eq!(s.refresh_secs, 5);
+    }
+
+    #[test]
+    fn first_connections_are_told_until_switched_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        // A file from before the switch existed: told.
+        std::fs::write(&p, r#"{"refresh_secs": 5}"#).unwrap();
+        assert!(Settings::load(&p).0.first_connections);
+        let mut s = Settings::default();
+        s.set(Setting::FirstConnections(false)).unwrap();
+        s.save(&p).unwrap();
+        let (back, _) = Settings::load(&p);
+        assert!(!back.first_connections);
+        assert_eq!(back.changed(), vec!["first_connections: false".to_string()]);
+    }
+
+    #[test]
+    fn the_watch_is_on_and_quarantining_by_itself_is_off_until_chosen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        // A file from before the watch existed: watching, never moving
+        // files on its own.
+        std::fs::write(&p, r#"{"refresh_secs": 5}"#).unwrap();
+        let (s, _) = Settings::load(&p);
+        assert!(s.watch && !s.quarantine_new);
+        let mut s = Settings::default();
+        s.set(Setting::Watch(false)).unwrap();
+        s.set(Setting::QuarantineNew(true)).unwrap();
+        s.save(&p).unwrap();
+        let (back, _) = Settings::load(&p);
+        assert!(!back.watch && back.quarantine_new);
+        assert_eq!(
+            back.changed(),
+            vec![
+                "quarantine_new: true".to_string(),
+                "watch: false".to_string()
+            ]
+        );
     }
 
     #[test]

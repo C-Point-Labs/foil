@@ -347,6 +347,28 @@ pub fn verdict(m: &Model) -> Vec<Piece> {
                     ));
                 }
             }
+        } else if check.kind == Kind::SuspiciousPrograms && !check.about.is_empty() {
+            // Each program a link to its own page.
+            let named: Vec<(String, Target)> = check
+                .about
+                .iter()
+                .filter_map(|k| m.processes.find(k))
+                .map(|s| (s.name.clone(), Target::Process(s.key.clone())))
+                .collect();
+            match named.as_slice() {
+                [(name, t)] => {
+                    out.push(Piece::Link(name.clone(), t.clone()));
+                    out.push(Piece::Text(" looks suspicious".into()));
+                }
+                [] => out.push(Piece::Link(in_sentence(part), Target::Check(check.kind))),
+                _ => {
+                    out.push(Piece::Text(format!(
+                        "{} programs look suspicious: ",
+                        named.len()
+                    )));
+                    out.extend(name_list(named));
+                }
+            }
         } else if check.kind.fix().is_some() {
             // Its page says what is wrong and offers the fix.
             out.push(Piece::Link(in_sentence(part), Target::Check(check.kind)));
@@ -371,6 +393,23 @@ pub fn plain(pieces: &[Piece]) -> String {
 mod tests {
     use super::*;
     use crate::model::demo;
+
+    #[test]
+    fn a_suspicious_program_is_named_with_a_link_to_its_page() {
+        let m = crate::ui::demo::model("process");
+        let v = verdict(&m);
+        assert_eq!(plain(&v), "Action needed: kdevtmpfsi looks suspicious");
+        assert!(v.contains(&Piece::Link(
+            "kdevtmpfsi".into(),
+            Target::Process("48211@9912345".into())
+        )));
+        // The review reaches it through its check.
+        assert!(
+            items(&m)
+                .iter()
+                .any(|i| i.target() == Target::Check(Kind::SuspiciousPrograms))
+        );
+    }
 
     #[test]
     fn tcp_and_udp_of_one_program_are_one_item() {

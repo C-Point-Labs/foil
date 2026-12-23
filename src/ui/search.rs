@@ -45,7 +45,7 @@ fn best<'a>(texts: impl IntoIterator<Item = &'a str>, q: &str) -> Option<u8> {
 fn all_folders(m: &Model) -> impl Iterator<Item = &Folder> {
     m.folders
         .iter()
-        .filter(|f| !f.removed)
+        .filter(|f| !f.outside)
         .flat_map(|f| std::iter::once(f).chain(f.children.iter()))
 }
 
@@ -64,6 +64,22 @@ fn check_words(kind: Kind) -> &'static [&'static str] {
             &["firewall", "ufw"]
         }
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => &["map", "city database", "globe"],
+        Kind::Watch | Kind::WatchStopped | Kind::WatchOff => &[
+            "background watch",
+            "watch",
+            "new files",
+            "steam",
+            "games",
+            "real-time",
+        ],
+        Kind::SuspiciousPrograms => &[
+            "programs",
+            "processes",
+            "running",
+            "malware",
+            "miner",
+            "suspicious",
+        ],
         Kind::Ports | Kind::OpenPorts | Kind::Threats => &[],
     }
 }
@@ -83,6 +99,35 @@ pub fn find(m: &Model, query: &str) -> Vec<Row> {
             hits.push((r, row));
         }
     };
+    // The running programs: the page, and each program by name or file,
+    // as the last look found them.
+    add(
+        best(["running programs", "processes", "programs", "tasks"], &q),
+        Row {
+            glyph: "·",
+            icon: None,
+            tone: Tone::Muted,
+            label: "Running programs".into(),
+            sub: "see every program and check any".into(),
+            target: Target::Programs,
+            button: None,
+        },
+    );
+    for p in &m.processes.programs {
+        let file = p.path().map(file_name).unwrap_or_default();
+        add(
+            best([p.name.as_str(), file, p.path().unwrap_or_default()], &q),
+            Row {
+                glyph: if p.counts() { "■" } else { "·" },
+                icon: None,
+                tone: if p.counts() { Tone::Bad } else { Tone::Muted },
+                label: format!("{} · {}", p.name, p.pid),
+                sub: format!("running program · {}", p.user),
+                target: Target::Process(p.key.clone()),
+                button: None,
+            },
+        );
+    }
     for f in all_folders(m) {
         for t in f.threats.iter().filter(|t| !t.quarantined) {
             add(

@@ -623,6 +623,7 @@ mod tests {
                 capped: false,
             }],
             warnings: Default::default(),
+            extra: vec![],
         };
         h.record_report(&r).unwrap();
         assert!(h.records().is_empty());

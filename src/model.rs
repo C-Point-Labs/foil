@@ -120,9 +120,11 @@ pub struct Folder {
     pub counted: bool,
     /// Came with Foil rather than added by the user. False for children.
     pub default: bool,
-    /// No longer in the folder list, but shown until the next scan because
-    /// the last scan found threats in it. False for children.
-    pub removed: bool,
+    /// Not in the folder list: taken out of it, or never in it and scanned
+    /// on its own (from the file manager, or by the background watch). It
+    /// is shown only while a threat found in it is still there. False for
+    /// children.
+    pub outside: bool,
     pub threats: Vec<Threat>,
     /// First-level subfolders, largest first; loose files are one entry
     /// labelled "other". Their `children` are empty.
@@ -298,7 +300,7 @@ pub struct Model {
     /// Listeners that only this machine can reach.
     pub local_listeners: usize,
     /// The folders "Scan now" covers, in list order (defaults first), then
-    /// removed folders that still hold threats from the last scan.
+    /// folders outside the list that hold a threat a scan found.
     pub folders: Vec<Folder>,
     /// The user changed the folder list (`Action::ResetFolders` undoes it).
     pub folders_customised: bool,
@@ -332,6 +334,73 @@ pub struct Model {
     /// What Foil is setting up in the background (the city database, the
     /// virus scanner), and how far it got.
     pub setup: crate::setup::Setup,
+    /// What the background watch covers while it runs; `None` when it does
+    /// not run. With `settings.watch`, that is its state (`watch_state`).
+    pub watch: Option<crate::watch::Info>,
+    /// What Foil did, newest first: every scan with what set it off and
+    /// what it left out, and every file quarantined or put back.
+    pub activity: Vec<Did>,
+    /// The file managers that have "Scan With Foil" in their right-click
+    /// menu, by name ("Folio", "Files").
+    pub menus: Vec<String>,
+    /// Omarchy's own system update can be started from here.
+    pub updater: bool,
+    /// How the last scan asked for in this window went, when it was of
+    /// chosen folders and not of the whole list.
+    pub chosen_scan: Option<ChosenScan>,
+    /// The running programs, and those with a sign of malware (`procs`).
+    pub processes: crate::procs::Report,
+}
+
+/// A finished scan of chosen folders, in the words of the record of what
+/// Foil did: they name what was scanned, where the totals of the folder
+/// list would claim more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChosenScan {
+    /// "Scanned ~/Downloads: 2 files, no threats."
+    pub text: String,
+    /// The threats it found.
+    pub found: usize,
+}
+
+/// One thing Foil did (`activity`), for the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Did {
+    /// When, in seconds since 1970.
+    pub time: u64,
+    /// One sentence: "Checked setup.exe, new or changed in ~/Downloads: no
+    /// threats."
+    pub text: String,
+    /// What the sentence leaves out, each a sentence of its own: how many
+    /// files the scanner looked at, what it skipped and why, how long it
+    /// took.
+    pub details: Vec<String>,
+    pub level: Level,
+}
+
+impl Verdict {
+    /// The verdict over `checks`, in the words of `status::Verdict`.
+    pub fn of(checks: Vec<crate::status::Check>) -> Verdict {
+        let v = crate::status::Verdict::of(checks);
+        Verdict {
+            level: v.level,
+            text: v.sentence(),
+            checks: v.checks,
+        }
+    }
+}
+
+impl Model {
+    /// Whether the background watch runs, is wanted but does not, or is
+    /// switched off.
+    pub fn watch_state(&self) -> crate::watch::State {
+        use crate::watch::State;
+        match (self.settings.watch, &self.watch) {
+            (false, _) => State::Off,
+            (true, Some(_)) => State::Running,
+            (true, None) => State::Stopped,
+        }
+    }
 }
 
 /// A file Foil moved into its quarantine.
@@ -415,6 +484,18 @@ pub enum AgentState {
     },
 }
 
+impl AgentState {
+    /// What the question in hand is about, if there is one.
+    pub fn subject(&self) -> Option<&Subject> {
+        match self {
+            AgentState::Idle => None,
+            AgentState::Asking { subject, .. }
+            | AgentState::Answered { subject, .. }
+            | AgentState::Failed { subject, .. } => Some(subject),
+        }
+    }
+}
+
 /// What the interface can ask for. `perform` carries one out (blocking: call
 /// it off the main thread); while it runs, `revision` goes up whenever the
 /// model changed (scan progress), and the interface re-reads it with `live`.
@@ -429,6 +510,12 @@ pub enum Action {
     /// Mark an open port as expected, or flag it again.
     SetExpected {
         key: String,
+        expected: bool,
+    },
+    /// Mark a running program as expected, by `procs::Program::identity`,
+    /// or flag it again.
+    ExpectProgram {
+        identity: String,
         expected: bool,
     },
     Quarantine {
@@ -486,6 +573,9 @@ pub enum Action {
     SetUp(crate::setup::Job),
     /// Stop the city database download.
     StopSetUp(crate::setup::Job),
+    /// Open Omarchy's own system update in its window: `job` could not be
+    /// done because the system is behind, and is offered again afterwards.
+    UpdateSystem(crate::setup::Job),
 }
 
 impl Action {
@@ -531,6 +621,14 @@ pub enum Subject {
     /// A file in the quarantine, by its id.
     Quarantined {
         id: String,
+    },
+    /// A running program, by `procs::Program::key`.
+    Process {
+        key: String,
+    },
+    /// Several running programs at once, by key; none: every one.
+    Programs {
+        keys: Vec<String>,
     },
 }
 
@@ -641,7 +739,7 @@ pub fn demo() -> Model {
         files,
         counted: true,
         default: true,
-        removed: false,
+        outside: false,
         threats: Vec::new(),
         children: children
             .iter()
@@ -651,7 +749,7 @@ pub fn demo() -> Model {
                 files: *files,
                 counted: true,
                 default: false,
-                removed: false,
+                outside: false,
                 threats: Vec::new(),
                 children: Vec::new(),
             })
@@ -874,6 +972,63 @@ pub fn demo() -> Model {
         programs: Vec::new(),
         quarantine: Vec::new(),
         setup: Default::default(),
+        watch: Some(crate::watch::Info {
+            since: DEMO_NOW - 9 * 3600,
+            roots: 6,
+            folders: 214,
+            capped: false,
+            libraries: 1,
+            games: 38,
+        }),
+        activity: vec![
+            Did {
+                time: DEMO_NOW - 14 * 60,
+                text: "Checked invoice-december.pdf, new or changed in ~/Downloads: no threats."
+                    .into(),
+                details: vec!["Took under a second with ClamAV's fast scanner.".into()],
+                level: Level::Ok,
+            },
+            Did {
+                time: DEMO_NOW - 3 * 3600,
+                text:
+                    "Checked Terraria after Steam installed or updated it: 1,204 files, no threats."
+                        .into(),
+                details: vec![
+                    "The scanner looked at 1,201 of 1,204 files.".into(),
+                    "3 files over the scanner's size limit, so not scanned.".into(),
+                    "Took 41 s with ClamAV's fast scanner.".into(),
+                ],
+                level: Level::Ok,
+            },
+            Did {
+                time: DEMO_NOW - 8 * 3600,
+                text: "Scanned your folders, as every day: 18,356 files, no threats.".into(),
+                details: vec![
+                    "The scanner looked at 212 of 18,356 files.".into(),
+                    "18,144 files unchanged since they were last found clean, so not scanned again."
+                        .into(),
+                    "Took 6 s with ClamAV's fast scanner.".into(),
+                ],
+                level: Level::Ok,
+            },
+            Did {
+                time: DEMO_NOW - 9 * 3600,
+                text: "The background watch started, on 214 folders.".into(),
+                details: Vec::new(),
+                level: Level::Ok,
+            },
+        ],
+        menus: vec!["Folio".into()],
+        updater: false,
+        chosen_scan: None,
+        processes: crate::procs::Report {
+            time: DEMO_NOW,
+            running: 312,
+            partly: 41,
+            packages: true,
+            programs: crate::procs::sample(DEMO_NOW),
+            ..Default::default()
+        },
     };
     m.programs = program_totals(&m.places, &m.timeline.programs);
     for (i, p) in m.programs.iter_mut().enumerate() {
@@ -930,6 +1085,7 @@ pub fn verdict_of(m: &Model) -> Verdict {
                 duration_ms: 0,
                 folders: Vec::new(),
                 warnings: Default::default(),
+                extra: vec![],
             };
             status::scan_check(Some(&report), m.now)
         }
@@ -947,6 +1103,8 @@ pub fn verdict_of(m: &Model) -> Verdict {
     open.sort_by_key(|o| o.port);
     checks.push(status::ports_check(&open));
     checks.push(status::firewall_check(m.protection.firewall));
+    checks.push(status::watch_check(m.watch_state()));
+    checks.extend(status::programs_check(&m.processes));
     if !m.geo_db {
         checks.extend(status::map_check(&crate::geo::DbState::Missing));
     }

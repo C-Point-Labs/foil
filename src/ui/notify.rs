@@ -41,7 +41,7 @@ pub fn should_notify(enabled: bool, looking: bool) -> bool {
 /// Every open threat with the folder it is listed under, in list order.
 fn threats(m: &Model) -> Vec<(&str, &str)> {
     let mut v: Vec<(&str, &str)> = Vec::new();
-    for f in m.folders.iter().filter(|f| !f.removed) {
+    for f in m.folders.iter().filter(|f| !f.outside) {
         for (folder, t) in f.threats.iter().map(|t| (f.path.as_str(), t)).chain(
             f.children
                 .iter()
@@ -103,6 +103,19 @@ pub fn scan_finished(m: &Model) -> Note {
         body: "Open Foil to quarantine or review them.".into(),
         target: Some(Target::Folder(folders[0].to_string())),
         urgent: true,
+    }
+}
+
+/// A scan of chosen folders that found nothing, in the words of the record
+/// of what Foil did ("Scanned ~/Downloads: 2 files, no threats."): how
+/// many files the whole list holds is not what it checked.
+pub fn chosen_scan_clean(said: &str) -> Note {
+    Note {
+        id: ID,
+        title: "Scan finished: nothing found".into(),
+        body: said.to_string(),
+        target: None,
+        urgent: false,
     }
 }
 
@@ -288,6 +301,14 @@ mod tests {
         // A quarantined file is not a threat any more.
         m.folders[1].threats[0].quarantined = true;
         assert!(threat_paths(&m).is_empty());
+    }
+
+    #[test]
+    fn a_scan_of_one_folder_says_what_it_scanned() {
+        let n = chosen_scan_clean("Scanned ~/Downloads: 2 files, no threats.");
+        assert_eq!(n.title, "Scan finished: nothing found");
+        assert_eq!(n.body, "Scanned ~/Downloads: 2 files, no threats.");
+        assert!(!n.urgent && n.target.is_none());
     }
 
     #[test]

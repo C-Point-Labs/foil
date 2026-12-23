@@ -94,9 +94,11 @@ pub fn files_per_tick(total: u64) -> u64 {
     nice.max(20.0) as u64
 }
 
-/// Some folder's files are still being counted (in the background).
+/// Some folder's files are still being counted (in the background). A
+/// folder outside the list is never counted: only what was scanned in it
+/// is known.
 pub fn counting(m: &Model) -> bool {
-    m.folders.iter().any(|f| !f.counted)
+    m.folders.iter().any(|f| !f.counted && !f.outside)
 }
 
 pub fn files_summary(m: &Model) -> String {
@@ -184,7 +186,7 @@ pub fn scan_tip(m: &Model) -> String {
     let names: Vec<&str> = m
         .folders
         .iter()
-        .filter(|f| !f.removed)
+        .filter(|f| !f.outside)
         .map(|f| f.label.trim_start_matches("~/"))
         .collect();
     let list = match names.len() {
@@ -399,6 +401,31 @@ mod tests {
         assert_eq!(bytes(1), "1 byte");
         assert_eq!(bytes(482_304), "482 KB");
         assert_eq!(bytes(12_400_000), "12.4 MB");
+    }
+
+    #[test]
+    fn a_folder_outside_the_list_is_not_waited_for() {
+        // A file in ~/Music was scanned from the file manager and flagged:
+        // its folder is shown, and nothing will ever count it.
+        let mut m = crate::model::demo();
+        assert!(!counting(&m));
+        let before = files_summary(&m);
+        m.folders.push(crate::model::Folder {
+            label: "~/Music".into(),
+            path: "/home/demo/Music".into(),
+            files: 0,
+            counted: false,
+            default: false,
+            outside: true,
+            threats: Vec::new(),
+            children: Vec::new(),
+        });
+        assert!(!counting(&m));
+        assert_eq!(files_summary(&m), before);
+        // A folder of the list that has no count yet is.
+        m.folders[0].counted = false;
+        assert!(counting(&m));
+        assert!(files_summary(&m).contains("counting files…"));
     }
 
     #[test]

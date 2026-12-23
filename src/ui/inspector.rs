@@ -10,6 +10,7 @@ use super::{App, Target};
 use crate::firewall::software::Job as Software;
 use crate::firewall::{Status as Firewall, Target as Block};
 use crate::model::{Action, AgentChoice, Confirm, Folder, Model, Quarantined, ScanState, Subject};
+use crate::procs::{Program, Standing, Weight};
 use crate::protect::Act as Act_;
 use crate::setup::{Job as SetupJob, Task};
 use crate::status::{Check, Fix, Kind, Level};
@@ -391,6 +392,27 @@ pub struct Section {
     pub button: Option<(String, Cmd)>,
 }
 
+/// One thing said in full on a page that reads from top to bottom (what
+/// Foil did, what it checks): a quiet line above it (when it happened,
+/// what it is about; may be empty), the sentence, and smaller lines under
+/// it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Said {
+    pub head: String,
+    /// `Warn` and `Bad` mark the line above the sentence.
+    pub tone: Tone,
+    pub text: String,
+    pub sub: Vec<String>,
+}
+
+/// Things said under one heading: a day of the record, a part of what
+/// Foil does.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Told {
+    pub head: String,
+    pub items: Vec<Said>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Detail {
     /// In a review: "1 of 4".
@@ -404,6 +426,8 @@ pub struct Detail {
     pub facts: Vec<Fact>,
     /// Groups of facts after `facts`.
     pub sections: Vec<Section>,
+    /// Sentences under headings, after the facts: a page to read.
+    pub told: Vec<Told>,
     /// Exact commands (the firewall change), shown as code with Copy.
     pub code: Vec<String>,
     /// Things inside this one, each opening its own page (a place's
@@ -478,6 +502,9 @@ pub struct Overview {
     pub setup: Vec<Row>,
     /// Rows whose fix runs now, with how far it got when that is known.
     pub running: Vec<(Target, Option<f32>)>,
+    /// What Foil did and what it checks, each opening its page: the last
+    /// rows, under a quiet "Foil".
+    pub about: Vec<Row>,
 }
 
 /// Check every file again, also those unchanged since they were last found
@@ -676,7 +703,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
     let folders = m
         .folders
         .iter()
-        .filter(|f| !f.removed)
+        .filter(|f| !f.outside)
         .map(|f| Row {
             glyph: if has_threat(f) { "■" } else { "·" },
             icon: (!has_threat(f)).then_some(Glyph::Folder),
@@ -741,6 +768,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         quarantine_open: folds.quarantine,
         setup,
         running,
+        about: super::record::rows(m),
     }
 }
 
@@ -876,6 +904,11 @@ pub fn check_row(m: &Model, c: &Check) -> Row {
             (fix_job(m, c.kind) == Some(SetupJob::Map))
                 .then(|| ("Stop".into(), Cmd::Do(Action::StopSetUp(SetupJob::Map)))),
         ),
+        // The row is narrow: the page says in full why the update is
+        // needed first.
+        Some(Task::Failed(_)) if update_first(m, c.kind).is_some() => {
+            ("needs a system update".into(), fix_button(m, c.kind))
+        }
         Some(Task::Failed(why)) => (why, fix_button(m, c.kind)),
         _ => (check_why(c), fix_button(m, c.kind)),
     };
@@ -904,6 +937,18 @@ fn check_title(c: &Check) -> String {
         Kind::FirewallUnreadable => "Firewall unreadable".into(),
         Kind::MapMissing => "Places not on the map".into(),
         Kind::MapUnreadable => "City database unreadable".into(),
+        Kind::WatchStopped => "Watch not running".into(),
+        Kind::WatchOff => "Background watch off".into(),
+        Kind::SuspiciousPrograms if c.about.len() > 1 => {
+            format!("{} suspicious programs", c.about.len())
+        }
+        // Room is short beside the button: the name, as written; the
+        // second line says the rest.
+        Kind::SuspiciousPrograms => c
+            .text
+            .strip_suffix(" looks suspicious")
+            .unwrap_or(&c.text)
+            .to_string(),
         _ => sentence(&c.text),
     }
 }
@@ -944,14 +989,39 @@ fn check_why(c: &Check) -> String {
             format!("free city database · {} MB", crate::setup::MAP_MB)
         }
         Kind::MapOld => format!("a new one each month: DB-IP · {} MB", crate::setup::MAP_MB),
-        Kind::Scanner | Kind::Signatures | Kind::Scan | Kind::Ports | Kind::Firewall => {
-            String::new()
-        }
+        Kind::WatchStopped => "new files go unchecked".into(),
+        Kind::WatchOff => "checks arriving files".into(),
+        Kind::SuspiciousPrograms if c.about.len() == 1 => "looks suspicious".into(),
+        Kind::SuspiciousPrograms => "see what Foil found in each".into(),
+        Kind::Scanner
+        | Kind::Signatures
+        | Kind::Scan
+        | Kind::Ports
+        | Kind::Firewall
+        | Kind::Watch => String::new(),
     }
 }
 
-/// The one button on a check's row.
+/// The job that fixes this check could not be done because the system is
+/// behind what the software servers offer, and Omarchy's update can be
+/// started from here.
+fn update_first(m: &Model, kind: Kind) -> Option<SetupJob> {
+    let job = fix_job(m, kind)?;
+    (m.updater && m.setup.task(job) == Task::Failed(crate::firewall::software::BEHIND.to_string()))
+        .then_some(job)
+}
+
+/// The one button on a check's row: what fixes it, or what has to come
+/// first.
 fn fix_button(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
+    match update_first(m, kind) {
+        Some(job) => Some(("Update…".into(), Cmd::Do(Action::UpdateSystem(job)))),
+        None => fix_offer(m, kind),
+    }
+}
+
+/// What fixes a check.
+fn fix_offer(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
     let ask = |label: &str, job| Some((label.to_string(), Cmd::Ask(Act_::Software(job))));
     match kind.fix()? {
         Fix::Helper(Software::SetUpScanner) => match kind {
@@ -974,6 +1044,15 @@ fn fix_button(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
         Fix::Map => Some(("Download".into(), Cmd::Do(Action::SetUp(SetupJob::Map)))),
         Fix::Review => Some(("Review".into(), Cmd::Review)),
         Fix::LookAgain => Some(("Look again".into(), Cmd::Do(Action::Refresh))),
+        Fix::Watch => Some((
+            if kind == Kind::WatchOff {
+                "Turn on"
+            } else {
+                "Start"
+            }
+            .into(),
+            Cmd::Do(Action::SetSetting(crate::settings::Setting::Watch(true))),
+        )),
     }
 }
 
@@ -1036,23 +1115,114 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
             "Foil places connections on the globe with DB-IP's free city database (IP to City Lite). It is downloaded once a month as you, into Foil's own folder; no password is needed. This is optional: the verdict does not depend on it."
         }
+        Kind::Watch => {
+            "While this window is closed, Foil keeps watch as you: it checks files a moment after they arrive or change in the folders on your list, checks a game when Steam has installed or updated it, scans the folder list once a day, and keeps the 24-hour record of your connections going. A threat is told on your desktop at once. It never asks for your password, and you switch it off in Settings."
+        }
+        Kind::WatchStopped => {
+            "The background watch is switched on, but it is not running: new files, games and ports go unchecked until you open Foil. Foil can start it now; no password is needed."
+        }
+        Kind::SuspiciousPrograms => {
+            "When you last looked at the running programs, Foil found signs of malware: a program running from a file that was deleted or from memory, from a temporary folder, posing as part of the system, mining crypto currency, or controlled from another computer. Open each to see what Foil saw and what you can do. A program you know can be marked as expected."
+        }
+        Kind::WatchOff => {
+            "With the background watch off, Foil only looks while this window is open: a file that arrives in between is checked at your next scan. Turned on, Foil checks files as they arrive in the folders on your list, a game when Steam has installed or updated it, and your folders once a day. It runs as you and needs no password. This is your choice: the verdict does not depend on it."
+        }
         _ => "Nothing needs to change.",
     };
     if let Some(why) = c.about.first().filter(|_| kind == Kind::ScanFailed) {
         facts.push(fact("Why", why.clone()));
     }
+    if kind == Kind::Watch
+        && let Some(w) = &m.watch
+    {
+        if w.since > 0 {
+            facts.push(fact(
+                "Running since",
+                format!("{} · {}", ago(m.now.saturating_sub(w.since)), date(w.since)),
+            ));
+        }
+        facts.push(fact(
+            "Folders watched",
+            if w.capped {
+                format!(
+                    "{} (as many as Foil watches at once)",
+                    thousands(w.folders as u64)
+                )
+            } else {
+                thousands(w.folders as u64)
+            },
+        ));
+        facts.push(fact(
+            "Steam",
+            match (w.libraries, w.games) {
+                (0, _) => "not installed".to_string(),
+                (1, g) => format!("{} in 1 library", plural(g, "game", "games")),
+                (l, g) => format!("{} in {l} libraries", plural(g, "game", "games")),
+            },
+        ));
+        facts.push(fact(
+            "A threat found",
+            if m.settings.quarantine_new {
+                "moved to quarantine at once"
+            } else {
+                "left where it is, for you to decide"
+            },
+        ));
+    }
     if matches!(kind, Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld) {
         facts.push(fact("Size", format!("about {} MB", crate::setup::MAP_MB)));
         facts.push(fact("From", "db-ip.com"));
     }
+    let mut told = Vec::new();
+    let mut rows = Vec::new();
+    if kind == Kind::SuspiciousPrograms {
+        let p = &m.processes;
+        facts.push(fact("Running", thousands(p.running as u64)));
+        if p.partly > 0 {
+            facts.push(fact(
+                "Seen in part",
+                format!(
+                    "{} of other users: name and command line only",
+                    thousands(p.partly as u64)
+                ),
+            ));
+        }
+        if !p.packages {
+            facts.push(fact(
+                "System folders",
+                "not checked: no package list to check against",
+            ));
+        }
+        for lib in &p.preload_all {
+            facts.push(copyable("Forced into every program", lib.clone()));
+        }
+        if !p.preload_all.is_empty() {
+            told.push(Told {
+                head: "Forced into every program".into(),
+                items: vec![Said {
+                    tone: Tone::Bad,
+                    text: "/etc/ld.so.preload makes every program on this computer load the libraries above first. Almost nothing does that on purpose; rootkits do it to hide files, programs and connections. Ask someone you trust to look at this computer, or install it afresh.".into(),
+                    ..Said::default()
+                }],
+            });
+        }
+        rows = p.with_signs().map(process_row).collect();
+    }
+    // Why the last try did not work: a sentence to read, not a fact.
     if let Some(SetupJob::Helper(_)) | Some(SetupJob::Map) = fix_job(m, kind) {
         match fix_job(m, kind).map(|j| m.setup.task(j)) {
             Some(Task::Running { doing, .. }) => facts.push(fact("Now", doing)),
-            Some(Task::Failed(why)) => facts.push(fact("Last try", why)),
+            Some(Task::Failed(why)) => told.push(Told {
+                head: "The last try did not work".into(),
+                items: vec![Said {
+                    text: why,
+                    ..Said::default()
+                }],
+            }),
             _ => {}
         }
     }
-    let actions = row
+    let mut actions: Vec<Act> = row
         .button
         .iter()
         .map(|(label, cmd)| Act {
@@ -1062,14 +1232,312 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
             cmd: cmd.clone(),
         })
         .collect();
+    // The system update comes first, named in full here; trying again stays
+    // possible, for a system that was updated another way meanwhile.
+    if update_first(m, kind).is_some() {
+        if let Some(first) = actions.first_mut() {
+            first.label = "Update system…".into();
+        }
+        if let Some((label, cmd)) = fix_offer(m, kind) {
+            actions.push(Act {
+                label: format!("Try again: {}", label.to_lowercase()),
+                key: "",
+                tone: Tone::Plain,
+                cmd,
+            });
+        }
+    }
     Some(Detail {
         kind: if kind.setup() { "Set up" } else { "Check" }.into(),
         tone: row.tone,
-        title: sentence(&c.text),
+        title: if kind == Kind::SuspiciousPrograms && !c.about.is_empty() {
+            c.text.clone()
+        } else {
+            sentence(&c.text)
+        },
         text: text.into(),
         facts,
+        told,
+        rows,
         actions,
         ..Detail::default()
+    })
+}
+
+/// How a program stands, for its row and page: what it is called and how
+/// it is marked.
+fn standing_words(s: &Program) -> (&'static str, &'static str, Tone) {
+    match (s.expected, s.standing) {
+        (true, _) => ("Program · marked as expected", "·", Tone::Muted),
+        (_, Some(Standing::Suspicious)) => ("Suspicious program", "■", Tone::Bad),
+        (_, Some(Standing::Doubtful)) => ("Doubtful program", "▲", Tone::Warn),
+        (_, Some(Standing::Unusual)) => ("Unusual program", "·", Tone::Muted),
+        (_, None) => ("Running program", "·", Tone::Muted),
+    }
+}
+
+/// How much a program uses: "12% CPU · 340 MB".
+fn usage(s: &Program) -> String {
+    let mb = s.memory_kb / 1024;
+    let mem = if mb >= 1024 {
+        format!("{:.1} GB", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} MB")
+    };
+    format!("{:.0}% CPU · {mem}", s.cpu)
+}
+
+/// A running program, as a row that opens its page: what Foil found in
+/// it, or else what it uses.
+fn process_row(s: &Program) -> Row {
+    let (_, glyph, tone) = standing_words(s);
+    let mut sub = match s.signs.first() {
+        Some(g) => g.title().to_lowercase(),
+        None => usage(s),
+    };
+    if s.signs.len() > 1 {
+        sub.push_str(&format!(" · {} more", s.signs.len() - 1));
+    }
+    if s.expected {
+        sub = format!("expected · {sub}");
+    }
+    Row {
+        glyph,
+        icon: None,
+        tone,
+        label: format!("{} · {}", s.name, s.pid),
+        sub,
+        target: Target::Process(s.key.clone()),
+        button: None,
+    }
+}
+
+/// At most this many programs on the page; the rest are found by search.
+pub const PROGRAMS_SHOWN: usize = 150;
+
+/// Every running program: those with a sign first, then the busiest, each
+/// opening its page. Foil reads them only while this page or a program's
+/// page is open.
+fn programs_page(m: &Model) -> Detail {
+    let p = &m.processes;
+    if p.time == 0 {
+        return Detail {
+            kind: "Running programs".into(),
+            title: "Looking…".into(),
+            text: "Foil is reading the programs that run on this computer.".into(),
+            ..Default::default()
+        };
+    }
+    let counted = p.counted().count();
+    let mut facts = vec![fact("Running", thousands(p.running as u64))];
+    if p.partly > 0 {
+        facts.push(fact(
+            "Seen in part",
+            format!(
+                "{} of other users: name and command line only",
+                thousands(p.partly as u64)
+            ),
+        ));
+    }
+    if !p.packages {
+        facts.push(fact(
+            "System folders",
+            "not checked: no package list to check against",
+        ));
+    }
+    for lib in &p.preload_all {
+        facts.push(copyable("Forced into every program", lib.clone()));
+    }
+    let text = match counted {
+        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks only while this page is open.".to_string(),
+        1 => "One looks suspicious: it is first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it.".into(),
+        n => format!("{n} look suspicious: they are first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it."),
+    };
+    let rows: Vec<Row> = p
+        .programs
+        .iter()
+        .take(PROGRAMS_SHOWN)
+        .map(process_row)
+        .collect();
+    // Ask about the flagged ones together, or about every program; the one
+    // asked last first, so the page shows its answer.
+    let flagged: Vec<String> = p
+        .with_signs()
+        .filter(|s| !s.expected)
+        .map(|s| s.key.clone())
+        .collect();
+    let mut actions = Vec::new();
+    if !flagged.is_empty() {
+        actions.push(Act {
+            label: match flagged.len() {
+                1 => "Ask about the flagged one".into(),
+                n => format!("Ask about the {n} flagged together"),
+            },
+            key: "a",
+            tone: Tone::Plain,
+            cmd: Cmd::Do(Action::Explain(Subject::Programs { keys: flagged })),
+        });
+    }
+    actions.push(Act {
+        label: format!("Ask about all {} programs", thousands(p.running as u64)),
+        key: "",
+        tone: Tone::Plain,
+        cmd: Cmd::Do(Action::Explain(Subject::Programs { keys: Vec::new() })),
+    });
+    let asked = |a: &Act| match &a.cmd {
+        Cmd::Do(Action::Explain(s)) => {
+            m.agent.subject() == Some(s) || m.answers.iter().any(|(x, _)| x == s)
+        }
+        _ => false,
+    };
+    if let Some(i) = actions.iter().rposition(asked) {
+        let a = actions.remove(i);
+        actions.insert(0, a);
+    }
+    for (i, a) in actions.iter_mut().enumerate() {
+        a.key = if i == 0 { "a" } else { "" };
+    }
+    Detail {
+        kind: "Running programs".into(),
+        tone: if counted > 0 { Tone::Bad } else { Tone::Muted },
+        title: format!("{} programs", thousands(p.running as u64)),
+        text,
+        note: (p.programs.len() > PROGRAMS_SHOWN).then(|| {
+            format!("The {PROGRAMS_SHOWN} busiest are listed; search finds any other by name.")
+        }),
+        facts,
+        rows,
+        actions,
+        ..Default::default()
+    }
+}
+
+/// A running program with signs of malware: what Foil saw, each sign in
+/// plain words, and what can be done (stop it, check its file, mark it).
+fn process_page(m: &Model, key: &str) -> Option<Detail> {
+    let s = m.processes.find(key)?;
+    let (kind, _, tone) = standing_words(s);
+    let mut facts = vec![
+        copyable("Program", s.name.clone()),
+        copyable("PID", s.pid.to_string()),
+    ];
+    if let Some(exe) = &s.exe {
+        facts.push(copyable("Program file", exe.clone()));
+    }
+    if !s.args.is_empty() {
+        facts.push(copyable("Command line", s.command_line()));
+    }
+    facts.push(copyable("Runs as", s.user.clone()));
+    if s.started > 0 {
+        facts.push(fact("Running for", short(m.now.saturating_sub(s.started))));
+    }
+    facts.push(fact("Uses", usage(s)));
+    if !s.parents.is_empty() {
+        facts.push(fact("Started by", s.parents.join(" ← ")));
+    }
+    for r in s.remotes.iter().take(5) {
+        facts.push(copyable("Connected to", r.clone()));
+    }
+    let text = match s.signs.as_slice() {
+        [] if s.exe.is_some() => "Foil found no sign of malware in how it runs. To be surer, check its program file with the virus scanner, or ask what it is.".into(),
+        [] => "Foil found no sign of malware in how it runs. It runs as another user, so Foil sees only its name and command line.".into(),
+        [one] => one.why(),
+        many => format!(
+            "Foil found {} signs of malware in it, each below. {}",
+            many.len(),
+            match s.standing {
+                Some(Standing::Suspicious) => "One of them is enough by itself.",
+                _ => "None is enough by itself, but together they are worth a look.",
+            }
+        ),
+    };
+    let told = if s.signs.len() > 1 {
+        vec![Told {
+            head: "What Foil found".into(),
+            items: s
+                .signs
+                .iter()
+                .map(|g| Said {
+                    head: match g.weight() {
+                        Weight::Strong => "Strong sign".into(),
+                        Weight::Notable => "Notable sign".into(),
+                    },
+                    tone: match g.weight() {
+                        Weight::Strong => Tone::Bad,
+                        Weight::Notable => Tone::Warn,
+                    },
+                    text: g.title(),
+                    sub: vec![g.why()],
+                })
+                .collect(),
+        }]
+    } else {
+        Vec::new()
+    };
+    let mut actions = Vec::new();
+    // Foil may stop only the user's own programs: those whose program file
+    // it may read.
+    if s.exe.is_some() {
+        actions.push(Act {
+            label: format!("Stop {}…", s.name),
+            key: "s",
+            tone: Tone::Plain,
+            cmd: Cmd::Ask(Act_::StopProcess {
+                name: s.name.clone(),
+                pid: s.pid,
+                start: s.start_ticks,
+            }),
+        });
+    }
+    if s.file_present()
+        && let Some(path) = s.path()
+    {
+        actions.push(Act {
+            label: "Check its program file".into(),
+            key: "",
+            tone: Tone::Plain,
+            cmd: Cmd::Do(Action::Scan(vec![path.to_string()])),
+        });
+        actions.push(Act {
+            label: "Show program in file manager".into(),
+            key: "o",
+            tone: Tone::Plain,
+            cmd: Cmd::Reveal(path.to_string()),
+        });
+    }
+    if s.standing.is_some() || s.expected {
+        actions.push(Act {
+            label: if s.expected {
+                "Flag again".into()
+            } else {
+                "This is expected".into()
+            },
+            key: "e",
+            tone: Tone::Plain,
+            cmd: Cmd::Do(Action::ExpectProgram {
+                identity: s.identity(),
+                expected: !s.expected,
+            }),
+        });
+    }
+    actions.push(explain(Subject::Process { key: s.key.clone() }));
+    Some(Detail {
+        kind: kind.into(),
+        tone,
+        title: format!("{} · {}", s.name, s.pid),
+        text,
+        note: Some(if s.expected {
+            "If you flag it again, Foil counts this program in the verdict again.".into()
+        } else if s.standing.is_some() {
+            "“This is expected” only stops Foil flagging this program: it keeps running. Stopping it cannot be undone.".into()
+        } else {
+            "Stopping it cannot be undone: unsaved work in it is lost.".into()
+        }),
+        parent: Some(("programs".into(), Target::Programs)),
+        facts,
+        told,
+        actions,
+        ..Default::default()
     })
 }
 
@@ -1823,6 +2291,12 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
     }
     let mut sections = Vec::new();
     let (text, mut actions) = match threats.as_slice() {
+        // Shown for a file in it that is in quarantine now.
+        [] if f.outside && !f.counted => (
+            "What Foil found here is in quarantine. It has not checked the rest of this folder."
+                .into(),
+            Vec::new(),
+        ),
         [] if !f.counted => (
             "Foil has not looked in here yet. Scan it to count and check its files.".into(),
             Vec::new(),
@@ -1863,10 +2337,12 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
         }
     };
     let mut note = None;
-    if f.removed {
-        note = Some("Foil no longer scans this folder. It stays here until the next scan because of what the last one found.".into());
+    if f.outside {
+        // Taken out of the list since it was scanned, or never in it: a
+        // file or folder in it was scanned on its own.
+        note = Some("This folder is not in Foil's list, so Foil does not scan it by itself. It is shown here because of what was found in it.".into());
         actions.push(Act {
-            label: "Scan this folder again".into(),
+            label: "Scan this folder from now on".into(),
             key: "",
             tone: Tone::Plain,
             cmd: Cmd::AddFolder(f.path.clone()),
@@ -1888,7 +2364,7 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
             cmd: Cmd::Open(f.path.clone()),
         });
     }
-    if parent.is_none() && !f.removed {
+    if parent.is_none() && !f.outside {
         note = Some("Stop scanning: Foil will no longer check it.".into());
         actions.push(Act {
             label: "Stop scanning this folder".into(),
@@ -1901,8 +2377,8 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
         facts.insert(0, copyable("Path", f.path.clone()));
         facts.push(fact(
             "In the list",
-            if f.removed {
-                "removed"
+            if f.outside {
+                "no"
             } else if f.default {
                 "came with Foil"
             } else {
@@ -1914,15 +2390,20 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
     }
     if !f.counted {
         facts.retain(|x| x.key != "Files" && x.key != "Last scan");
-        facts.push(fact("Files", "counting…"));
-        facts.push(fact("Last scan", "not yet"));
+        if f.outside {
+            // Nobody counts it: only files in it were scanned.
+            facts.push(fact("Other files", "not scanned"));
+        } else {
+            facts.push(fact("Files", "counting…"));
+            facts.push(fact("Last scan", "not yet"));
+        }
     }
     Some(Detail {
         note,
         kind: if bad {
             "Threat found".into()
-        } else if f.removed {
-            "Not scanned any more".into()
+        } else if f.outside {
+            "Not in your list".into()
         } else {
             "Scanned folder".into()
         },
@@ -1949,6 +2430,10 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
         Target::Folder(path) => folder_page(m, path, last_scan)?,
         Target::Quarantined(id) => quarantine_page(m, id)?,
         Target::Check(kind) => check_page(m, *kind)?,
+        Target::Process(key) => process_page(m, key)?,
+        Target::Programs => programs_page(m),
+        Target::Activity => super::record::activity_page(m),
+        Target::Coverage => super::record::coverage_page(m),
         Target::Scan(at) => {
             let s = &m.timeline.scans[super::timeline::scan_at(m, *at)?];
             let bad = s.threats > 0;
@@ -2252,6 +2737,40 @@ fn fact_list(facts: &[Fact]) -> gtk::Box {
         list.append(&row);
     }
     list
+}
+
+/// Sentences under one heading, each with its quiet line above and its
+/// smaller lines under it. All of it can be selected and copied.
+fn told_group(group: &Told) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    b.add_css_class("foil-told");
+    let h = para(&group.head, &["foil-strong", "foil-small"]);
+    h.set_accessible_role(gtk::AccessibleRole::Heading);
+    b.append(&h);
+    for s in &group.items {
+        let one = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        if !s.head.is_empty() {
+            let head = para(&s.head, &["foil-small", "foil-tnum"]);
+            match s.tone {
+                Tone::Warn | Tone::Bad => {
+                    head.add_css_class("foil-mark");
+                    head.add_css_class(s.tone.class());
+                }
+                Tone::Plain | Tone::Muted => head.add_css_class("foil-muted"),
+            }
+            one.append(&head);
+        }
+        let text = para(&s.text, &[]);
+        selectable(&text);
+        one.append(&text);
+        for line in &s.sub {
+            let l = para(line, &["foil-muted", "foil-small"]);
+            selectable(&l);
+            one.append(&l);
+        }
+        b.append(&one);
+    }
+    b
 }
 
 /// The question once more, before it is named after the agent in use.
@@ -3327,6 +3846,25 @@ impl Inspector {
             }
             page.append(&rows);
         }
+        // What Foil did and what it checks: always there, never loud.
+        if !o.about.is_empty() {
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            rows.add_css_class("foil-rows");
+            let head = label("Foil", &["foil-muted", "foil-small"]);
+            head.set_margin_top(6);
+            head.set_margin_bottom(6);
+            head.set_margin_start(12);
+            head.set_tooltip_text(Some(
+                "What Foil did while you were not looking, and what it checks and does not check.",
+            ));
+            rows.append(&head);
+            for r in &o.about {
+                let w = self.item_row(app, r, focus);
+                rows_out.push((r.target.clone(), w.clone()));
+                rows.append(&w);
+            }
+            page.append(&rows);
+        }
         // How to begin, only while there is nothing to pick from the list;
         // otherwise it is in the ? overlay.
         if o.rows.is_empty() {
@@ -3461,6 +3999,9 @@ impl Inspector {
             b.append(&head);
             b.append(&fact_list(&sec.facts));
             page.append(&b);
+        }
+        for group in &d.told {
+            page.append(&told_group(group));
         }
         if !d.rows.is_empty() {
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -4384,6 +4925,112 @@ mod asker_tests {
             o.running
                 .contains(&(Target::Check(Kind::ScannerMissing), None))
         );
+    }
+
+    #[test]
+    fn a_folder_outside_the_list_says_why_it_is_shown_and_what_was_scanned() {
+        // A file in ~/Music, scanned from the file manager: the folder was
+        // never in the list and never scanned itself.
+        let mut m = crate::model::demo();
+        let music = |quarantined| crate::model::Folder {
+            label: "~/Music".into(),
+            path: "/home/demo/Music".into(),
+            files: 0,
+            counted: false,
+            default: false,
+            outside: true,
+            threats: vec![crate::model::Threat {
+                path: "/home/demo/Music/song.mp3.exe".into(),
+                signature: "Win.Test.EICAR_HDB-1".into(),
+                quarantined,
+                size: None,
+                sha256: None,
+            }],
+            children: Vec::new(),
+        };
+        m.folders.push(music(false));
+        let page = |m: &Model| detail(m, &Target::Folder("/home/demo/Music".into())).unwrap();
+        let d = page(&m);
+        assert_eq!(d.kind, "Threat found");
+        let fact = |d: &Detail, key: &str| {
+            d.facts
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(fact(&d, "In the list").as_deref(), Some("no"));
+        assert_eq!(fact(&d, "Other files").as_deref(), Some("not scanned"));
+        // Nothing is counting it, and no scan of the list covered it.
+        assert_eq!(fact(&d, "Files"), None);
+        assert_eq!(fact(&d, "Last scan"), None);
+        let note = d.note.clone().unwrap();
+        assert!(
+            note.starts_with("This folder is not in Foil's list"),
+            "{note}"
+        );
+        let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
+        assert!(
+            labels.contains(&"Scan this folder from now on"),
+            "{labels:?}"
+        );
+        assert!(!labels.contains(&"Stop scanning this folder"), "{labels:?}");
+        // In quarantine: the folder is still shown, and says so.
+        m.folders.pop();
+        m.folders.push(music(true));
+        let d = page(&m);
+        assert_eq!(d.kind, "Not in your list");
+        assert_eq!(
+            d.text,
+            "What Foil found here is in quarantine. It has not checked the rest of this folder."
+        );
+    }
+
+    #[test]
+    fn a_system_that_is_behind_gets_its_update_offered_before_the_install() {
+        // A fresh Omarchy: today's ClamAV does not fit beside what the
+        // installer put there, so installing failed and changed nothing.
+        let mut m = super::super::demo::model("system-behind");
+        let row = |m: &Model| {
+            overview(m, Folds::default())
+                .rows
+                .into_iter()
+                .find(|r| r.target == Target::Check(Kind::ScannerMissing))
+                .unwrap()
+        };
+        let r = row(&m);
+        assert_eq!(r.sub, "needs a system update");
+        let (label, cmd) = r.button.clone().unwrap();
+        assert_eq!(label, "Update…");
+        let job = SetupJob::Helper(Software::SetUpScanner);
+        assert!(matches!(cmd, Cmd::Do(Action::UpdateSystem(j)) if j == job));
+        // Its page: why, the update first, and trying again below it.
+        let d = detail(&m, &Target::Check(Kind::ScannerMissing)).unwrap();
+        assert_eq!(d.told[0].head, "The last try did not work");
+        assert_eq!(d.told[0].items[0].text, crate::firewall::software::BEHIND);
+        let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["Update system…", "Try again: install…"]);
+        assert!(matches!(
+            d.actions[1].cmd,
+            Cmd::Ask(Act_::Software(Software::SetUpScanner))
+        ));
+        // Once the update is open the row offers the install again.
+        super::super::demo::apply(&mut m, &Action::UpdateSystem(job)).unwrap();
+        assert_eq!(row(&m).button.unwrap().0, "Install…");
+        // Where Omarchy's update is not there to start, the sentence says
+        // what to do and the button stays what it was.
+        let mut other = super::super::demo::model("system-behind");
+        other.updater = false;
+        assert_eq!(row(&other).button.unwrap().0, "Install…");
+        assert_eq!(row(&other).sub, crate::firewall::software::BEHIND);
+        // Any other failure keeps the install on offer.
+        m.setup.set(
+            job,
+            Task::Failed(
+                "This computer could not reach the internet. Check the connection and try again."
+                    .into(),
+            ),
+        );
+        assert_eq!(row(&m).button.unwrap().0, "Install…");
     }
 
     #[test]

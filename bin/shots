@@ -12,17 +12,26 @@
 # in the default set), what Foil sets up from its window (not in the
 # default set either): scanner-missing, signatures-old, firewall-missing,
 # no-map (no city database), map (its download a third through),
-# helper-step (the scanner being set up, a step under way), setup-confirm
-# (the page that asks before setting up the scanner) and sign-in (a second
-# opinion that failed because the agent is not signed in),
-# agents (the sheet at its agent list), opacity (the sheet open at 85 % over a busy
+# helper-step (the scanner being set up, a step under way), system-behind
+# (the scanner could not be installed until the system is updated;
+# system-behind-page: its check's page), setup-confirm (the page that asks
+# before setting up the scanner) and sign-in (a second opinion that failed
+# because the agent is not signed in),
+# agents (the sheet at its agent list), background (the sheet at the
+# switches for the background watch; not in the default set), opacity (the sheet open at 85 % over a busy
 # backdrop), translucent (the window at 80 % over that backdrop),
 # quarantine (the overview's Quarantine list open), quarantined (one file in
 # quarantine), restore (the page that asks before putting one back), first
 # (the very first window: no scan, no history, no city database), warnings
 # (a last scan that skipped files and could not read two: the Folders list
 # open), unreadable (a folder page naming a file that could not be read),
-# search (the side panel's search with results), about (the About dialog).
+# search (the side panel's search with results), about (the About dialog),
+# activity (the page that lists what Foil did), coverage (the page that says
+# what Foil checks and what it does not), process / process-list /
+# process-page (a suspicious program: the overview, the Running programs page, its
+# own page; not in the default set), and the background watch not
+# running: watch-stopped (switched on), watch-off (switched off; neither is
+# in the default set).
 # At one
 # width (--extra-at, default 1440) also: keyboard focus stepping through the
 # page and the sheet (f-page-N, f-sheet-N), Alt held (alt), one program
@@ -53,7 +62,7 @@ out=${1:?usage: bin/shots OUTDIR [--live] [--widths "800 1100"]}
 shift
 live=0
 widths="800 1100 1250 1440 1760 2000"
-states="overview selected review opinion scan threat settings agents opacity translucent quarantine quarantined restore first warnings unreadable search about"
+states="overview selected review opinion scan threat settings agents opacity translucent quarantine quarantined restore first warnings unreadable search about activity coverage"
 extra_at=1440
 extra="highlight agent-off agent-terminal f-page-1 f-page-2 f-page-3 f-sheet-0 f-sheet-2 f-sheet-4 f-sheet-6 f-sheet-9 f-sheet-13 alt"
 theme=""
@@ -113,14 +122,20 @@ steps_for() {
   local state=$1 png=$2 settle="wait:2500"
   case $state in
     overview|overview@*|threat) echo "$settle;window:$png;quit" ;;
-    scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step)
+    scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step|watch-stopped|watch-off|system-behind)
       echo "$settle;window:$png;quit" ;;
+    system-behind-page) echo "$settle;check:ScannerMissing;wait:900;window:$png;quit" ;;
+    activity|coverage) echo "$settle;$state;wait:900;window:$png;quit" ;;
+    process) echo "$settle;window:$png;quit" ;;
+    process-list) echo "$settle;programs;wait:900;window:$png;quit" ;;
+    process-page) echo "$settle;process:48211@9912345;wait:900;window:$png;quit" ;;
     setup-confirm) echo "$settle;check:ScannerMissing;wait:600;enter;wait:900;window:$png;quit" ;;
     sign-in) echo "$settle;r;wait:600;a;wait:2500;window:$png;quit" ;;
     selected) echo "$settle;tab;enter;wait:900;window:$png;quit" ;;
     review) echo "$settle;r;wait:900;window:$png;quit" ;;
     opinion|claude) echo "$settle;r;wait:600;a;wait:4000;window:$png;quit" ;;
     agents) echo "$settle;prefs;prefs-agents;wait:600;window:$png;quit" ;;
+    background) echo "$settle;prefs;prefs-background;wait:600;window:$png;quit" ;;
     agent-off) echo "$settle;agent:off;r;wait:900;window:$png;quit" ;;
     agent-terminal) echo "$settle;agent:omarchy;r;wait:600;a;wait:1500;window:$png;quit" ;;
     # The demo's scan stands a third of the way through a big folder; a
@@ -206,8 +221,10 @@ for w in $widths; do
       [[ $state == threat || $state == scan || $state == first || $state == warnings ]] && demo=$state
       [[ $state == unreadable ]] && demo=warnings
       [[ $state == scan-folder ]] && demo=scan
-      [[ $state =~ ^(scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step)$ ]] && demo=$state
+      [[ $state =~ ^(scanner-missing|signatures-old|firewall-missing|no-map|map|helper-step|watch-stopped|watch-off|system-behind)$ ]] && demo=$state
       [[ $state == setup-confirm ]] && demo=scanner-missing
+      [[ $state == system-behind-page ]] && demo=system-behind
+      [[ $state =~ ^process ]] && demo=process
       (
         [[ $live == 1 ]] && unset FOIL_DEMO || export FOIL_DEMO=$demo
         [[ $state == sign-in ]] && export FOIL_DEMO_AGENT=fail

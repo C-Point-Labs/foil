@@ -57,10 +57,20 @@ pub enum Kind {
     MapMissing,
     MapUnreadable,
     MapOld,
+    /// The background watch runs: new files, games and the network are
+    /// looked at while the window is closed.
+    Watch,
+    /// It is switched on but not running.
+    WatchStopped,
+    /// It is switched off: a choice, offered quietly.
+    WatchOff,
+    /// A running program looked suspicious when the user last had Foil
+    /// look at them (`procs`).
+    SuspiciousPrograms,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Scanner,
         Kind::ScannerMissing,
         Kind::SlowScanner,
@@ -81,6 +91,10 @@ impl Kind {
         Kind::MapMissing,
         Kind::MapUnreadable,
         Kind::MapOld,
+        Kind::Watch,
+        Kind::WatchStopped,
+        Kind::WatchOff,
+        Kind::SuspiciousPrograms,
     ];
 
     /// Its name in a link: "FirewallOff".
@@ -96,7 +110,11 @@ impl Kind {
     pub fn setup(self) -> bool {
         matches!(
             self,
-            Kind::SlowScanner | Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld
+            Kind::SlowScanner
+                | Kind::MapMissing
+                | Kind::MapUnreadable
+                | Kind::MapOld
+                | Kind::WatchOff
         )
     }
 
@@ -108,12 +126,18 @@ impl Kind {
             }
             Kind::OldSignatures => Fix::Helper(Job::UpdateSignatures),
             Kind::NoScan | Kind::ScanFailed | Kind::OldScan => Fix::Scan,
-            Kind::Threats | Kind::OpenPorts => Fix::Review,
+            Kind::Threats | Kind::OpenPorts | Kind::SuspiciousPrograms => Fix::Review,
             Kind::FirewallOff => Fix::FirewallOn,
             Kind::FirewallMissing => Fix::Helper(Job::InstallFirewall),
             Kind::FirewallUnreadable => Fix::LookAgain,
             Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => Fix::Map,
-            Kind::Scanner | Kind::Signatures | Kind::Scan | Kind::Ports | Kind::Firewall => {
+            Kind::WatchStopped | Kind::WatchOff => Fix::Watch,
+            Kind::Scanner
+            | Kind::Signatures
+            | Kind::Scan
+            | Kind::Ports
+            | Kind::Firewall
+            | Kind::Watch => {
                 return None;
             }
         })
@@ -133,6 +157,8 @@ pub enum Fix {
     Review,
     /// Nothing Foil may change: it reads again.
     LookAgain,
+    /// Start the background watch (no password).
+    Watch,
 }
 
 impl Fix {
@@ -146,6 +172,7 @@ impl Fix {
             Fix::Map => "Foil can download it: open Foil",
             Fix::Review => "Foil shows what to do about each: open Foil",
             Fix::LookAgain => "Foil looks again by itself; there is nothing to set up",
+            Fix::Watch => "Foil can start it: open Foil",
         }
     }
 }
@@ -381,6 +408,66 @@ pub fn map_check(state: &crate::geo::DbState) -> Option<Check> {
     })
 }
 
+/// The background watch, as one check. Running: fine. Wanted but not
+/// running: worth a look, since new files then go unchecked until the
+/// window is opened. Switched off: the user's choice, offered quietly.
+pub fn watch_check(state: crate::watch::State) -> Check {
+    use crate::watch::State;
+    match state {
+        State::Running => Check::new(
+            Kind::Watch,
+            Level::Ok,
+            "Foil keeps watch while its window is closed",
+        ),
+        State::Stopped => Check::new(
+            Kind::WatchStopped,
+            Level::Warn,
+            "Foil's background watch is not running",
+        ),
+        State::Off => Check::new(
+            Kind::WatchOff,
+            Level::Ok,
+            "Foil only checks while its window is open: its background watch is off",
+        ),
+    }
+}
+
+/// What the last look at the running programs found, as a check: worth a
+/// look (two notable signs) or action needed (a strong sign, or a library
+/// forced into every program); `None` when nothing counts, or Foil was not
+/// asked to look. Foil looks only when asked, so it never claims all is
+/// well. `about` holds the keys of the programs it counts.
+pub fn programs_check(r: &crate::procs::Report) -> Option<Check> {
+    use crate::procs::Standing;
+    let counted: Vec<&crate::procs::Program> = r.counted().collect();
+    if counted.is_empty() && r.preload_all.is_empty() {
+        return None;
+    }
+    let level = if !r.preload_all.is_empty()
+        || counted
+            .iter()
+            .any(|s| s.standing == Some(Standing::Suspicious))
+    {
+        Level::Bad
+    } else {
+        Level::Warn
+    };
+    let names: Vec<String> = counted.iter().map(|s| s.name.clone()).collect();
+    let text = match names.as_slice() {
+        [] => "A library is forced into every program on this computer".to_string(),
+        [one] => format!("{one} looks suspicious"),
+        many => format!(
+            "{} programs look suspicious: {}",
+            many.len(),
+            name_list(many)
+        ),
+    };
+    Some(
+        Check::new(Kind::SuspiciousPrograms, level, text)
+            .about(counted.iter().map(|s| s.key.clone()).collect()),
+    )
+}
+
 /// Why a scan failed, in plain words, from what the scan report says.
 pub fn scan_failure(errors: &[String]) -> String {
     const PLAIN: &str = "The scanner stopped with an error.";
@@ -421,10 +508,14 @@ pub fn scan_failure(errors: &[String]) -> String {
     }
 }
 
-/// The last scan: none, failed, threats, too long ago, or fine.
+/// The last scan: none, failed, threats, too long ago, or fine. A threat
+/// that is still open is named whatever else is true: also when the last
+/// scan of the folder list failed, and when the list was never scanned and
+/// the threat comes from a scan of chosen files.
 pub fn scan_check(scan: Option<&ScanReport>, now: u64) -> Check {
+    let none = || Check::new(Kind::NoScan, Level::Warn, "No scan yet");
     let Some(r) = scan else {
-        return Check::new(Kind::NoScan, Level::Warn, "No scan yet");
+        return none();
     };
     let open: Vec<String> = r
         .findings
@@ -432,9 +523,14 @@ pub fn scan_check(scan: Option<&ScanReport>, now: u64) -> Check {
         .filter(|f| !f.quarantined)
         .map(|f| f.path.clone())
         .collect();
+    if !open.is_empty() {
+        return threats_check(open);
+    }
+    if !r.of_the_list() {
+        return none();
+    }
     let age = Duration::from_secs(now.saturating_sub(r.time));
     match r.outcome {
-        Outcome::Infected if !open.is_empty() => threats_check(open),
         Outcome::Failed => Check::new(Kind::ScanFailed, Level::Warn, "Last scan failed")
             .about(vec![scan_failure(&r.errors)]),
         _ if age.as_secs() > STALE_SCAN_SECS => Check::new(
@@ -442,8 +538,8 @@ pub fn scan_check(scan: Option<&ScanReport>, now: u64) -> Check {
             Level::Warn,
             format!("Last scan {}", human_age(age)),
         ),
-        Outcome::Infected => Check::new(Kind::Scan, Level::Ok, "Threats quarantined"),
-        Outcome::Clean => Check::new(
+        _ if !r.findings.is_empty() => Check::new(Kind::Scan, Level::Ok, "Threats quarantined"),
+        _ => Check::new(
             Kind::Scan,
             Level::Ok,
             format!("Scan clean, {}", human_age(age)),
@@ -590,6 +686,54 @@ mod tests {
     use super::*;
     use crate::scan::Finding;
 
+    #[test]
+    fn running_programs_count_by_their_signs() {
+        use crate::procs::{Program, Report, Sign, Standing};
+        let program = |name: &str, standing, expected| Program {
+            key: format!("{name}@1"),
+            pid: 1,
+            start_ticks: 1,
+            name: name.into(),
+            exe: None,
+            args: vec![],
+            uid: 1000,
+            user: "me".into(),
+            started: 0,
+            parents: vec![],
+            remotes: vec![],
+            memory_kb: 0,
+            cpu: 0.0,
+            signs: vec![Sign::Traced { by: "x".into() }],
+            expected,
+            standing: Some(standing),
+        };
+        let mut r = Report::default();
+        assert!(programs_check(&r).is_none(), "never looked: no claim");
+        r.programs = vec![
+            program("tool", Standing::Unusual, false),
+            program("mine", Standing::Suspicious, true),
+        ];
+        assert!(programs_check(&r).is_none(), "unusual or expected");
+        r.programs.push(program("odd", Standing::Doubtful, false));
+        let c = programs_check(&r).unwrap();
+        assert_eq!(
+            (c.level, c.text.as_str()),
+            (Level::Warn, "odd looks suspicious")
+        );
+        assert_eq!(c.about, ["odd@1"]);
+        r.programs
+            .push(program("xmrig", Standing::Suspicious, false));
+        let c = programs_check(&r).unwrap();
+        assert_eq!(c.level, Level::Bad);
+        assert_eq!(c.text, "2 programs look suspicious: odd and xmrig");
+        assert_eq!(c.kind.fix(), Some(Fix::Review));
+        let r = Report {
+            preload_all: vec!["/lib/x.so".into()],
+            ..Report::default()
+        };
+        assert_eq!(programs_check(&r).unwrap().level, Level::Bad);
+    }
+
     /// The words of the checks the verdict names; every check's when all
     /// is well.
     fn named_words(v: &Verdict) -> String {
@@ -633,6 +777,7 @@ mod tests {
             duration_ms: 1,
             folders: vec![],
             warnings: Default::default(),
+            extra: vec![],
         }
     }
 
@@ -698,6 +843,25 @@ mod tests {
             NOW,
         );
         assert_eq!(v.level, Level::Ok);
+    }
+
+    #[test]
+    fn an_open_threat_is_named_whatever_else_the_last_scan_says() {
+        // The last scan of the list failed, but a threat from before stands.
+        let failed = scan(Outcome::Failed, vec![eicar(false)], NOW);
+        assert_eq!(scan_check(Some(&failed), NOW).kind, Kind::Threats);
+        let failed = scan(Outcome::Failed, vec![eicar(true)], NOW);
+        assert_eq!(scan_check(Some(&failed), NOW).kind, Kind::ScanFailed);
+        // Found by a scan of one file, before the list was ever scanned.
+        let chosen = scan(Outcome::Infected, vec![eicar(false)], 0);
+        assert_eq!(scan_check(Some(&chosen), NOW).kind, Kind::Threats);
+        // Once it is in quarantine there is still no scan of the list.
+        let chosen = scan(Outcome::Infected, vec![eicar(true)], 0);
+        let c = scan_check(Some(&chosen), NOW);
+        assert_eq!((c.kind, c.text.as_str()), (Kind::NoScan, "No scan yet"));
+        // An old scan with an open threat: the threat comes first.
+        let old = scan(Outcome::Infected, vec![eicar(false)], NOW - 30 * 86_400);
+        assert_eq!(scan_check(Some(&old), NOW).kind, Kind::Threats);
     }
 
     #[test]

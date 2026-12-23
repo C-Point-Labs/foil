@@ -5,7 +5,16 @@
 # asks for your password (sudo), once. Decline it and Foil sets the helper up
 # from its window the first time you block something. --no-helper skips it;
 # --remove-helper takes it away again, with every block Foil added.
-# Safe to run again. --no-build installs only the launcher entry and icon.
+# Safe to run again. --no-build installs only the launcher entry and icon,
+# and sets up Foil's place in the desktop again.
+#
+# Foil then puts itself where you will meet it (foil --integrate): "Scan With
+# Foil" in the file manager's right-click menu (Folio, or Files), its shield
+# in Omarchy's bar, and the background watch, a service of your own that
+# checks files as they arrive, games Steam installs or updates, and your
+# folders once a day. All of it lives in your home folder and needs no
+# password. --no-menu, --no-bar and --no-watch leave one out; Foil's Settings
+# switch the watch on and off later.
 # --geoip also downloads DB-IP's free city database (CC BY 4.0, ~125 MB) so
 # Foil can show where connections go (the window offers the same download);
 # run it again monthly to refresh. Lookups stay offline: Foil never sends
@@ -36,7 +45,9 @@ helper_installed=/usr/local/lib/foil/foil-helper
 
 remove_helper() {
   if [[ -x $helper_installed ]]; then
-    sudo "$helper_installed" uninstall
+    # Said only when it happened: called before "||", a failure here would
+    # not stop the function by itself.
+    sudo "$helper_installed" uninstall || return
     echo "Removed Foil's helper and every block Foil added to the firewall."
   else
     echo "Foil's helper is not installed."
@@ -52,8 +63,19 @@ ask() {
 }
 
 uninstall() {
+  # While Foil is still there to do it: out of the file manager's menu and
+  # the bar, and the background watch stopped.
+  if [[ -x $bin_dir/foil ]]; then
+    "$bin_dir/foil" --integrate remove ||
+      echo "Foil could not take itself out of the file manager, the bar or its background watch; see above." >&2
+  fi
   remove_helper || echo "The firewall helper was not removed; run bin/install --remove-helper to try again." >&2
   rm -f "$bin_dir/foil" "$apps/$app.desktop" "$metainfo/$app.metainfo.xml" "$helper_staged" "$papercraft"
+  # What says how things are right now would go on saying it with nobody
+  # there to keep it true: the verdict for the bar, the watch's note and
+  # the locks. The history and the record are asked about below.
+  rm -f "$state_home/foil/status.json" "$state_home/foil/watch.json" \
+    "$state_home/foil"/*.lock "$state_home/foil"/.*.lock
   # The icon, unless an icon set links its own drawing there.
   [[ -L $icon ]] || rm -f "$icon"
   update-desktop-database -q "$apps" 2>/dev/null || true
@@ -64,7 +86,7 @@ uninstall() {
   local geoip="$data_home/foil/dbip-city-lite.mmdb"
   local -a what=() where=()
   [[ -e $config_home/foil ]] && what+=("your settings, folder list and expected ports") && where+=("$config_home/foil")
-  [[ -e $state_home/foil ]] && what+=("the 24-hour history and last scan result") && where+=("$state_home/foil")
+  [[ -e $state_home/foil ]] && what+=("the 24-hour history, the record of what Foil did and the last scan result") && where+=("$state_home/foil")
   [[ -e $quarantine ]] && what+=("the quarantine (files Foil moved away as threats)") && where+=("$quarantine")
   [[ -e $geoip ]] && what+=("the city database for the map") && where+=("$geoip")
   local i
@@ -80,14 +102,16 @@ uninstall() {
 }
 
 build=1 geoip=0 helper=1
+integrate=()
 for arg in "$@"; do
   case $arg in
     --no-build) build=0 ;;
     --geoip) geoip=1 ;;
     --no-helper) helper=0 ;;
+    --no-menu | --no-bar | --no-watch) integrate+=("$arg") ;;
     --remove-helper) remove_helper; exit 0 ;;
     --uninstall) uninstall; exit 0 ;;
-    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--remove-helper] [--uninstall]" >&2; exit 2 ;;
+    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall]" >&2; exit 2 ;;
   esac
 done
 
@@ -165,3 +189,9 @@ update-desktop-database -q "$apps" 2>/dev/null || true
 install -Dm644 "data/$app.metainfo.xml" "$metainfo/$app.metainfo.xml"
 
 echo "Installed Foil: launch it from the app launcher ($bin_dir/foil)"
+
+# Foil's place in the desktop, set up by Foil itself; it says what it did.
+if [[ -x $bin_dir/foil ]]; then
+  "$bin_dir/foil" --integrate "${integrate[@]}" ||
+    echo "Not everything above could be set up. Foil works without it; bin/install tries again." >&2
+fi

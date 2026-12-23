@@ -34,6 +34,9 @@ struct Shared {
     counting: HashSet<String>,
     /// Counts taken outside a scan (new folders, old reports), by path.
     counts: HashMap<String, FolderCount>,
+    /// How the last scan of chosen folders went; none after a scan of the
+    /// list.
+    said: Option<crate::model::ChosenScan>,
 }
 
 pub struct Live {
@@ -152,7 +155,7 @@ impl Live {
         let mut shared = lock(&self.shared);
         let mut counts = shared.counts.clone();
         if let Some(r) = &report {
-            for f in &r.folders {
+            for f in r.folders.iter().chain(&r.extra) {
                 counts.insert(f.path.clone(), f.clone());
             }
         }
@@ -195,7 +198,21 @@ impl Live {
         m.quarantine = quarantined(&crate::quarantine::Quarantine::default());
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_loaded();
-        // The map is optional: offered quietly, never part of the verdict.
+        m.watch = crate::watch::info();
+        m.activity = did(&home);
+        m.menus = crate::integrate::menus()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        m.updater = crate::setup::can_update_system();
+        m.chosen_scan = lock(&self.shared).said.clone();
+        // The background watch counts: wanted but not running is worth a
+        // look. The map is optional: offered quietly, never in the verdict.
+        let mut checks = std::mem::take(&mut m.verdict.checks);
+        checks.push(status::watch_check(m.watch_state()));
+        m.processes = crate::procs::shown();
+        checks.extend(status::programs_check(&m.processes));
+        m.verdict = crate::model::Verdict::of(checks);
         m.verdict
             .checks
             .extend(status::map_check(&self.geo.state()));
@@ -288,17 +305,45 @@ impl Live {
                     })
                     .map_err(|e| format!("Could not save your choice: {e}"))
             }
+            Action::ExpectProgram { identity, expected } => {
+                crate::procs::set_expected(&identity, expected).map(|()| None)
+            }
             // Its id, so the window can offer to put it back.
             Action::Quarantine { path } => scan::quarantine_finding(&path)
-                .map(|e| Some(e.id))
+                .map(|e| {
+                    crate::activity::record(crate::activity::What::Quarantined {
+                        path: path.clone(),
+                        signature: e.signature.clone(),
+                        by_watch: false,
+                    });
+                    crate::beacon::refresh();
+                    Some(e.id)
+                })
                 .map_err(|e| format!("Could not quarantine {path}: {e}")),
             Action::Restore { id } => scan::restore_quarantined(&id)
-                .map(|p| Some(p.display().to_string()))
+                .map(|p| {
+                    let path = p.display().to_string();
+                    crate::activity::record(crate::activity::What::Restored { path: path.clone() });
+                    crate::beacon::refresh();
+                    Some(path)
+                })
                 .map_err(|e| e.to_string()),
-            Action::DeleteQuarantined { id } => crate::quarantine::Quarantine::default()
-                .delete(&id)
-                .map(|()| None)
-                .map_err(|e| format!("Could not delete it: {e}")),
+            Action::DeleteQuarantined { id } => {
+                let q = crate::quarantine::Quarantine::default();
+                let name = q.list().into_iter().find(|e| e.id == id).map(|e| {
+                    Path::new(&e.original)
+                        .file_name()
+                        .map_or(e.original.clone(), |n| n.to_string_lossy().into_owned())
+                });
+                q.delete(&id)
+                    .map(|()| {
+                        crate::activity::record(crate::activity::What::Deleted {
+                            name: name.unwrap_or_else(|| "a file".into()),
+                        });
+                        None
+                    })
+                    .map_err(|e| format!("Could not delete it: {e}"))
+            }
             Action::DeleteAllQuarantined => crate::quarantine::Quarantine::default()
                 .delete_all()
                 .map(|_| None)
@@ -312,13 +357,39 @@ impl Live {
                 *s = Saved::default();
                 Ok(None)
             }),
+            // The switch for the background watch also starts or stops it.
+            Action::SetSetting(crate::settings::Setting::Watch(on)) => {
+                self.settings(|s| s.set(crate::settings::Setting::Watch(on)))?;
+                let done = if on {
+                    crate::watch::enable()
+                } else {
+                    crate::watch::disable()
+                };
+                crate::beacon::refresh();
+                done.map(|()| None)
+            }
             Action::SetSetting(setting) => self.settings(|s| s.set(setting)),
-            Action::ResetSettings => self.settings(|s| {
-                s.reset();
-                Ok(())
-            }),
+            Action::ResetSettings => {
+                let was_on = crate::settings::current().watch;
+                self.settings(|s| {
+                    s.reset();
+                    Ok(())
+                })?;
+                // Foil starts with the background watch on: a reset that
+                // switches it back on starts it too.
+                if !was_on && crate::settings::current().watch {
+                    let started = crate::watch::enable();
+                    crate::beacon::refresh();
+                    started?;
+                }
+                Ok(None)
+            }
+            // The timeline, the record of what Foil did, and which programs
+            // it has seen connect.
             Action::ClearHistory => lock(&self.history)
                 .clear()
+                .and_then(|()| crate::activity::clear(&crate::activity::path()))
+                .and_then(|()| crate::outbound::clear(&crate::outbound::path()))
                 .map(|()| None)
                 .map_err(|e| format!("Could not clear the history: {e}")),
             Action::ResetExpected => expected::clear(&expected::path())
@@ -353,18 +424,29 @@ impl Live {
                 done
             }
             Action::StopSetUp(job) => crate::setup::stop(job),
+            Action::UpdateSystem(job) => crate::setup::update_system(job),
         };
         self.changed();
         result
     }
 
     fn scan(&self, paths: Vec<String>, full: bool) -> Result<(), String> {
+        let scope = scan::Scope::of(&paths);
+        // One scan of the folder list at a time, the background watch's
+        // daily one included.
+        let _list = match scope {
+            scan::Scope::List => Some(crate::headless::list_lock().ok_or(
+                "Foil is already scanning your folders in the background. The result shows here when it is done.",
+            )?),
+            scan::Scope::Chosen => None,
+        };
         let stop = {
             let mut s = lock(&self.shared);
             if s.scan.is_some() {
                 return Err("A scan is already running.".into());
             }
             s.scan = Some(Progress::starting());
+            s.said = None;
             s.stop = Arc::new(AtomicBool::new(false));
             s.stop.clone()
         };
@@ -401,21 +483,35 @@ impl Live {
             },
             &stop,
         );
-        drop(running);
-        if stop.load(Ordering::Relaxed) {
-            // A stopped scan replaces the last result only when it found
-            // something; what it found must show.
-            if !report.findings.is_empty() {
-                scan::save_report(&report)
-                    .map_err(|e| format!("Could not save the scan result: {e}"))?;
-            }
-            return Ok(());
+        let stopped = stop.load(Ordering::Relaxed);
+        let entry = crate::activity::Scan::of(&report, crate::activity::Why::Asked, scope, stopped);
+        // Before the scan is over for the window: what it says then.
+        if scope == scan::Scope::Chosen && !stopped {
+            lock(&self.shared).said = Some(crate::model::ChosenScan {
+                text: entry.sentence(&home_dir()),
+                found: entry.threat_count,
+            });
         }
-        if crate::settings::current().keep_history {
-            // Through the window's own history, so the timeline shows it now.
+        drop(running);
+        crate::activity::record(crate::activity::What::Scan(entry));
+        let save = |stopped| {
+            let saved = scan::save_report(&report, scope, stopped)
+                .map_err(|e| format!("Could not save the scan result: {e}"));
+            crate::beacon::refresh();
+            saved
+        };
+        if stopped {
+            // A stopped scan is never the last scan; what it found is kept.
+            return save(true);
+        }
+        // On the timeline: scans of the folder list, and any scan that
+        // found something. Through the window's own history, so it shows now.
+        if crate::settings::current().keep_history
+            && (scope == scan::Scope::List || !report.findings.is_empty())
+        {
             let _ = lock(&self.history).record_report(&report);
         }
-        scan::save_report(&report).map_err(|e| format!("Could not save the scan result: {e}"))?;
+        save(false)?;
         match report.outcome {
             scan::Outcome::Failed => Err(report
                 .errors
@@ -551,6 +647,28 @@ impl Live {
                     finding: &quarantined_finding(&entry),
                 })
             }
+            Subject::Process { key } => {
+                let report = crate::procs::latest();
+                let suspect = report
+                    .find(key)
+                    .ok_or("That program is no longer running.")?;
+                f(&ai::Topic::Process { suspect })
+            }
+            Subject::Programs { keys } => {
+                let report = crate::procs::latest();
+                let programs: Vec<&crate::procs::Program> = if keys.is_empty() {
+                    report.programs.iter().collect()
+                } else {
+                    keys.iter().filter_map(|k| report.find(k)).collect()
+                };
+                if programs.is_empty() {
+                    return Err("Those programs are no longer running.".into());
+                }
+                f(&ai::Topic::Programs {
+                    programs,
+                    all: keys.is_empty(),
+                })
+            }
         })
     }
 }
@@ -602,7 +720,7 @@ fn enrich(m: &mut Model, now: u64, seen: &mut HashMap<String, u64>) {
 }
 
 /// Exposed listeners, one per key (IPv4 and IPv6 binds of one port are one).
-fn unique_exposed(snap: &Snapshot) -> Vec<crate::net::Socket> {
+pub(crate) fn unique_exposed(snap: &Snapshot) -> Vec<crate::net::Socket> {
     let mut seen = BTreeSet::new();
     snap.exposed()
         .filter(|s| seen.insert(expected::key(s)))
@@ -654,7 +772,7 @@ pub fn scan_progress(
         Engine::Daemon => ScannerKind::Daemon,
         Engine::Standalone => ScannerKind::Fallback,
     };
-    let folders: Vec<&crate::model::Folder> = folders.iter().filter(|f| !f.removed).collect();
+    let folders: Vec<&crate::model::Folder> = folders.iter().filter(|f| !f.outside).collect();
     let Some(p) = running else {
         let w = last.map(|r| &r.warnings);
         return ScanProgress {
@@ -745,6 +863,39 @@ fn observe(
     (h.timeline(now), open_for)
 }
 
+/// What Foil did, for the window: read again only when the record changed.
+fn did(home: &Path) -> Vec<crate::model::Did> {
+    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+    static CACHE: Mutex<Option<(Stamp, Vec<crate::model::Did>)>> = Mutex::new(None);
+    let path = crate::activity::path();
+    let stamp: Stamp = std::fs::metadata(&path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let mut cache = lock(&CACHE);
+    if let Some((at, list)) = cache.as_ref()
+        && *at == stamp
+    {
+        return list.clone();
+    }
+    let list: Vec<crate::model::Did> = crate::activity::recent(&path, SHOWN_ACTIVITY)
+        .iter()
+        .map(|e| crate::model::Did {
+            time: e.t,
+            text: e.sentence(home),
+            details: match &e.what {
+                crate::activity::What::Scan(s) => s.details(),
+                _ => Vec::new(),
+            },
+            level: e.level(),
+        })
+        .collect();
+    *cache = Some((stamp, list.clone()));
+    list
+}
+
+/// How much of the record of what Foil did the window shows.
+const SHOWN_ACTIVITY: usize = 60;
+
 /// Whether a network reading of this age must be taken again.
 pub fn stale(age: Duration, refresh_secs: u64) -> bool {
     // A little slack so a 2-second poll does not just miss a 2-second interval.
@@ -783,8 +934,17 @@ pub fn assemble(i: Inputs) -> Model {
         .collect();
     open_ports.sort_by_key(|p| (p.expected, p.port));
     let findings: &[Finding] = i.report.map_or(&[], |r| &r.findings);
-    let entry = |path: &Path, default: bool, removed: bool| {
+    let listed = |p: &Path| i.targets.iter().any(|t| p.starts_with(&t.path));
+    // What a folder outside the list holds: never what a listed folder
+    // inside it already shows.
+    let elsewhere: Vec<Finding> = findings
+        .iter()
+        .filter(|f| !listed(Path::new(&f.path)))
+        .cloned()
+        .collect();
+    let entry = |path: &Path, default: bool, outside: bool| {
         let key = path.display().to_string();
+        let findings = if outside { &elsewhere[..] } else { findings };
         let mut f = match i.counts.get(&key) {
             Some(c) => folder(c, findings, i.home_dir),
             None => Folder {
@@ -793,13 +953,13 @@ pub fn assemble(i: Inputs) -> Model {
                 files: 0,
                 counted: false,
                 default: false,
-                removed: false,
+                outside: false,
                 threats: threats_in(findings, path, false),
                 children: Vec::new(),
             },
         };
         f.default = default;
-        f.removed = removed;
+        f.outside = outside;
         f
     };
     let mut folders: Vec<Folder> = i
@@ -807,17 +967,32 @@ pub fn assemble(i: Inputs) -> Model {
         .iter()
         .map(|t| entry(&t.path, t.default, false))
         .collect();
-    // Folders taken out of the list keep their threats on show until the
-    // next scan replaces the report.
+    // A threat outside the folder list stays on show until it is dealt
+    // with: in the folder that was scanned (one taken out of the list
+    // since, or one scanned on its own), else in the folder the file is in.
     if let Some(r) = i.report {
-        for p in &r.paths {
-            let path = Path::new(p);
-            if !i.targets.iter().any(|t| t.path == path)
-                && findings
-                    .iter()
-                    .any(|f| Path::new(&f.path).starts_with(path))
+        let mut outside: Vec<PathBuf> = r
+            .paths
+            .iter()
+            .chain(r.extra.iter().map(|e| &e.path))
+            .map(PathBuf::from)
+            .filter(|p| !listed(p))
+            .collect();
+        for f in &elsewhere {
+            let p = Path::new(&f.path);
+            if !outside.iter().any(|o| p.starts_with(o))
+                && let Some(dir) = p.parent()
             {
-                folders.push(entry(path, false, true));
+                outside.push(dir.to_path_buf());
+            }
+        }
+        // One inside another is part of it.
+        let all = outside.clone();
+        outside.retain(|o| !all.iter().any(|a| a != o && o.starts_with(a)));
+        outside.dedup();
+        for o in &outside {
+            if elsewhere.iter().any(|f| Path::new(&f.path).starts_with(o)) {
+                folders.push(entry(o, false, true));
             }
         }
     }
@@ -826,17 +1001,25 @@ pub fn assemble(i: Inputs) -> Model {
             fraction: p.fraction,
             current: p.current.clone(),
         },
-        (None, Some(r)) => ScanState::Done {
+        (None, Some(r)) if r.of_the_list() => ScanState::Done {
             age_secs: i.now.saturating_sub(r.time),
             took_ms: r.duration_ms,
         },
-        (None, None) => ScanState::Never,
+        // Never, or only chosen files so far.
+        (None, _) => ScanState::Never,
     };
     let progress = scan_progress(i.running.as_ref(), &folders, i.engine, i.report);
     Model {
         now: i.now,
-        // `Live::model` says whether the city database is there.
+        // `Live::model` says whether the city database is there, whether
+        // the background watch runs, and what Foil did.
         geo_db: true,
+        watch: None,
+        activity: Vec::new(),
+        menus: Vec::new(),
+        updater: false,
+        chosen_scan: None,
+        processes: Default::default(),
         verdict: Verdict {
             level: v.level,
             text: v.sentence(),
@@ -946,7 +1129,7 @@ fn folder(f: &FolderCount, findings: &[Finding], home: &Path) -> Folder {
         files: f.files,
         counted: true,
         default: false,
-        removed: false,
+        outside: false,
         threats: threats_in(findings, root, false),
         children: f
             .children
@@ -964,7 +1147,7 @@ fn folder(f: &FolderCount, findings: &[Finding], home: &Path) -> Folder {
                     files: *files,
                     counted: true,
                     default: false,
-                    removed: false,
+                    outside: false,
                     threats: threats_in(findings, &path, loose),
                     children: Vec::new(),
                 }
@@ -1088,8 +1271,8 @@ pub fn facts() -> Vec<String> {
         out.push(format!(
             "folder:   {}{}  {} files, {} subfolders, {} threats",
             f.label,
-            if f.removed {
-                " (removed, kept for its threats)"
+            if f.outside {
+                " (outside the list, shown for its threats)"
             } else if f.default {
                 ""
             } else {
@@ -1097,6 +1280,9 @@ pub fn facts() -> Vec<String> {
             },
             if f.counted {
                 f.files.to_string()
+            } else if f.outside {
+                // Only files in it were scanned: nobody counts the folder.
+                "(not counted)".into()
             } else {
                 "(not counted yet)".into()
             },
@@ -1178,7 +1364,7 @@ mod tests {
         );
         assert_eq!(
             s.folders.len(),
-            m.folders.iter().filter(|f| !f.removed).count()
+            m.folders.iter().filter(|f| !f.outside).count()
         );
         assert!(s.folders.iter().all(|f| f.files_total.is_none()));
         // No scan: the folder totals and the last report's counts.
@@ -1359,6 +1545,7 @@ mod tests {
                 capped: false,
             }],
             warnings: Default::default(),
+            extra: vec![],
         };
         let expected: BTreeSet<String> = ["tcp/22/sshd".to_string()].into();
         let target = |p: &str, default| Target {
@@ -1423,12 +1610,12 @@ mod tests {
         assert!(m.folders[0].counted && m.folders[0].default);
         let code = &m.folders[1];
         assert_eq!(code.label, "~/Code");
-        assert!(!code.counted && !code.default && !code.removed && code.files == 0);
+        assert!(!code.counted && !code.default && !code.outside && code.files == 0);
 
-        // A removed folder keeps its threats on show until the next scan.
+        // A folder taken out of the list keeps its threats on show.
         let m = build(&[target("/home/me/Code", false)], &from_report);
         assert_eq!(m.folders.len(), 2);
-        assert!(m.folders[1].removed && m.folders[1].counted);
+        assert!(m.folders[1].outside && m.folders[1].counted);
         assert_eq!(m.folders[1].threats.len(), 2);
 
         let m = build(&[target("/home/me/Downloads", true)], &from_report);

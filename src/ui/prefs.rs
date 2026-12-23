@@ -87,6 +87,9 @@ pub struct Prefs {
     show_local: gtk::Switch,
     keep_history: gtk::Switch,
     notifications: gtk::Switch,
+    watch: gtk::Switch,
+    quarantine_new: gtk::Switch,
+    first_connections: gtk::Switch,
     agents: gtk::ListBox,
     /// The choice each row of `agents` stands for, in order.
     agent_rows: RefCell<Vec<AgentChoice>>,
@@ -508,15 +511,15 @@ impl Prefs {
         }
         body.append(&setting(
             "Keep history",
-            "Record the last 24 hours on this machine. Off: nothing new is written, and what is there stays.",
+            "Record the last 24 hours and what Foil did, on this machine. Off: nothing new is written, and what is there stays.",
             &keep_history,
             true,
         ));
         body.append(&action_row(
             Rc::downgrade(app),
             "Clear history",
-            "Forget the 24-hour timeline: connections, scans and opened ports.",
-            "Clear the 24-hour history? It cannot be brought back.",
+            "Forget the 24-hour timeline (connections, scans and opened ports) and the record of what Foil did.",
+            "Clear the 24-hour history and the record of what Foil did? They cannot be brought back.",
             "Clear history",
             |_| (Action::ClearHistory, None),
         ));
@@ -610,6 +613,53 @@ impl Prefs {
             "Notifications",
             "When a scan ends or finds a threat while Foil's window is not in front, say so on the desktop. Clicking one opens Foil on that page.",
             &notifications,
+            true,
+        ));
+
+        // The background watch.
+        body.append(&section("Background"));
+        let watch = gtk::Switch::new();
+        watch.update_property(&[gtk::accessible::Property::Label(
+            "Keep watch in the background",
+        )]);
+        {
+            let send = send.clone();
+            watch.connect_active_notify(move |s| send(Setting::Watch(s.is_active())));
+        }
+        body.append(&setting(
+            "Keep watch in the background",
+            "Also while this window is closed: check files as they arrive, games Steam installs or updates, your folders once a day, and tell you when a port opens or a program connects to the internet for the first time. Off: Foil only checks while it is open.",
+            &watch,
+            true,
+        ));
+        let quarantine_new = gtk::Switch::new();
+        quarantine_new.update_property(&[gtk::accessible::Property::Label(
+            "Quarantine threats on arrival",
+        )]);
+        {
+            let send = send.clone();
+            quarantine_new
+                .connect_active_notify(move |s| send(Setting::QuarantineNew(s.is_active())));
+        }
+        body.append(&setting(
+            "Quarantine threats on arrival",
+            "When the background watch flags a file that just arrived, move it to quarantine at once; you can put it back from there. Off: the file stays where it is and Foil asks you.",
+            &quarantine_new,
+            true,
+        ));
+        let first_connections = gtk::Switch::new();
+        first_connections.update_property(&[gtk::accessible::Property::Label(
+            "Tell me about first connections",
+        )]);
+        {
+            let send = send.clone();
+            first_connections
+                .connect_active_notify(move |s| send(Setting::FirstConnections(s.is_active())));
+        }
+        body.append(&setting(
+            "Tell me about first connections",
+            "When the background watch sees a program connected to the internet that Foil never saw connect before, say so on the desktop, once per program. Off: it is still listed under What Foil did.",
+            &first_connections,
             true,
         ));
 
@@ -714,6 +764,9 @@ impl Prefs {
             show_local,
             keep_history,
             notifications,
+            watch,
+            quarantine_new,
+            first_connections,
             agents,
             agent_rows: RefCell::new(Vec::new()),
             agents_shown: RefCell::new(Vec::new()),
@@ -754,6 +807,20 @@ impl Prefs {
         if self.notifications.is_active() != s.notifications {
             self.notifications.set_active(s.notifications);
         }
+        if self.watch.is_active() != s.watch {
+            self.watch.set_active(s.watch);
+        }
+        if self.quarantine_new.is_active() != s.quarantine_new {
+            self.quarantine_new.set_active(s.quarantine_new);
+        }
+        // Only the background watch flags a file on arrival.
+        self.quarantine_new.set_sensitive(s.watch);
+        if self.first_connections.is_active() != s.first_connections {
+            self.first_connections.set_active(s.first_connections);
+        }
+        // Told by the background watch, as a notification.
+        self.first_connections
+            .set_sensitive(s.watch && s.notifications);
         self.sync_agents(&m.agents, s.agent);
         for (e, v) in [
             (&self.endpoint_url, &s.endpoint_url),
@@ -853,6 +920,19 @@ impl Prefs {
         });
     }
 
+    /// Scroll the sheet to the switch for the background watch (for
+    /// screenshots).
+    pub fn show_background(&self) {
+        let (scroll, watch) = (self.scroll.clone(), self.watch.clone());
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            if let Some(child) = scroll.child()
+                && let Some(p) = watch.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
+            {
+                scroll.vadjustment().set_value(p.y() as f64 - 120.0);
+            }
+        });
+    }
+
     pub fn close(&self) {
         self.root.set_visible(false);
         self.said.set_visible(false);
@@ -884,5 +964,8 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::EndpointModel(s.endpoint_model.clone()),
         Setting::AnswerLanguage(s.answer_language),
         Setting::Notifications(s.notifications),
+        Setting::Watch(s.watch),
+        Setting::QuarantineNew(s.quarantine_new),
+        Setting::FirstConnections(s.first_connections),
     ]
 }

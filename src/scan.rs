@@ -101,10 +101,7 @@ impl Warnings {
     pub fn sentences(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.unchanged > 0 {
-            out.push(format!(
-                "{} unchanged since they were last found clean, so not scanned again.",
-                files(self.unchanged)
-            ));
+            out.push(unchanged_sentence(self.unchanged));
         }
         if self.too_large > 0 {
             out.push(format!(
@@ -145,6 +142,16 @@ impl Warnings {
 }
 
 /// "1 file" / "11,641 files".
+/// "900 files unchanged since they were last found clean, so not scanned
+/// again.", and "1 file … since it was …".
+pub fn unchanged_sentence(n: u64) -> String {
+    format!(
+        "{} unchanged since {} last found clean, so not scanned again.",
+        files(n),
+        if n == 1 { "it was" } else { "they were" }
+    )
+}
+
 pub fn files(n: u64) -> String {
     if n == 1 {
         "1 file".into()
@@ -181,6 +188,57 @@ pub struct ScanReport {
     pub folders: Vec<crate::folders::FolderCount>,
     #[serde(default, skip_serializing_if = "Warnings::is_empty")]
     pub warnings: Warnings,
+    /// In the saved result only: folders outside `paths` that were scanned
+    /// on their own (from the file manager, or as their files arrived) and
+    /// hold a finding. Kept while a finding in them is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<crate::folders::FolderCount>,
+}
+
+impl ScanReport {
+    /// Whether the folder list was ever scanned. A saved result that only
+    /// holds what a scan of chosen files found has no time.
+    /// A result without a scan of the folder list: it only holds what
+    /// scans of chosen files found.
+    fn of_no_scan(engine: &str) -> ScanReport {
+        ScanReport {
+            time: 0,
+            paths: vec![],
+            engine: engine.to_string(),
+            outcome: Outcome::Clean,
+            findings: vec![],
+            errors: vec![],
+            duration_ms: 0,
+            folders: vec![],
+            warnings: Warnings::default(),
+            extra: vec![],
+        }
+    }
+
+    pub fn of_the_list(&self) -> bool {
+        self.time > 0
+    }
+}
+
+/// What a scan covered, which decides how its result joins the saved one
+/// (see `merged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The folder list, as "Scan now": it becomes the last scan.
+    List,
+    /// Chosen files or folders: only what was found in them changes.
+    Chosen,
+}
+
+impl Scope {
+    /// No paths named means the folder list.
+    pub fn of(paths: &[String]) -> Scope {
+        if paths.is_empty() {
+            Scope::List
+        } else {
+            Scope::Chosen
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +269,19 @@ pub fn detect_engine() -> Option<Engine> {
     } else {
         None
     }
+}
+
+/// Whether a scan can work at all: a scanner is installed and both sets of
+/// virus signatures are there (while they are still being downloaded for
+/// the first time, one of them is missing).
+pub fn can_scan() -> bool {
+    let dir = std::env::var("FOIL_CLAMAV_DB").unwrap_or_else(|_| "/var/lib/clamav".into());
+    let one_of = |base: &str| {
+        ["cvd", "cld"]
+            .iter()
+            .any(|ext| Path::new(&dir).join(format!("{base}.{ext}")).is_file())
+    };
+    detect_engine().is_some() && one_of("main") && one_of("daily")
 }
 
 /// The clamd socket from `clamd.conf`.
@@ -507,12 +578,6 @@ pub fn conclude(
             Some(format!("{engine} stopped unexpectedly")),
         ),
     }
-}
-
-/// Run a scan synchronously (call from a worker thread). `full` ignores
-/// the record of unchanged files and scans everything.
-pub fn run(targets: &[PathBuf], full: bool, progress: &dyn Fn(Progress)) -> ScanReport {
-    run_with(targets, full, progress, &AtomicBool::new(false))
 }
 
 // ---------------------------------------------------------------- progress
@@ -988,6 +1053,7 @@ fn run_in(
         duration_ms: started.elapsed().as_millis() as u64,
         folders,
         warnings,
+        extra: vec![],
     };
     if present.is_empty() {
         let why = match warnings.missing.as_slice() {
@@ -1206,8 +1272,20 @@ fn run_in(
     progress(meter.snapshot(started.elapsed().as_secs_f64()));
 
     // Clean files are remembered, also from a stopped scan; never findings.
+    // A folder scanned to the end replaces what was on record inside it;
+    // what is on record for everything else stays.
     if let Some(v) = &version {
-        let _ = crate::scan_cache::save(cache_path, v, clean.iter().map(|(p, s)| (&p[..], *s)));
+        let finished: Vec<PathBuf> = if stopped {
+            Vec::new()
+        } else {
+            present.iter().filter(|p| p.is_dir()).cloned().collect()
+        };
+        let _ = crate::scan_cache::merge(
+            cache_path,
+            v,
+            &finished,
+            clean.iter().map(|(p, s)| (&p[..], *s)),
+        );
     }
     let duration_ms = started.elapsed().as_millis() as u64;
     let Tally {
@@ -1264,6 +1342,7 @@ fn run_in(
         duration_ms,
         folders,
         warnings,
+        extra: vec![],
     }
 }
 
@@ -1407,18 +1486,167 @@ pub fn report_path() -> PathBuf {
     state_dir().join("last-scan.json")
 }
 
-/// Save the dashboard's last scan. Holds the report's lock, and marks
-/// findings that were quarantined while this scan ran.
-pub fn save_report(report: &ScanReport) -> std::io::Result<()> {
-    save_report_in(&report_path(), &Quarantine::default(), report)
+/// Save a scan's result for the dashboard: joined with the result saved
+/// before (see `merged`), under the report's lock, with findings that were
+/// quarantined while this scan ran marked.
+pub fn save_report(report: &ScanReport, scope: Scope, stopped: bool) -> std::io::Result<()> {
+    save_report_in(
+        &report_path(),
+        &Quarantine::default(),
+        report,
+        scope,
+        stopped,
+    )
 }
 
-pub fn save_report_in(path: &Path, q: &Quarantine, report: &ScanReport) -> std::io::Result<()> {
+pub fn save_report_in(
+    path: &Path,
+    q: &Quarantine,
+    report: &ScanReport,
+    scope: Scope,
+    stopped: bool,
+) -> std::io::Result<()> {
     crate::expected::with_lock(path, || {
-        let mut r = report.clone();
-        mark_quarantined(&mut r, &q.list());
-        crate::expected::write_private(path, &serde_json::to_vec_pretty(&r)?)
+        let mut new = report.clone();
+        mark_quarantined(&mut new, &q.list());
+        match merged(
+            load_report_at(path).as_ref(),
+            &new,
+            scope,
+            stopped,
+            &on_disk,
+        ) {
+            Some(r) => crate::expected::write_private(path, &serde_json::to_vec_pretty(&r)?),
+            None => Ok(()),
+        }
     })
+}
+
+/// How a path stands on disk, for `merged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDisk {
+    Gone,
+    File,
+    Folder,
+}
+
+/// Never follows a symbolic link, like the scan itself.
+pub fn on_disk(p: &Path) -> OnDisk {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => OnDisk::Folder,
+        Ok(_) => OnDisk::File,
+        Err(_) => OnDisk::Gone,
+    }
+}
+
+/// The saved result after a scan: `new` joined with `old`, the result
+/// saved before. `None`: there is nothing to save and `old` stays.
+///
+/// A threat Foil knows about never drops out because another scan did not
+/// look at it. A finding from before stays unless this scan found the file
+/// again (the new finding takes its place), the file is gone, or this scan
+/// checked it and found it clean. Checked means: inside what was scanned,
+/// by a scan that ran to its end without an error and could read the file.
+///
+/// A scan of the folder list (`Scope::List`) becomes the last scan, with
+/// its time, folders, counts and warnings; files quarantined before drop
+/// out of the result then. A scan of chosen files or folders
+/// (`Scope::Chosen`) and a scan that was stopped leave the last scan as it
+/// is and change only the findings, and the count of a listed folder they
+/// counted. Without a result saved before and without a finding there is
+/// nothing to save; a chosen scan that failed changes nothing.
+///
+/// A folder outside the list that was scanned on its own, or was taken
+/// out of the list, is kept in `extra` with its count while it holds a
+/// finding, so the window can show where that finding is.
+pub fn merged(
+    old: Option<&ScanReport>,
+    new: &ScanReport,
+    scope: Scope,
+    stopped: bool,
+    on_disk: &dyn Fn(&Path) -> OnDisk,
+) -> Option<ScanReport> {
+    let failed = new.outcome == Outcome::Failed;
+    // Every file inside `new.paths` got a result.
+    let complete = !stopped && !failed && new.errors.is_empty();
+    let becomes_last = scope == Scope::List && !stopped;
+    if !becomes_last && new.findings.is_empty() && (failed || old.is_none()) {
+        return None;
+    }
+    let mut out = match (becomes_last, old) {
+        (true, _) => new.clone(),
+        (false, Some(o)) => o.clone(),
+        (false, None) => ScanReport::of_no_scan(&new.engine),
+    };
+    let all_named = new.warnings.unreadable_count as usize <= new.warnings.unreadable.len();
+    let unread = |f: &Finding| !all_named || new.warnings.unreadable.contains(&f.path);
+    let scanned = |p: &Path| new.paths.iter().any(|r| p.starts_with(r));
+    out.findings = new.findings.clone();
+    for f in old.map_or(&[][..], |o| &o.findings) {
+        let p = f.fs_path();
+        if new.findings.iter().any(|n| n.fs_path() == p) {
+            continue;
+        }
+        let checked = complete && scanned(&p);
+        let keep = if f.quarantined {
+            // In the quarantine, not at its place: nothing to check.
+            if becomes_last { !complete } else { !checked }
+        } else {
+            on_disk(&p) != OnDisk::Gone && !(checked && !unread(f))
+        };
+        if keep {
+            out.findings.push(f.clone());
+        }
+    }
+    if !becomes_last {
+        for c in &new.folders {
+            if let Some(mine) = out.folders.iter_mut().find(|x| x.path == c.path) {
+                *mine = c.clone();
+            }
+        }
+    }
+    // Folders outside the list that hold a finding, the newest count first.
+    let listed = |p: &Path| out.paths.iter().any(|r| p.starts_with(r));
+    let mut roots: Vec<&crate::folders::FolderCount> = Vec::new();
+    if !becomes_last {
+        roots.extend(
+            new.folders
+                .iter()
+                .filter(|c| on_disk(Path::new(&c.path)) == OnDisk::Folder),
+        );
+    }
+    if let Some(o) = old {
+        roots.extend(&o.extra);
+        if becomes_last {
+            // Taken out of the list since.
+            roots.extend(&o.folders);
+        }
+    }
+    let mut extra: Vec<crate::folders::FolderCount> = Vec::new();
+    for r in roots {
+        let root = Path::new(&r.path);
+        let holds = out.findings.iter().any(|f| {
+            let p = f.fs_path();
+            p.starts_with(root) && !listed(&p)
+        });
+        if holds && !listed(root) && !extra.iter().any(|e| e.path == r.path) {
+            extra.push(r.clone());
+        }
+    }
+    // A folder inside another one that is kept is part of it.
+    let kept: Vec<PathBuf> = extra.iter().map(|e| PathBuf::from(&e.path)).collect();
+    extra.retain(|e| {
+        let me = Path::new(&e.path);
+        !kept.iter().any(|k| k != me && me.starts_with(k))
+    });
+    out.extra = extra;
+    out.outcome = match out.outcome {
+        // The last scan of the list failed; a finding does not undo that.
+        Outcome::Failed => Outcome::Failed,
+        _ if out.findings.is_empty() => Outcome::Clean,
+        _ => Outcome::Infected,
+    };
+    Some(out)
 }
 
 /// A file quarantined (from the previous report) while this scan ran is
@@ -1493,15 +1721,37 @@ pub fn restore_quarantined_in(
     id: &str,
 ) -> std::io::Result<PathBuf> {
     crate::expected::with_lock(report_path, || {
+        use std::os::unix::ffi::OsStrExt;
+        // What it was flagged as, for a result that no longer names it.
+        let signature = q
+            .list()
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.signature);
         let back = q.restore(id)?;
-        if let Some(mut report) = load_report_at(report_path)
-            && let Some(f) = report
-                .findings
-                .iter_mut()
-                .find(|f| f.quarantined && f.fs_path() == back)
-        {
-            f.quarantined = false;
-            crate::expected::write_private(report_path, &serde_json::to_vec_pretty(&report)?)?;
+        let mut report = load_report_at(report_path);
+        let known = report
+            .as_mut()
+            .and_then(|r| r.findings.iter_mut().find(|f| f.fs_path() == back));
+        let changed = match (known, signature) {
+            (Some(f), _) => std::mem::replace(&mut f.quarantined, false),
+            // A scan of the list since then dropped it from the result. Back
+            // at its place it is a threat Foil knows about again: the window
+            // shows it, and the background watch does not take a file the
+            // person put back for one that just arrived.
+            (None, Some(signature)) => {
+                let r = report.get_or_insert_with(|| ScanReport::of_no_scan(""));
+                r.findings
+                    .push(Finding::new(back.as_os_str().as_bytes(), &signature));
+                if r.outcome != Outcome::Failed {
+                    r.outcome = Outcome::Infected;
+                }
+                true
+            }
+            (None, None) => false,
+        };
+        if let (true, Some(report)) = (changed, &report) {
+            crate::expected::write_private(report_path, &serde_json::to_vec_pretty(report)?)?;
         }
         Ok(back)
     })
@@ -1522,7 +1772,7 @@ mod tests {
             now(),
             vec![Finding::new(bad.to_str().unwrap().as_bytes(), "Eicar")],
         );
-        save_report_in(&p, &q, &r).unwrap();
+        save_report_in(&p, &q, &r, Scope::List, false).unwrap();
         let e = quarantine_finding_in(&p, &q, bad.to_str().unwrap()).unwrap();
         assert!(load_report_at(&p).unwrap().findings[0].quarantined);
         assert_eq!(restore_quarantined_in(&p, &q, &e.id).unwrap(), bad);
@@ -1531,6 +1781,37 @@ mod tests {
         assert!(q.list().is_empty());
         // Gone from the quarantine: nothing to put back.
         assert!(restore_quarantined_in(&p, &q, &e.id).is_err());
+    }
+
+    #[test]
+    fn a_file_put_back_after_the_result_forgot_it_is_a_threat_foil_knows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("last-scan.json");
+        let q = Quarantine::at(tmp.path().join("q"));
+        let bad = tmp.path().join("bad.exe");
+        let path = bad.to_str().unwrap();
+        std::fs::write(&bad, "x").unwrap();
+        let r = report(now(), vec![Finding::new(path.as_bytes(), "Eicar")]);
+        save_report_in(&p, &q, &r, Scope::List, false).unwrap();
+        let e = quarantine_finding_in(&p, &q, path).unwrap();
+        // The next scan of the list no longer names what is in quarantine.
+        save_report_in(&p, &q, &report(now(), vec![]), Scope::List, false).unwrap();
+        assert!(load_report_at(&p).unwrap().findings.is_empty());
+        assert_eq!(restore_quarantined_in(&p, &q, &e.id).unwrap(), bad);
+        let after = load_report_at(&p).unwrap();
+        assert_eq!(after.findings.len(), 1);
+        let f = &after.findings[0];
+        assert_eq!((f.path.as_str(), f.signature.as_str()), (path, "Eicar"));
+        assert!(!f.quarantined);
+        assert_eq!(after.outcome, Outcome::Infected);
+        // Also without any result on disk: the first thing Foil knows then.
+        let e = quarantine_finding_in(&p, &q, path).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        restore_quarantined_in(&p, &q, &e.id).unwrap();
+        let only = load_report_at(&p).unwrap();
+        assert!(!only.of_the_list());
+        assert_eq!(only.findings.len(), 1);
+        assert!(!only.findings[0].quarantined);
     }
 
     #[test]
@@ -2133,6 +2414,7 @@ mod tests {
             duration_ms: 5,
             folders: vec![],
             warnings: Warnings::default(),
+            extra: vec![],
         }
     }
 
@@ -2142,7 +2424,7 @@ mod tests {
         let p = tmp.path().join("last-scan.json");
         let q = Quarantine::at(tmp.path().join("q"));
         let r = report(1, vec![]);
-        save_report_in(&p, &q, &r).unwrap();
+        save_report_in(&p, &q, &r, Scope::List, false).unwrap();
         assert_eq!(load_report_at(&p), Some(r));
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("warnings"), "empty warnings are not written");
@@ -2156,7 +2438,7 @@ mod tests {
         let bad = tmp.path().join("eicar.com");
         std::fs::write(&bad, "x").unwrap();
         let f = Finding::new(bad.to_str().unwrap().as_bytes(), "Eicar");
-        save_report_in(&p, &q, &report(now(), vec![f])).unwrap();
+        save_report_in(&p, &q, &report(now(), vec![f]), Scope::List, false).unwrap();
         assert!(quarantine_finding_in(&p, &q, "/etc/passwd").is_err());
         let e = quarantine_finding_in(&p, &q, bad.to_str().unwrap()).unwrap();
         assert_eq!(e.original_path(), Some(bad.clone()));
@@ -2179,19 +2461,26 @@ mod tests {
             std::fs::write(&bad, "x").unwrap();
             std::fs::write(&other, "y").unwrap();
             let finding = |p: &Path| Finding::new(p.to_str().unwrap().as_bytes(), "Eicar");
-            save_report_in(&p, &q, &report(now() - 100, vec![finding(&bad)])).unwrap();
+            save_report_in(
+                &p,
+                &q,
+                &report(now() - 100, vec![finding(&bad)]),
+                Scope::List,
+                false,
+            )
+            .unwrap();
             // The scan started before the quarantine and found both files.
             let newer = report(now(), vec![finding(&bad), finding(&other)]);
             let (a, b) = std::thread::scope(|s| {
                 let a = s.spawn(|| {
                     if scan_saves_first {
-                        save_report_in(&p, &q, &newer).unwrap();
+                        save_report_in(&p, &q, &newer, Scope::List, false).unwrap();
                     }
                     quarantine_finding_in(&p, &q, bad.to_str().unwrap()).map(|_| ())
                 });
                 let b = s.spawn(|| {
                     if !scan_saves_first {
-                        save_report_in(&p, &q, &newer).unwrap();
+                        save_report_in(&p, &q, &newer, Scope::List, false).unwrap();
                     }
                 });
                 (a.join().unwrap(), b.join())
@@ -2204,6 +2493,287 @@ mod tests {
             assert!(!saved.findings[1].quarantined);
             assert_eq!(q.list().len(), 1);
         }
+    }
+
+    // ------------------------------------------------ joining results
+
+    fn found(path: &str) -> Finding {
+        Finding::new(path.as_bytes(), "Eicar")
+    }
+
+    fn held(path: &str) -> Finding {
+        Finding {
+            quarantined: true,
+            ..found(path)
+        }
+    }
+
+    fn count(path: &str, files: u64) -> crate::folders::FolderCount {
+        crate::folders::FolderCount {
+            path: path.into(),
+            files,
+            children: vec![],
+            capped: false,
+        }
+    }
+
+    /// A scan of `paths` (each a folder holding 10 files) at `time`.
+    fn scan_of(time: u64, paths: &[&str], findings: Vec<Finding>) -> ScanReport {
+        ScanReport {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            folders: paths.iter().map(|p| count(p, 10)).collect(),
+            ..report(time, findings)
+        }
+    }
+
+    /// Everything is there; a path with a dot in its last part is a file.
+    fn all_there(p: &Path) -> OnDisk {
+        if p.extension().is_some() {
+            OnDisk::File
+        } else {
+            OnDisk::Folder
+        }
+    }
+
+    fn paths(r: &ScanReport) -> Vec<&str> {
+        r.findings.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    const LIST: [&str; 2] = ["/home/me/Downloads", "/home/me/Documents"];
+
+    #[test]
+    fn a_scan_of_one_folder_changes_only_what_was_found_in_it() {
+        let old = scan_of(
+            1000,
+            &LIST,
+            vec![
+                found("/home/me/Downloads/a.exe"),
+                found("/home/me/Documents/b.exe"),
+            ],
+        );
+        // Downloads alone, later: a.exe is clean now, c.exe is new.
+        let mut new = scan_of(
+            2000,
+            &["/home/me/Downloads"],
+            vec![found("/home/me/Downloads/c.exe")],
+        );
+        new.folders[0].files = 12;
+        new.duration_ms = 77;
+        let r = merged(Some(&old), &new, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(
+            paths(&r),
+            ["/home/me/Downloads/c.exe", "/home/me/Documents/b.exe"],
+            "the threat in Documents stays, the one that is clean now goes"
+        );
+        assert_eq!((r.time, r.duration_ms), (1000, 5), "still the last scan");
+        assert_eq!(r.paths, LIST);
+        assert_eq!(r.folders[0].files, 12, "the folder was counted again");
+        assert_eq!(r.folders[1].files, 10);
+        assert_eq!(r.outcome, Outcome::Infected);
+        assert!(r.extra.is_empty(), "a listed folder is not an extra one");
+
+        // One file from the file manager, found clean: only it is settled.
+        let one = scan_of(3000, &["/home/me/Documents/b.exe"], vec![]);
+        let r = merged(Some(&r), &one, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(paths(&r), ["/home/me/Downloads/c.exe"]);
+        assert_eq!(r.folders[1].files, 10, "a file is not a folder's count");
+    }
+
+    #[test]
+    fn a_clean_scan_of_one_file_never_reads_as_a_clean_scan_of_everything() {
+        let clean = scan_of(2000, &["/home/me/Games/setup.exe"], vec![]);
+        assert_eq!(
+            merged(None, &clean, Scope::Chosen, false, &all_there),
+            None,
+            "nothing saved before, nothing found: nothing to save"
+        );
+        let old = scan_of(1000, &LIST, vec![]);
+        let r = merged(Some(&old), &clean, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(r, old, "the last scan is still the one of the list");
+    }
+
+    #[test]
+    fn a_threat_found_before_any_scan_of_the_list_is_kept_without_a_time() {
+        let new = scan_of(
+            2000,
+            &["/home/me/Games/Portal"],
+            vec![found("/home/me/Games/Portal/bin/crack.exe")],
+        );
+        let r = merged(None, &new, Scope::Chosen, false, &all_there).unwrap();
+        assert!(!r.of_the_list(), "the folder list was never scanned");
+        assert_eq!(r.outcome, Outcome::Infected);
+        assert!(r.paths.is_empty() && r.folders.is_empty());
+        assert_eq!(r.extra, [count("/home/me/Games/Portal", 10)]);
+        // The first scan of the list keeps it: it never looked there.
+        let list = scan_of(3000, &LIST, vec![]);
+        let r = merged(Some(&r), &list, Scope::List, false, &all_there).unwrap();
+        assert!(r.of_the_list());
+        assert_eq!(paths(&r), ["/home/me/Games/Portal/bin/crack.exe"]);
+        assert_eq!(r.outcome, Outcome::Infected, "not a clean result");
+        assert_eq!(r.extra.len(), 1);
+        // Scanned again once the file is dealt with: the folder goes too.
+        let again = scan_of(4000, &["/home/me/Games/Portal"], vec![]);
+        let r = merged(Some(&r), &again, Scope::Chosen, false, &all_there).unwrap();
+        assert!(r.findings.is_empty() && r.extra.is_empty());
+        assert_eq!(r.outcome, Outcome::Clean);
+    }
+
+    #[test]
+    fn a_scan_of_the_list_starts_afresh_but_keeps_open_threats_elsewhere() {
+        let mut old = scan_of(
+            1000,
+            &["/home/me/Downloads", "/home/me/Old"],
+            vec![
+                found("/home/me/Downloads/a.exe"),
+                held("/home/me/Downloads/q.exe"),
+                found("/home/me/Old/b.exe"),
+                found("/home/me/Old/deleted.exe"),
+                found("/mnt/usb/c.exe"),
+                held("/mnt/usb/q.exe"),
+            ],
+        );
+        old.extra = vec![count("/mnt/usb", 40)];
+        // ~/Old was taken out of the list; a.exe is found again.
+        let new = scan_of(2000, &LIST, vec![found("/home/me/Downloads/a.exe")]);
+        let disk = |p: &Path| match p.to_str().unwrap() {
+            "/home/me/Old/deleted.exe" => OnDisk::Gone,
+            _ => all_there(p),
+        };
+        let r = merged(Some(&old), &new, Scope::List, false, &disk).unwrap();
+        assert_eq!(
+            paths(&r),
+            [
+                "/home/me/Downloads/a.exe",
+                "/home/me/Old/b.exe",
+                "/mnt/usb/c.exe"
+            ],
+            "open threats outside the list stay; quarantined and deleted files go"
+        );
+        assert_eq!((r.time, r.paths.len()), (2000, 2));
+        assert_eq!(
+            r.extra,
+            [count("/mnt/usb", 40), count("/home/me/Old", 10)],
+            "each with the count it had"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_did_not_reach_a_threat_never_clears_it() {
+        let old = scan_of(
+            1000,
+            &LIST,
+            vec![
+                found("/home/me/Downloads/a.exe"),
+                held("/home/me/Downloads/q.exe"),
+            ],
+        );
+        // Failed: the scanner was gone.
+        let failed = ScanReport {
+            outcome: Outcome::Failed,
+            errors: vec!["clamd: no such file".into()],
+            ..scan_of(2000, &LIST, vec![])
+        };
+        let r = merged(Some(&old), &failed, Scope::List, false, &all_there).unwrap();
+        assert_eq!(r.outcome, Outcome::Failed, "the last scan did fail");
+        assert_eq!(r.findings.len(), 2, "and what was known is still known");
+        assert_eq!(
+            merged(Some(&old), &failed, Scope::Chosen, false, &all_there),
+            None,
+            "a chosen scan that failed changes nothing"
+        );
+        // Stopped before it got there.
+        let stopped = ScanReport {
+            outcome: Outcome::Failed,
+            errors: vec!["Stopped after 3 of 20 files.".into()],
+            ..scan_of(2000, &LIST, vec![])
+        };
+        assert_eq!(
+            merged(Some(&old), &stopped, Scope::List, true, &all_there),
+            None
+        );
+        // Stopped after it found something new: that is added, no more.
+        let stopped = ScanReport {
+            errors: vec!["Stopped after 3 of 20 files.".into()],
+            ..scan_of(2000, &LIST, vec![found("/home/me/Documents/new.exe")])
+        };
+        let r = merged(Some(&old), &stopped, Scope::List, true, &all_there).unwrap();
+        assert_eq!(r.time, 1000, "a stopped scan is not the last scan");
+        assert_eq!(r.findings.len(), 3);
+        assert!(r.errors.is_empty(), "nor are its errors the last scan's");
+        // The scanner could not read the file this time.
+        let mut blind = scan_of(2000, &LIST, vec![]);
+        blind.warnings.unreadable = vec!["/home/me/Downloads/a.exe".into()];
+        blind.warnings.unreadable_count = 1;
+        let r = merged(Some(&old), &blind, Scope::List, false, &all_there).unwrap();
+        assert_eq!(paths(&r), ["/home/me/Downloads/a.exe"]);
+        // More unreadable files than are named: any of them could be it.
+        blind.warnings.unreadable = vec![];
+        blind.warnings.unreadable_count = 900;
+        let r = merged(Some(&old), &blind, Scope::List, false, &all_there).unwrap();
+        assert_eq!(paths(&r), ["/home/me/Downloads/a.exe"]);
+    }
+
+    #[test]
+    fn folders_outside_the_list_are_shown_once_and_only_while_they_hold_a_threat() {
+        let old = scan_of(1000, &LIST, vec![]);
+        let game = scan_of(2000, &["/games/Portal"], vec![found("/games/Portal/a.exe")]);
+        let r = merged(Some(&old), &game, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(r.extra, [count("/games/Portal", 10)]);
+        // The folder around it, scanned later: one entry, the outer one.
+        let mut all = scan_of(3000, &["/games"], vec![found("/games/Portal/a.exe")]);
+        all.folders[0].files = 500;
+        let r = merged(Some(&r), &all, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(r.extra, [count("/games", 500)]);
+        assert_eq!(r.findings.len(), 1, "found again, listed once");
+        // A single file is no folder: its finding stands on its own.
+        let file = scan_of(
+            4000,
+            &["/tmp/setup.exe", "/home/me/Downloads/x.exe"],
+            vec![found("/tmp/setup.exe"), found("/home/me/Downloads/x.exe")],
+        );
+        let r = merged(Some(&old), &file, Scope::Chosen, false, &all_there).unwrap();
+        assert_eq!(r.findings.len(), 2);
+        assert!(r.extra.is_empty());
+        // A folder that holds a listed one: only what is outside the list
+        // makes it an extra folder.
+        let home = scan_of(5000, &["/home/me"], vec![found("/home/me/Downloads/x.exe")]);
+        let r = merged(Some(&old), &home, Scope::Chosen, false, &all_there).unwrap();
+        assert!(r.extra.is_empty(), "the threat shows under Downloads");
+    }
+
+    #[test]
+    fn saving_joins_with_the_result_on_disk_and_marks_what_was_quarantined_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("last-scan.json");
+        let q = Quarantine::at(tmp.path().join("q"));
+        let list = tmp.path().join("Downloads");
+        let other = tmp.path().join("Games");
+        std::fs::create_dir_all(&list).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let bad = other.join("crack.exe");
+        std::fs::write(&bad, "x").unwrap();
+        let at = |p: &Path| p.to_str().unwrap().to_string();
+        // Nothing on disk, a clean chosen scan: still nothing on disk.
+        let clean = scan_of(now(), &[&at(&other)], vec![]);
+        save_report_in(&p, &q, &clean, Scope::Chosen, false).unwrap();
+        assert_eq!(load_report_at(&p), None);
+        let first = scan_of(now(), &[&at(&list)], vec![]);
+        save_report_in(&p, &q, &first, Scope::List, false).unwrap();
+        let game = scan_of(now(), &[&at(&other)], vec![found(&at(&bad))]);
+        save_report_in(&p, &q, &game, Scope::Chosen, false).unwrap();
+        let saved = load_report_at(&p).unwrap();
+        assert_eq!(saved.paths, [at(&list)]);
+        assert_eq!(saved.extra[0].path, at(&other));
+        // It can be quarantined like any finding, and put back.
+        let e = quarantine_finding_in(&p, &q, &at(&bad)).unwrap();
+        assert!(load_report_at(&p).unwrap().findings[0].quarantined);
+        restore_quarantined_in(&p, &q, &e.id).unwrap();
+        // Deleted by hand: the next scan of the list lets go of it.
+        std::fs::remove_file(&bad).unwrap();
+        save_report_in(&p, &q, &first, Scope::List, false).unwrap();
+        let saved = load_report_at(&p).unwrap();
+        assert!(saved.findings.is_empty() && saved.extra.is_empty());
+        assert_eq!(saved.outcome, Outcome::Clean);
     }
 
     #[test]

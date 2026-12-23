@@ -21,6 +21,10 @@ pub const UFW: &str = "/usr/bin/ufw";
 pub const CLAMAV_PROGRAMS: [&str; 3] = ["/usr/bin/clamscan", "/usr/bin/clamd", FRESHCLAM];
 pub const CLAMD_CONF: &str = "/etc/clamav/clamd.conf";
 pub const SIGNATURES: &str = "/var/lib/clamav";
+/// pacman's list of what Arch's `extra` software server offers, where both
+/// ClamAV and ufw are. A computer that was installed and never updated has
+/// none, and pacman then finds no package at all.
+pub const PACKAGE_LIST: &str = "/var/lib/pacman/sync/extra.db";
 /// The two services that keep the signatures fresh and the fast scanner
 /// running.
 pub const SERVICES: [&str; 2] = ["clamav-freshclam.service", "clamav-daemon.service"];
@@ -69,6 +73,9 @@ impl Job {
 /// One step of a plan, in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
+    /// Download pacman's lists of available software: only when there are
+    /// none, on a computer that has not been updated since it was installed.
+    PackageLists,
     InstallClamav,
     /// freshclam: the signatures, a few hundred MB the first time.
     Signatures,
@@ -83,7 +90,8 @@ pub enum Step {
 }
 
 impl Step {
-    const ALL: [Step; 7] = [
+    const ALL: [Step; 8] = [
+        Step::PackageLists,
         Step::InstallClamav,
         Step::Signatures,
         Step::Services,
@@ -96,6 +104,7 @@ impl Step {
     /// The word in a `step …` line.
     pub fn name(self) -> &'static str {
         match self {
+            Step::PackageLists => "package-lists",
             Step::InstallClamav => "install-scanner",
             Step::Signatures => "signatures",
             Step::Services => "start-scanner",
@@ -114,6 +123,7 @@ impl Step {
     /// The program and its exact words; `None` for waiting.
     pub fn command(self) -> Option<(&'static str, &'static [&'static str])> {
         Some(match self {
+            Step::PackageLists => (PACMAN, &["-Sy"]),
             Step::InstallClamav => (PACMAN, &["-S", "--needed", "--noconfirm", "clamav"]),
             Step::Signatures => (FRESHCLAM, &[]),
             Step::Services => (
@@ -147,6 +157,7 @@ impl Step {
     #[allow(dead_code)] // Foil's window, which compiles this file too
     pub fn doing(self) -> &'static str {
         match self {
+            Step::PackageLists => "Downloading the list of available software…",
             Step::InstallClamav => "Installing the virus scanner…",
             Step::Signatures => "Downloading virus signatures…",
             Step::Services => "Starting the scanner…",
@@ -159,6 +170,7 @@ impl Step {
     /// The longest a step may take before the helper stops it.
     pub fn limit_secs(self) -> u64 {
         match self {
+            Step::PackageLists => 10 * 60,
             Step::InstallClamav | Step::InstallUfw => 20 * 60,
             Step::Signatures => 30 * 60,
             Step::Services | Step::FirewallService => 2 * 60,
@@ -181,6 +193,8 @@ pub struct Facts {
     pub socket: Option<PathBuf>,
     /// ufw is installed.
     pub ufw: bool,
+    /// pacman has the list of available software to find a package in.
+    pub lists: bool,
 }
 
 impl Facts {
@@ -204,6 +218,7 @@ impl Facts {
                 .ok()
                 .and_then(|t| local_socket(&t)),
             ufw: program(UFW),
+            lists: at(PACKAGE_LIST).is_file(),
         }
     }
 }
@@ -221,12 +236,20 @@ pub fn local_socket(conf: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
+/// What `failure` says when a package cannot be installed because the rest
+/// of the system is behind what the software servers offer now. Foil's
+/// window knows this sentence and offers the system update beside it.
+pub const BEHIND: &str = "This computer has to be updated first: the software servers no longer offer what fits beside the software installed here. Update the system, then try again.";
+
 /// The steps for `job` from where things stand. Empty: nothing to do.
 pub fn plan(job: Job, f: &Facts) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     match job {
         Job::SetUpScanner => {
             if !f.clamav {
+                if !f.lists {
+                    steps.push(Step::PackageLists);
+                }
                 steps.push(Step::InstallClamav);
             }
             // The fast scanner does not start without signatures.
@@ -249,6 +272,9 @@ pub fn plan(job: Job, f: &Facts) -> Result<Vec<Step>, String> {
         }
         Job::InstallFirewall => {
             if !f.ufw {
+                if !f.lists {
+                    steps.push(Step::PackageLists);
+                }
                 steps.push(Step::InstallUfw);
             }
             steps.push(Step::FirewallOn);
@@ -271,8 +297,26 @@ pub fn failure(step: Step, output: &str, limit: bool) -> String {
         };
     }
     let installing = matches!(step, Step::InstallClamav | Step::InstallUfw);
-    if installing && has(&["unable to lock database", "db.lck"]) {
+    if (installing || step == Step::PackageLists) && has(&["unable to lock database", "db.lck"]) {
         return "Another program is installing or updating software right now. Try again when it is done.".into();
+    }
+    // The servers answered, but what they offer now does not go with what
+    // is installed: the version this computer's list names is gone (404),
+    // or the new package needs newer parts of the system than are here.
+    // Not a connection problem, and nothing was changed.
+    if installing
+        && has(&[
+            "returned error: 404",
+            "breaks dependency",
+            "could not satisfy dependencies",
+            "unable to satisfy dependency",
+            "conflicting dependencies",
+            "conflicting files",
+            "exists in filesystem",
+            "are in conflict",
+        ])
+    {
+        return BEHIND.into();
     }
     if step == Step::Signatures && has(&["cool-down", "cooldown", "error code 429", "rate limit"]) {
         return "The virus signature servers ask this computer to wait before downloading again. Foil tries nothing more now; try again tomorrow.".into();
@@ -312,6 +356,7 @@ pub fn failure(step: Step, output: &str, limit: bool) -> String {
         return "There is not enough free disk space for the virus signatures.".into();
     }
     match step {
+        Step::PackageLists => "Downloading the list of available software did not work.".into(),
         Step::InstallClamav => "Installing the virus scanner did not work.".into(),
         Step::InstallUfw => "Installing the firewall did not work.".into(),
         Step::Signatures => "Downloading the virus signatures did not work.".into(),
@@ -341,6 +386,7 @@ mod tests {
             services,
             socket: Some("/run/clamav/clamd.ctl".into()),
             ufw: true,
+            lists: true,
         }
     }
 
@@ -434,6 +480,46 @@ mod tests {
             "/usr/bin/systemctl enable --now clamav-freshclam.service clamav-daemon.service"
         );
         assert_eq!(Step::WaitScanner.command_line(), None);
+        assert_eq!(
+            Step::PackageLists.command_line().unwrap(),
+            "/usr/bin/pacman -Sy"
+        );
+    }
+
+    #[test]
+    fn a_computer_that_never_updated_first_gets_the_list_of_software() {
+        // Fresh from the installer pacman knows no package, so installing
+        // one fails until its lists are there.
+        let fresh = Facts {
+            lists: false,
+            ufw: false,
+            ..facts(false, false, false)
+        };
+        assert_eq!(
+            plan(Job::SetUpScanner, &fresh).unwrap()[..2],
+            [Step::PackageLists, Step::InstallClamav]
+        );
+        assert_eq!(
+            plan(Job::InstallFirewall, &fresh).unwrap()[..2],
+            [Step::PackageLists, Step::InstallUfw]
+        );
+        // With the lists there, they are left as they are: the package then
+        // matches what the rest of the system was installed from.
+        let updated = Facts {
+            ufw: false,
+            ..facts(false, false, false)
+        };
+        for job in [Job::SetUpScanner, Job::InstallFirewall] {
+            assert!(!plan(job, &updated).unwrap().contains(&Step::PackageLists));
+        }
+        // Nothing to install: the lists are not asked for either.
+        let there = Facts {
+            lists: false,
+            ..facts(true, false, false)
+        };
+        for job in Job::ALL {
+            assert!(!plan(job, &there).unwrap().contains(&Step::PackageLists));
+        }
     }
 
     #[test]
@@ -458,7 +544,11 @@ mod tests {
             "#LocalSocket /nope\nLocalSocket /run/clamav/clamd.ctl\n",
         );
         let f = Facts::read(&root, &|unit: &str| unit != "clamav-daemon.service");
-        assert!(f.signatures && !f.services && !f.ufw);
+        assert!(f.signatures && !f.services && !f.ufw && !f.lists);
+        put("var/lib/pacman/sync/offline.db", "");
+        assert!(!Facts::read(&root, &all).lists);
+        put("var/lib/pacman/sync/extra.db", "");
+        assert!(Facts::read(&root, &all).lists);
         assert_eq!(f.socket, Some(PathBuf::from("/run/clamav/clamd.ctl")));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -504,6 +594,39 @@ mod tests {
         assert_eq!(
             s(Step::Services, "Job for clamav-daemon.service failed."),
             "The virus scanner is installed, but its background services did not start."
+        );
+        assert!(
+            s(
+                Step::InstallClamav,
+                "error: failed retrieving file 'clamav-1.4.1-1-x86_64.pkg.tar.zst' from geo.mirror.pkgbuild.com : The requested URL returned error: 404"
+            ) == BEHIND
+        );
+        assert!(
+            s(
+                Step::InstallClamav,
+                "error: failed to prepare transaction (could not satisfy dependencies)\n:: installing libxml2 (2.15.1-1) breaks dependency 'libxml2.so=2-64' required by libxslt"
+            ) == BEHIND
+        );
+        // A fresh Omarchy 4.0.4 asked for today's ClamAV, word for word.
+        assert_eq!(
+            s(
+                Step::InstallClamav,
+                "error: failed to commit transaction (conflicting files)\nopenssl-3: /usr/lib/libcrypto.so.3 exists in filesystem (owned by openssl)\nopenssl-3: /usr/lib/libssl.so.3 exists in filesystem (owned by openssl)\nErrors occurred, no packages were upgraded."
+            ),
+            BEHIND
+        );
+        // Only installing says so: a signature download that fails does not.
+        assert_ne!(s(Step::Signatures, "ERROR: returned error: 404"), BEHIND);
+        assert!(
+            s(
+                Step::PackageLists,
+                "error: failed retrieving file 'extra.db' from mirror.example : Could not resolve host: mirror.example"
+            )
+            .contains("could not reach the internet")
+        );
+        assert_eq!(
+            s(Step::PackageLists, "error: something else"),
+            "Downloading the list of available software did not work."
         );
         assert!(failure(Step::Signatures, "", true).contains("took too long"));
         // Nothing the program printed is passed on as it is.

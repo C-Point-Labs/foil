@@ -10,9 +10,11 @@
 //! variant has two files in quarantine, one of which cannot go back.
 //! What Foil sets up from its window: `scanner-missing`, `signatures-old`,
 //! `firewall-off`, `firewall-missing`, `no-map` (no city database), `map`
-//! (its download a third through) and `helper-step` (the scanner being set
-//! up). `FOIL_DEMO_AGENT=fail` makes the agent's answer fail (not signed
-//! in) instead of streaming a canned answer.
+//! (its download a third through), `helper-step` (the scanner being set
+//! up) and `system-behind` (the scanner cannot be installed until the
+//! system is updated). The background watch: `watch-stopped` (switched on, not running)
+//! and `watch-off`. `FOIL_DEMO_AGENT=fail` makes the agent's answer fail
+//! (not signed in) instead of streaming a canned answer.
 
 use super::App;
 use crate::firewall::software::Job::SetUpScanner;
@@ -150,6 +152,25 @@ pub fn model(variant: &str) -> Model {
                 );
             }
         }
+        // A program dropped in a hidden temporary folder, deleted once it
+        // started, mining and talking to a pool; and one only unusual.
+        "process" => suspicious_programs(&mut m),
+        "watch-stopped" => m.watch = None,
+        "watch-off" => {
+            m.watch = None;
+            m.settings.watch = false;
+        }
+        "system-behind" => {
+            // Fresh from the installer: today's ClamAV does not fit beside
+            // what is installed, and Omarchy's update is one click away.
+            m.scanner = None;
+            m.signature_age_secs = None;
+            m.updater = true;
+            m.setup.set(
+                Job::Helper(SetUpScanner),
+                Task::Failed(crate::firewall::software::BEHIND.into()),
+            );
+        }
         "helper-step" => {
             m.scanner = None;
             m.signature_age_secs = None;
@@ -163,6 +184,72 @@ pub fn model(variant: &str) -> Model {
     agents(&mut m);
     m.verdict = verdict(&m);
     m
+}
+
+fn suspicious_programs(m: &mut Model) {
+    use crate::procs::{Program, Sign, Standing};
+    let started = m.now - 47 * 60;
+    let mut flagged = vec![
+        Program {
+            key: "48211@9912345".into(),
+            pid: 48211,
+            start_ticks: 9_912_345,
+            name: "kdevtmpfsi".into(),
+            exe: Some("/tmp/.ICE-unix/kdevtmpfsi (deleted)".into()),
+            args: vec!["[kworker/2:1]".into()],
+            uid: 1000,
+            user: "demo".into(),
+            started,
+            parents: vec!["sh (48190)".into(), "node (40211)".into()],
+            remotes: vec!["198.51.100.23:3333".into()],
+            signs: vec![
+                Sign::KernelName {
+                    shown: "[kworker/2:1]".into(),
+                },
+                Sign::Miner {
+                    what: "the name kdevtmpfsi".into(),
+                },
+                Sign::Deleted {
+                    path: "/tmp/.ICE-unix/kdevtmpfsi".into(),
+                    strong: true,
+                },
+                Sign::Temporary {
+                    path: "/tmp/.ICE-unix/kdevtmpfsi".into(),
+                    strong: true,
+                },
+                Sign::Busy {
+                    percent: 96,
+                    minutes: 47,
+                },
+            ],
+            memory_kb: 2_400_000,
+            cpu: 96.0,
+            expected: false,
+            standing: Some(Standing::Suspicious),
+        },
+        Program {
+            key: "3120@120044".into(),
+            pid: 3120,
+            start_ticks: 120_044,
+            name: "kubectl".into(),
+            exe: Some("/usr/bin/kubectl".into()),
+            args: vec!["kubectl".into(), "proxy".into()],
+            uid: 1000,
+            user: "demo".into(),
+            started: m.now - 5 * 3600,
+            parents: vec!["zsh (3001)".into()],
+            remotes: Vec::new(),
+            signs: vec![Sign::Unpackaged {
+                path: "/usr/bin/kubectl".into(),
+            }],
+            memory_kb: 61_000,
+            cpu: 0.2,
+            expected: false,
+            standing: Some(Standing::Unusual),
+        },
+    ];
+    flagged.append(&mut m.processes.programs);
+    m.processes.programs = flagged;
 }
 
 /// The very first window: Foil was just installed. No scan yet, no history
@@ -289,7 +376,7 @@ fn scan_at(m: &mut Model, f: f32, file: Option<&str>) {
     let folders: Vec<FolderProgress> = m
         .folders
         .iter()
-        .filter(|x| !x.removed)
+        .filter(|x| !x.outside)
         .map(|x| {
             let d = left.min(x.files);
             left -= d;
@@ -390,6 +477,12 @@ pub fn empty() -> Model {
         answers: Vec::new(),
         quarantine: Vec::new(),
         setup: Default::default(),
+        watch: None,
+        activity: Vec::new(),
+        menus: Vec::new(),
+        updater: false,
+        chosen_scan: None,
+        processes: Default::default(),
     }
 }
 
@@ -418,6 +511,13 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
         Action::SetExpected { key, expected } => {
             if let Some(p) = m.open_ports.iter_mut().find(|p| p.key == *key) {
                 p.expected = *expected;
+            }
+        }
+        Action::ExpectProgram { identity, expected } => {
+            for s in &mut m.processes.programs {
+                if s.identity() == *identity {
+                    s.expected = *expected;
+                }
             }
         }
         Action::Quarantine { path } => {
@@ -478,7 +578,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
         }
         Action::AddFolder { path } => answer = add_folder(m, path),
         Action::RemoveFolder { path } => {
-            let Some(i) = m.folders.iter().position(|f| f.path == *path && !f.removed) else {
+            let Some(i) = m.folders.iter().position(|f| f.path == *path && !f.outside) else {
                 return Err(format!("{path} is not in the list."));
             };
             m.folders.remove(i);
@@ -487,12 +587,17 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
         // Preferences apply to the window at once, but nothing is saved.
         Action::SetSetting(set) => {
             m.settings.set(set.clone())?;
+            // The switch starts and stops the (pretend) background watch.
+            if let crate::settings::Setting::Watch(on) = set {
+                m.watch = on.then(|| model::demo().watch).flatten();
+            }
             m.timeline.recording = m.settings.keep_history;
             m.local_connections = m.settings.show_local.then_some(4);
             agents(m);
         }
         Action::ResetSettings => {
             m.settings.reset();
+            m.watch = model::demo().watch;
             m.timeline.recording = true;
             m.local_connections = None;
             agents(m);
@@ -503,6 +608,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             m.timeline.by_program = vec![Vec::new(); n];
             m.timeline.scans.clear();
             m.timeline.signature_updates.clear();
+            m.activity.clear();
         }
         Action::ResetExpected => {
             for p in &mut m.open_ports {
@@ -537,6 +643,10 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 Act::StopProgram { name } | Act::Stop { name, .. } => {
                     m.open_ports.retain(|o| o.program != *name)
                 }
+                Act::StopProcess { pid, start, .. } => m
+                    .processes
+                    .programs
+                    .retain(|s| !(s.pid == *pid && s.start_ticks == *start)),
             }
         }
         // Started here, moved along by `run_setup`.
@@ -548,6 +658,10 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             },
         ),
         Action::StopSetUp(job) => m.setup.set(*job, Task::Idle),
+        Action::UpdateSystem(job) => {
+            m.setup.set(*job, Task::Idle);
+            answer = Ok(Some(crate::setup::UPDATE_OPENED.to_string()));
+        }
     }
     m.verdict = verdict(m);
     answer
@@ -675,7 +789,7 @@ fn add_folder(m: &mut Model, path: &str) -> Result<Option<String>, String> {
         Some(rest) => format!("~{rest}"),
         None => path.to_string(),
     };
-    for f in m.folders.iter().filter(|f| !f.removed) {
+    for f in m.folders.iter().filter(|f| !f.outside) {
         if f.path == path {
             return Err(format!("{label} is already in the list."));
         }
@@ -692,7 +806,7 @@ fn add_folder(m: &mut Model, path: &str) -> Result<Option<String>, String> {
         files: 0,
         counted: false,
         default: false,
-        removed: false,
+        outside: false,
         threats: Vec::new(),
         children: Vec::new(),
     });
@@ -730,6 +844,19 @@ fn canned(m: &Model, subject: &Subject) -> String {
                  - If you don't, stop it from listening:\n\
                  ```\nsudo systemctl disable --now {prog}\n```\n\
                  - On a home network the risk is small; on café Wi-Fi it is larger."
+            )
+        }
+        Subject::Process { key } => {
+            let name = m
+                .processes
+                .find(key)
+                .map_or("This program", |s| s.name.as_str());
+            format!(
+                "Act now. **{name}** is a known crypto miner that hides as a kernel thread.\n\
+                 - Stop it, then look for how it got in: it was started by `node`, so check that project's dependencies.\n\
+                 - Look for what starts it again: `systemctl --user list-units --type=service` and `crontab -l`.\n\
+                 - Change passwords that were typed on this computer while it ran.\n\
+                 - If it comes back after a restart, reinstalling is the safe way out."
             )
         }
         _ => "Safe. Nothing here needs you right now.\n\

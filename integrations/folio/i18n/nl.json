@@ -1,0 +1,21 @@
+{
+  "Scan With Foil": "Scannen met Foil",
+  "Foil is scanning %1…": "Foil scant %1…",
+  "1 threat": "1 dreiging",
+  "%1 threats": "%1 dreigingen",
+  "Nothing was selected to scan.": "Er was niets geselecteerd om te scannen.",
+  "Threat found: %1 (%2). Foil is open on it.": "Dreiging gevonden: %1 (%2). Foil staat erop open.",
+  "%1 threats found in %2. Foil is open on them.": "%1 dreigingen gevonden in %2. Foil staat erop open.",
+  "Foil could not scan %1: %2": "Foil kon %1 niet scannen: %2",
+  "%1 is over the scanner's size limit, so it was not scanned.": "%1 is groter dan de limiet van de scanner en is dus niet gescand.",
+  "%1 could not be read, so it was not scanned.": "%1 kon niet worden gelezen en is dus niet gescand.",
+  "%1 holds nothing to scan.": "%1 bevat niets om te scannen.",
+  "No threats in %1. It has not changed since Foil last found it clean.": "Geen dreigingen in %1. Het is niet veranderd sinds Foil het voor het laatst schoon bevond.",
+  "No threats in %1.": "Geen dreigingen in %1.",
+  "%1 holds no files to scan.": "%1 bevat geen bestanden om te scannen.",
+  "No threats in %1: 1 file checked.": "Geen dreigingen in %1: 1 bestand gecontroleerd.",
+  "No threats in %1: %2 files checked.": "Geen dreigingen in %1: %2 bestanden gecontroleerd.",
+  "No threats in %1: %2 checked, %3 not scanned (too large or unreadable).": "Geen dreigingen in %1: %2 gecontroleerd, %3 niet gescand (te groot of onleesbaar).",
+  "Foil has no virus scanner yet. Foil is open: it can install one there.": "Foil heeft nog geen virusscanner. Foil staat open: daar kan het er een installeren.",
+  "Foil's scanner has no virus signatures yet. Foil is open: it can download them there.": "De scanner van Foil heeft nog geen virusdefinities. Foil staat open: daar kan het ze downloaden."
+}

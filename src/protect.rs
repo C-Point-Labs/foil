@@ -42,6 +42,15 @@ pub enum Act {
         name: String,
         pids: Vec<u32>,
     },
+    /// Stop exactly one of the user's own processes, a program Foil found
+    /// suspicious: it must still be the same process (its name and start
+    /// time), whether or not it holds a socket.
+    StopProcess {
+        name: String,
+        pid: u32,
+        /// Clock ticks after boot, from `/proc/<pid>/stat`.
+        start: u64,
+    },
 }
 
 /// What the confirmation shows before an action runs.
@@ -96,7 +105,10 @@ impl Protection {
 pub fn sample(act: &Act) -> Confirm {
     match (request(act), act) {
         (Some(r), _) => words(act, &firewall::sample(&r)),
-        (None, Act::StopProgram { name } | Act::Stop { name, .. }) => stop_words(name, 1),
+        (
+            None,
+            Act::StopProgram { name } | Act::Stop { name, .. } | Act::StopProcess { name, .. },
+        ) => stop_words(name, 1),
         (None, _) => Confirm::default(),
     }
 }
@@ -137,7 +149,7 @@ fn request(act: &Act) -> Option<Request> {
         Act::UnblockAll => Request::RemoveAll,
         Act::FirewallOn => Request::FirewallOn,
         Act::Software(job) => Request::Software(*job),
-        Act::StopProgram { .. } | Act::Stop { .. } => return None,
+        Act::StopProgram { .. } | Act::Stop { .. } | Act::StopProcess { .. } => return None,
     })
 }
 
@@ -165,6 +177,10 @@ pub fn confirm(act: &Act) -> Result<Confirm, String> {
             Ok(c)
         }
         None => {
+            if let Act::StopProcess { name, pid, start } = act {
+                exactly(Path::new("/proc"), name, *pid, *start)?;
+                return Ok(stop_words(name, 1));
+            }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
             let procs = running(Path::new("/proc"), name, pids, &holders(name))?;
             Ok(stop_words(name, procs.len()))
@@ -220,6 +236,12 @@ pub fn perform(act: &Act) -> Result<Option<String>, String> {
             Ok((!notes.is_empty()).then(|| notes.join(" ")))
         }
         None => {
+            if let Act::StopProcess { name, pid, start } = act {
+                let proc = Path::new("/proc");
+                let p = exactly(proc, name, *pid, *start)?;
+                return report(name, &signal(proc, &[p], std::time::Duration::from_secs(3)))
+                    .map(|()| None);
+            }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
             stop(name, pids).map(|()| None)
         }
@@ -237,7 +259,9 @@ pub fn done(act: &Act) -> String {
         Act::UnblockAll => "Removed every block Foil added.".into(),
         Act::FirewallOn => "The firewall is on.".into(),
         Act::Software(job) => crate::setup::Job::Helper(*job).done().into(),
-        Act::StopProgram { name } | Act::Stop { name, .. } => format!("Stopped {name}."),
+        Act::StopProgram { name } | Act::Stop { name, .. } | Act::StopProcess { name, .. } => {
+            format!("Stopped {name}.")
+        }
     }
 }
 
@@ -353,7 +377,7 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
             // Waiting for the scanner runs nothing, but is a step.
             c.password = !preview.steps.is_empty();
         }
-        Act::StopProgram { .. } | Act::Stop { .. } => {}
+        Act::StopProgram { .. } | Act::Stop { .. } | Act::StopProcess { .. } => {}
     }
     c.consequences.extend(preview.notes.iter().cloned());
     if preview.set_up && c.password {
@@ -390,6 +414,7 @@ fn software_words(job: crate::firewall::software::Job, steps: &[Step], c: &mut C
     for s in steps {
         c.consequences.push(
             match (s, job) {
+                (Step::PackageLists, _) => "This computer has no list of available software yet, because it has not been updated since it was installed. Foil downloads that list first (a few MB); nothing that is installed changes.",
                 (Step::InstallClamav, _) => "Foil installs ClamAV, the free virus scanner, from Arch Linux's own software servers (about 30 MB to download).",
                 (Step::Signatures, Job::UpdateSignatures) => "It downloads the newest virus signatures from ClamAV's servers: usually a few MB.",
                 (Step::Signatures, _) => "It downloads the virus signatures, what the scanner recognises viruses by, from ClamAV's servers: about 170 MB, which can take several minutes.",
@@ -574,6 +599,35 @@ fn running(
     }
     out.sort_unstable_by_key(|p| p.pid);
     Ok(out)
+}
+
+/// The one process a `StopProcess` is about: still running as this user,
+/// still named `name` and started at `start`, not Foil itself, and not part
+/// of the desktop.
+fn exactly(proc: &Path, name: &str, pid: u32, start: u64) -> Result<Proc, String> {
+    if session(name) {
+        return Err(format!(
+            "{name} is part of the desktop itself. Stopping it would end your session."
+        ));
+    }
+    let me = std::fs::metadata(proc.join("self")).map(|m| m.uid()).ok();
+    let mine = std::fs::metadata(proc.join(pid.to_string()))
+        .map(|m| m.uid())
+        .ok()
+        == me;
+    match stat(proc, pid) {
+        _ if pid <= 1 || pid == std::process::id() => Err(format!("Foil cannot stop {name}.")),
+        Some((n, state, s)) if n == name && s == start && state != 'Z' => {
+            if mine {
+                Ok(Proc { pid, start })
+            } else {
+                Err(format!(
+                    "{name} runs as another user, so only the administrator can stop it."
+                ))
+            }
+        }
+        _ => Err(format!("{name} is not running any more.")),
+    }
 }
 
 /// What became of each process asked to stop.
@@ -1043,6 +1097,21 @@ mod tests {
         ] {
             assert!(said.contains(words), "{words}: {said}");
         }
+        // A computer that never updated: the list of software comes first,
+        // and the confirmation says so.
+        let fresh = ask(
+            Job::SetUpScanner,
+            vec![
+                Step::PackageLists,
+                Step::InstallClamav,
+                Step::Signatures,
+                Step::Services,
+                Step::WaitScanner,
+            ],
+        );
+        assert_eq!(fresh.question, "Install the virus scanner?");
+        assert_eq!(fresh.commands[0], "/usr/bin/pacman -Sy");
+        assert!(fresh.consequences[0].contains("no list of available software yet"));
         let sigs = ask(
             Job::SetUpScanner,
             vec![Step::Signatures, Step::Services, Step::WaitScanner],

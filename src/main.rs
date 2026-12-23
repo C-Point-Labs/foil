@@ -1,16 +1,24 @@
 //! Foil: security at a glance for Omarchy.
 
+mod activity;
 mod ai;
+mod beacon;
+mod desk;
 mod expected;
+mod files;
 mod firewall;
 mod folders;
 mod geo;
+mod headless;
 mod history;
 mod icons;
+mod integrate;
 mod land;
 mod live;
 mod model;
 mod net;
+mod outbound;
+mod procs;
 mod protect;
 mod quarantine;
 mod scan;
@@ -18,19 +26,37 @@ mod scan_cache;
 mod settings;
 mod setup;
 mod status;
+mod steam;
 mod theme;
 mod ui;
+mod watch;
 
 const HELP: &str = "Foil: security at a glance for Omarchy
 
 Usage:
   foil                 Open the dashboard
+  foil --show [PAGE]   Open the dashboard, or bring the open one forward, on a page:
+                       activity (what Foil did), coverage (what Foil checks and what
+                       it does not), folder:PATH, port:KEY or check:NAME
+  foil --status [--json]
+                       One line on whether this computer is protected (exit 1 if not);
+                       --json prints what the shield in the bar reads
+  foil --activity [N]  What Foil did, newest first: the last 20 entries, or N
   foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
   foil --scan [--full] [PATH…]
                        Scan PATHs (default: the folders in Foil's list, as \"Scan now\")
                        and save the result for the dashboard (exit 1 if infected).
                        Files found clean before and unchanged since are skipped;
                        --full scans everything again
+  foil --menu PATH…    Scan PATHs as \"Scan With Foil\" in the file manager does and tell
+                       how it went in a desktop notification (exit 1 if infected)
+  foil --watch on|off|status
+                       The background watch: checks files as they arrive, games Steam
+                       installs or updates, and your folders once a day
+  foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]
+                       Add \"Scan With Foil\" to the file manager, the shield to Omarchy's
+                       bar, and start the background watch (bin/install runs this);
+                       remove takes all three away
   foil --geoip         Download or refresh the DB-IP city database for the map
   foil --firewall      Show what the firewall does and what Foil changed in it
   foil --block [--keep] ADDRESS|PORT/PROTO…
@@ -38,23 +64,29 @@ Usage:
                        shows the rule, then asks for your password
   foil --unblock ADDRESS|PORT/PROTO… | --all
                        Remove blocks Foil added
+  foil --processes [--all] [--json]
+                       The running programs Foil finds suspicious, and why;
+                       exit 1 when one is
   foil --version
 ";
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => {
-            let code = ui::run();
-            if code == gtk::glib::ExitCode::SUCCESS {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            }
-        }
+        None => window(None),
+        Some("--show") => show_cli(&args[1..]),
+        Some("--status") => beacon::cli(&args[1..]),
+        Some("--activity") => activity_cli(&args[1..]),
         Some("--self-check") => self_check(),
         Some("--scan") => scan_cli(&args[1..]),
+        Some("--menu") => files::menu_cli(&args[1..]),
+        // What Folio runs as Foil's plugin; see `files`.
+        Some("--folio") => files::folio_cli(&args[1..]),
+        // Without a word after it: the watch itself, as its service runs it.
+        Some("--watch") => watch::cli(&args[1..]),
+        Some("--integrate") => integrate::cli(&args[1..]),
         Some("--geoip") => geoip_cli(),
+        Some("--processes") => procs::cli(&args[1..]),
         Some("--firewall" | "--block" | "--unblock") => firewall::cli(&args),
         Some("--version") => {
             println!("foil {}", env!("CARGO_PKG_VERSION"));
@@ -71,21 +103,87 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// The window, in this process, on `page` when one is given.
+fn window(page: Option<String>) -> std::process::ExitCode {
+    if ui::run(page) == gtk::glib::ExitCode::SUCCESS {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// `foil --show [PAGE]`: the window on a page, from anywhere. It returns
+/// at once: a window that is open comes forward, and a new one is started
+/// as a program of the session, not of whoever asked (the bar, the file
+/// manager, a notification). `--here` is how that program is started: the
+/// window in this process.
+fn show_cli(args: &[String]) -> std::process::ExitCode {
+    let here = args.iter().any(|a| a == "--here");
+    let mut pages = args.iter().filter(|a| *a != "--here");
+    let page = pages.next().cloned().unwrap_or_default();
+    if let Some(extra) = pages.next() {
+        eprintln!("foil: --show takes one page, not also {extra}");
+        return std::process::ExitCode::from(3);
+    }
+    if here {
+        window(Some(page))
+    } else if desk::open_window(&page) {
+        std::process::ExitCode::SUCCESS
+    } else {
+        eprintln!("foil: could not open the window");
+        std::process::ExitCode::from(2)
+    }
+}
+
+/// `foil --activity [N]`: what Foil did, newest first, as the window
+/// lists it.
+fn activity_cli(args: &[String]) -> std::process::ExitCode {
+    let n = match args.first().map(|a| a.parse::<usize>()) {
+        None => 20,
+        Some(Ok(n)) if n > 0 => n,
+        Some(_) => {
+            eprintln!("foil: --activity takes how many entries to show, 1 or more");
+            return std::process::ExitCode::from(3);
+        }
+    };
+    let entries = activity::recent(&activity::path(), n);
+    let (home, now) = (headless::home(), scan::now());
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push(
+            if settings::current().keep_history {
+                "Foil has not done anything yet."
+            } else {
+                "Foil keeps no record: History is off in its settings."
+            }
+            .to_string(),
+        );
+    }
+    for e in entries {
+        lines.push(format!(
+            "{:<13} {}",
+            activity::when(e.t, now),
+            e.sentence(&home)
+        ));
+        if let activity::What::Scan(s) = &e.what {
+            for line in s.details() {
+                lines.push(format!("{:<13}   {line}", ""));
+            }
+        }
+    }
+    headless::say(&lines);
+    std::process::ExitCode::SUCCESS
+}
+
 /// Headless status report: used by the smoke test and handy in a terminal.
 fn self_check() -> std::process::ExitCode {
     let (palette, theme_dir) = theme::load_active();
     let engine = scan::detect_engine();
     let snap = net::snapshot();
     let report = scan::load_report();
-    // The same verdict as the window's, the firewall included.
-    let mut verdict = status::evaluate(
-        engine,
-        scan::signature_age(),
-        report.as_ref(),
-        &snap,
-        firewall::read().status,
-        scan::now(),
-    );
+    // The same verdict as the window's and the bar's, the firewall and the
+    // background watch included.
+    let mut verdict = beacon::verdict(&snap, report.as_ref());
     // The map is optional: offered, never counted.
     verdict.checks.extend(status::map_check(&geo::db_state()));
     println!("verdict:  {} ({:?})", verdict.headline, verdict.level);
@@ -122,6 +220,9 @@ fn self_check() -> std::process::ExitCode {
         println!("  open:   {port} {by}");
     }
     for line in live::facts() {
+        println!("{line}");
+    }
+    for line in watch::facts().into_iter().chain(integrate::facts()) {
         println!("{line}");
     }
     for line in firewall::facts(&snap) {
@@ -178,34 +279,42 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
     let Some((paths, full)) = action.scan_request() else {
         unreachable!("always a scan")
     };
-    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let scope = scan::Scope::of(paths);
     let targets: Vec<std::path::PathBuf> = if paths.is_empty() {
         // The same folders as "Scan now" in the window.
-        let (saved, problem) = folders::Saved::load(&folders::list_path());
+        let (targets, problem) = headless::listed();
         if let Some(p) = problem {
             eprintln!("foil: {p}");
         }
-        saved.targets(&home).into_iter().map(|t| t.path).collect()
+        targets
     } else {
         paths.iter().map(std::path::PathBuf::from).collect()
     };
     // One line that updates itself, only on a terminal.
     let tty = std::io::stdout().is_terminal();
-    let report = scan::run(&targets, full, &|p| {
-        if tty {
-            print!("\r\x1b[2K{}", p.line());
-            let _ = std::io::stdout().flush();
-        }
-    });
+    let done = headless::scan(
+        headless::Request {
+            targets,
+            full,
+            scope,
+            why: activity::Why::Asked,
+            name: None,
+        },
+        &|p| {
+            if tty {
+                print!("\r\x1b[2K{}", p.line());
+                let _ = std::io::stdout().flush();
+            }
+        },
+        &std::sync::atomic::AtomicBool::new(false),
+    );
     if tty {
         print!("\r\x1b[2K");
     }
-    if let Err(e) = scan::save_report(&report) {
+    beacon::refresh();
+    let report = done.report;
+    if let Some(e) = done.save_error {
         eprintln!("foil: could not save the result: {e}");
-    }
-    if settings::current().keep_history {
-        // A window that is open picks this up through `History::refresh`.
-        let _ = history::History::open_default().record_report(&report);
     }
     for f in &report.findings {
         println!("FOUND  {}  {}", f.signature, f.path);

@@ -184,6 +184,41 @@ pub fn run(job: Job) -> Result<Option<String>, String> {
     result
 }
 
+/// Omarchy's own system update, as its bar and menu start it: the program
+/// that opens Omarchy's terminal window, and the update it runs there.
+const UPDATE_WINDOW: &str = "omarchy-launch-floating-terminal-with-presentation";
+const UPDATE: &str = "omarchy-update";
+
+/// What the window says once the update is open.
+pub const UPDATE_OPENED: &str =
+    "Omarchy's update is open in its own window. When it is done, come back and install again.";
+
+/// Whether Omarchy's system update can be started from here.
+pub fn can_update_system() -> bool {
+    crate::scan::which(UPDATE_WINDOW).is_some() && crate::scan::which(UPDATE).is_some()
+}
+
+/// Open Omarchy's system update in its own window. `job` failed because
+/// the system is behind: its row offers it again from now on.
+pub fn update_system(job: Job) -> Result<Option<String>, String> {
+    use std::os::unix::process::CommandExt;
+    let window = crate::scan::which(UPDATE_WINDOW)
+        .ok_or("Omarchy's update is not on this computer. Update the system your own way, then install again.")?;
+    std::process::Command::new(window)
+        .arg(UPDATE)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own group: the update goes on when Foil is closed.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Could not open Omarchy's update: {e}."))?;
+    if matches!(state().setup.task(job), Task::Failed(_)) {
+        set(job, Task::Idle);
+    }
+    Ok(Some(UPDATE_OPENED.into()))
+}
+
 /// Stop the map download (the helper's steps cannot be stopped halfway).
 pub fn stop(job: Job) -> Result<Option<String>, String> {
     if job == Job::Map {
