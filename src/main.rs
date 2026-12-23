@@ -105,6 +105,21 @@ fn main() -> std::process::ExitCode {
         Some("--uninstall") => script(include_str!("../bin/install"), &args),
         // The update as the window runs it, a line per step: for checking
         // that path without a window.
+        // The question the window asks GitHub, without a window.
+        Some("--update-check") => match update::check() {
+            Ok(None) => {
+                println!("newest");
+                std::process::ExitCode::SUCCESS
+            }
+            Ok(Some(commit)) => {
+                println!("newer: {commit}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some("--update-steps") => match update::run(&|step| println!("step: {step}")) {
             Ok(update::Outcome::Newest) => {
                 println!("newest");

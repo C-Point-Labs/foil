@@ -742,7 +742,7 @@ button.foil-pick.off { opacity: 0.55; }
 .foil-sheet-head { padding: 16px 24px 12px 24px; border-bottom: 1px solid @foil_hair; }
 .foil-sheet-body { padding: 0 24px 20px 24px; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
-.foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }
+.foil-set { padding: 9px 0; border-bottom: 1px solid @foil_hair; }
 .foil-promise { margin-top: 8px; }
 .foil-sec-cap {
   margin-top: 26px; margin-bottom: 2px; font-size: 0.8em; font-weight: 600;

@@ -80,6 +80,10 @@ pub struct Prefs {
     /// Why a change was refused, under the sheet's title.
     said: gtk::Label,
     scroll: gtk::ScrolledWindow,
+    /// The update button, its line, and where the update stands.
+    update: gtk::Button,
+    update_status: gtk::Label,
+    update_state: Rc<RefCell<Stage>>,
     opacity: gtk::Scale,
     opacity_value: gtk::Label,
     motion: Seg,
@@ -108,6 +112,24 @@ const MOTIONS: [Motion; 3] = [Motion::System, Motion::On, Motion::Off];
 /// Where the endpoint's key is read from, said once; the key itself is never
 /// shown or typed here.
 const KEY_LINE: &str = "Its key, if it needs one, is read from ~/.config/foil/endpoint-key (readable only by you) or FOIL_ENDPOINT_KEY. Foil never shows it.";
+
+/// What the update button says before anything is known.
+const CHECK: &str = "Check for updates";
+
+/// Where the update stands.
+#[derive(Debug, Clone, PartialEq)]
+enum Stage {
+    /// Nobody asked yet whether there is a newer Foil.
+    Unknown,
+    /// Asking, or building: the button waits.
+    Busy,
+    /// This Foil is the newest: there is nothing to do.
+    Newest,
+    /// A newer Foil is out.
+    Available,
+    /// It is in place, at this path: only the restart is left.
+    Ready(std::path::PathBuf),
+}
 
 /// A text field that applies on Enter and when focus leaves it, so a
 /// half-typed address is never sent.
@@ -150,24 +172,25 @@ fn agent_row(name: &str, line: &str, in_use: bool, available: bool) -> gtk::List
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     mark.add_css_class("foil-radio");
-    mark.set_valign(gtk::Align::Start);
+    mark.set_valign(gtk::Align::Center);
     b.append(&mark);
     let t = gtk::Box::new(gtk::Orientation::Vertical, 2);
     t.set_hexpand(true);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let n = text(name, &["foil-strong"]);
+    let n = text(name, &[]);
     head.append(&n);
     if in_use {
         head.append(&text("in use", &["foil-tag"]));
     }
     t.append(&head);
-    t.append(&text(line, &["foil-muted", "foil-small"]));
     b.append(&t);
     row.set_child(Some(&b));
     if !available {
         row.add_css_class("unavailable");
     }
-    row.set_tooltip_text(Some(name));
+    // How it answers, or why it cannot, is a hover away.
+    row.set_tooltip_text(Some(line));
+    row.update_property(&[gtk::accessible::Property::Description(line)]);
     row
 }
 
@@ -183,12 +206,13 @@ fn text(s: &str, classes: &[&str]) -> gtk::Label {
 }
 
 /// One setting: its name with the control beside it (or under it, for a
-/// wide control), and one plain line about what it does.
+/// wide control). What it does in a sentence is its tooltip, so the panel
+/// reads as a list of names and switches.
 fn setting(title: &str, line: &str, control: &impl IsA<gtk::Widget>, beside: bool) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
     b.add_css_class("foil-set");
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let name = text(title, &["foil-strong"]);
+    let name = text(title, &[]);
     name.set_hexpand(true);
     head.append(&name);
     if beside {
@@ -199,9 +223,9 @@ fn setting(title: &str, line: &str, control: &impl IsA<gtk::Widget>, beside: boo
     if !beside {
         b.append(control);
     }
-    // A name that says it all needs no line under it.
     if !line.is_empty() {
-        b.append(&text(line, &["foil-muted", "foil-small"]));
+        b.set_tooltip_text(Some(line));
+        b.update_property(&[gtk::accessible::Property::Description(line)]);
     }
     b
 }
@@ -238,10 +262,16 @@ fn action_row(
     row.add_css_class("foil-act");
     row.set_focus_on_click(false);
     row.set_cursor_from_name(Some("pointer"));
-    let inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    inner.append(&text(title, &["foil-strong"]));
-    inner.append(&text(line, &["foil-muted", "foil-small"]));
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let name = text(title, &[]);
+    name.set_hexpand(true);
+    inner.append(&name);
+    let arrow = gtk::Label::new(Some("→"));
+    arrow.add_css_class("foil-muted");
+    inner.append(&arrow);
     row.set_child(Some(&inner));
+    row.set_tooltip_text(Some(line));
+    row.update_property(&[gtk::accessible::Property::Description(line)]);
     stack.add_named(&row, Some("ask"));
 
     let confirm = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -431,7 +461,13 @@ impl Prefs {
                 send(Setting::BackgroundOpacity(p));
             });
         }
-        body.append(&setting("Background opacity", "", &slider, false));
+        slider.set_size_request(250, -1);
+        body.append(&setting(
+            "Opacity",
+            "How much of the desktop shows through the window.",
+            &slider,
+            true,
+        ));
         let motion = {
             let send = send.clone();
             Seg::new("Motion", &["System", "On", "Off"], move |i| {
@@ -455,7 +491,12 @@ impl Prefs {
                 send(Setting::RefreshSecs(REFRESH_CHOICES[i]))
             })
         };
-        body.append(&setting("Refresh", "", &refresh.root, true));
+        body.append(&setting(
+            "Refresh",
+            "How often Foil reads this computer's connections.",
+            &refresh.root,
+            true,
+        ));
         let show_local = gtk::Switch::new();
         show_local.update_property(&[gtk::accessible::Property::Label("Count local connections")]);
         {
@@ -544,10 +585,9 @@ impl Prefs {
         model_row.append(&endpoint_model);
         endpoint.append(&url_row);
         endpoint.append(&model_row);
-        endpoint.append(&text(KEY_LINE, &["foil-muted", "foil-small"]));
         body.append(&setting(
             "Your own endpoint",
-            "Any OpenAI-compatible server, a local model included.",
+            &format!("Any OpenAI-compatible server, a local model included. {KEY_LINE}"),
             &endpoint,
             false,
         ));
@@ -568,8 +608,8 @@ impl Prefs {
             false,
         ));
 
-        // Notifications.
-        body.append(&section("Notifications"));
+        // What Foil does and says by itself.
+        body.append(&section("Watch and alerts"));
         let notifications = gtk::Switch::new();
         notifications.update_property(&[gtk::accessible::Property::Label("Notifications")]);
         {
@@ -584,8 +624,6 @@ impl Prefs {
             true,
         ));
 
-        // The background watch.
-        body.append(&section("Background"));
         let watch = gtk::Switch::new();
         watch.update_property(&[gtk::accessible::Property::Label(
             "Keep watch in the background",
@@ -595,7 +633,7 @@ impl Prefs {
             watch.connect_active_notify(move |s| send(Setting::Watch(s.is_active())));
         }
         body.append(&setting(
-            "Keep watch in the background",
+            "Background watch",
             "Checks new files, opened ports and your folders once a day, also while this window is closed.",
             &watch,
             true,
@@ -625,7 +663,7 @@ impl Prefs {
                 .connect_active_notify(move |s| send(Setting::FirstConnections(s.is_active())));
         }
         body.append(&setting(
-            "Tell me about first connections",
+            "First-connection alerts",
             "A desktop note the first time a program goes online.",
             &first_connections,
             true,
@@ -686,28 +724,33 @@ impl Prefs {
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
         // Foil itself, always in view under the settings: which one this
-        // is, getting the newest, and taking it off this computer.
+        // is, whether there is a newer one, and taking it off this computer.
         let foot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         foot.add_css_class("foil-sheet-foot");
+        let about_foil = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        about_foil.set_hexpand(true);
+        about_foil.set_valign(gtk::Align::Center);
         let which = text(
-            &crate::version(),
-            &["foil-muted", "foil-small", "foil-tnum"],
+            &format!("Foil {}", env!("CARGO_PKG_VERSION")),
+            &["foil-small"],
         );
         which.set_wrap(false);
-        which.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        which.set_hexpand(true);
-        which.set_tooltip_text(Some(
-            "The Foil that is running, and the commit it was built from",
-        ));
-        foot.append(&which);
-        let update = gtk::Button::with_label("Update");
+        about_foil.append(&which);
+        let build = crate::update::commit().map(|c| format!("build {}", &c[..c.len().min(7)]));
+        let status = text(
+            build.as_deref().unwrap_or("built by hand"),
+            &["foil-muted", "foil-small", "foil-tnum"],
+        );
+        status.set_wrap(false);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        about_foil.append(&status);
+        foot.append(&about_foil);
+        let update = gtk::Button::with_label(CHECK);
         update.add_css_class("foil-b");
         update.set_focus_on_click(false);
         update.set_cursor_from_name(Some("pointer"));
         update.set_valign(gtk::Align::Center);
-        update.set_tooltip_text(Some(
-            "Get the newest Foil from GitHub. It is built here, and Foil opens again on it.",
-        ));
+        update.set_tooltip_text(Some("Ask GitHub whether there is a newer Foil"));
         let about = inspector::button("About", None);
         about.add_css_class("quiet");
         let remove = inspector::button("Remove…", None);
@@ -727,96 +770,152 @@ impl Prefs {
                 }
             });
         }
-        // Update: in the background, each step said here as it starts. When
-        // a newer Foil is in place the same button opens it, in place of
-        // this one. No terminal, nothing to start again by hand.
+        // One button, three steps, each only when it has something to do:
+        // look for a newer Foil; get it (in the background, each step said
+        // beside the button); open it in place of this one. When this Foil
+        // is the newest, the button is gone: there is nothing to update.
+        let update_state: Rc<RefCell<Stage>> = Rc::new(RefCell::new(Stage::Unknown));
         {
-            use crate::update::Outcome;
-            type Shared =
-                std::sync::Arc<std::sync::Mutex<(&'static str, Option<Result<Outcome, String>>)>>;
-            let ready: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
+            type Shared<T> = std::sync::Arc<std::sync::Mutex<(&'static str, Option<T>)>>;
+            let state = update_state.clone();
             let weak = Rc::downgrade(app);
-            let (which, said) = (which.clone(), said.clone());
+            let (status, said) = (status.clone(), said.clone());
             update.connect_clicked(move |btn| {
                 let Some(app) = weak.upgrade() else { return };
-                // A newer Foil is in place: open it and end this one.
-                if let Some(exe) = ready.borrow().clone() {
-                    match crate::update::open_after_this_one(&exe) {
+                said.set_visible(false);
+                let stage = state.borrow().clone();
+                match stage {
+                    Stage::Busy | Stage::Newest => {}
+                    // A newer Foil is in place: open it and end this one.
+                    Stage::Ready(exe) => match crate::update::open_after_this_one(&exe) {
                         Ok(()) => app.end_for_restart(),
                         Err(e) => {
                             said.set_label(&e);
                             said.set_visible(true);
                         }
-                    }
-                    return;
-                }
-                if app.demo {
-                    which.set_label("A demo: nothing to update");
-                    return;
-                }
-                said.set_visible(false);
-                btn.set_sensitive(false);
-                btn.set_label("Updating…");
-                let shared: Shared = Default::default();
-                {
-                    let shared = shared.clone();
-                    std::thread::spawn(move || {
-                        let s2 = shared.clone();
-                        let r = crate::update::run(&move |step| {
-                            s2.lock().unwrap_or_else(|e| e.into_inner()).0 = step;
-                        });
-                        shared.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(r);
-                    });
-                }
-                let began = std::time::Instant::now();
-                let (btn, which, said, ready, weak) = (
-                    btn.clone(),
-                    which.clone(),
-                    said.clone(),
-                    ready.clone(),
-                    weak.clone(),
-                );
-                glib::timeout_add_local(Duration::from_millis(200), move || {
-                    let (step, done) = {
-                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        (s.0, s.1.take())
-                    };
-                    let Some(done) = done else {
-                        let t = began.elapsed().as_secs();
-                        which.set_label(&format!("{step}… {}:{:02}", t / 60, t % 60));
-                        return glib::ControlFlow::Continue;
-                    };
-                    btn.set_sensitive(true);
-                    match done {
-                        Ok(Outcome::Newest) => {
-                            which.set_label(&format!("Up to date · {}", crate::version()));
-                            btn.set_label("Update");
+                    },
+                    Stage::Unknown => {
+                        if app.demo {
+                            status.set_label("a demo: nothing to check");
+                            return;
                         }
-                        Ok(Outcome::Installed { version, exe }) => {
-                            which.set_label(&format!("Ready: {version}"));
-                            btn.set_label("Restart Foil");
-                            btn.add_css_class("pri");
-                            btn.set_tooltip_text(Some("Open the new Foil in place of this one"));
-                            ready.replace(Some(exe));
-                            if let Some(app) = weak.upgrade() {
-                                app.tell(
-                                    "A newer Foil is in place. Restart Foil, under Settings, to use it.",
-                                    Tone::Plain,
-                                    None,
-                                );
+                        state.replace(Stage::Busy);
+                        btn.set_sensitive(false);
+                        status.set_label("Checking…");
+                        let shared: Shared<Result<Option<String>, String>> = Default::default();
+                        {
+                            let shared = shared.clone();
+                            std::thread::spawn(move || {
+                                let r = crate::update::check();
+                                shared.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(r);
+                            });
+                        }
+                        let (btn, status, said, state) =
+                            (btn.clone(), status.clone(), said.clone(), state.clone());
+                        glib::timeout_add_local(Duration::from_millis(150), move || {
+                            let done = shared.lock().unwrap_or_else(|e| e.into_inner()).1.take();
+                            let Some(done) = done else {
+                                return glib::ControlFlow::Continue;
+                            };
+                            btn.set_sensitive(true);
+                            match done {
+                                Ok(None) => {
+                                    state.replace(Stage::Newest);
+                                    status.set_label("Up to date");
+                                    btn.set_visible(false);
+                                }
+                                Ok(Some(new)) => {
+                                    state.replace(Stage::Available);
+                                    status.set_label(&format!(
+                                        "build {} is out",
+                                        &new[..new.len().min(7)]
+                                    ));
+                                    btn.set_label("Update");
+                                    btn.add_css_class("pri");
+                                    btn.set_tooltip_text(Some(
+                                        "Get and build the newer Foil here, in the background",
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.replace(Stage::Unknown);
+                                    status.set_label("Could not check");
+                                    said.set_label(&e);
+                                    said.set_visible(true);
+                                }
                             }
-                        }
-                        Err(e) => {
-                            which.set_label("The update did not work");
-                            btn.set_label("Try again");
-                            said.set_label(&format!(
-                                "The update did not work; the Foil you have is untouched. {e}"
-                            ));
-                            said.set_visible(true);
-                        }
+                            glib::ControlFlow::Break
+                        });
                     }
-                    glib::ControlFlow::Break
-                });
+                    Stage::Available => {
+                        use crate::update::Outcome;
+                        state.replace(Stage::Busy);
+                        btn.set_sensitive(false);
+                        btn.set_label("Updating…");
+                        let shared: Shared<Result<Outcome, String>> = Default::default();
+                        {
+                            let shared = shared.clone();
+                            std::thread::spawn(move || {
+                                let s2 = shared.clone();
+                                let r = crate::update::run(&move |step| {
+                                    s2.lock().unwrap_or_else(|e| e.into_inner()).0 = step;
+                                });
+                                shared.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(r);
+                            });
+                        }
+                        let began = std::time::Instant::now();
+                        let (btn, status, said, state, weak) = (
+                            btn.clone(),
+                            status.clone(),
+                            said.clone(),
+                            state.clone(),
+                            weak.clone(),
+                        );
+                        glib::timeout_add_local(Duration::from_millis(200), move || {
+                            let (step, done) = {
+                                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                (s.0, s.1.take())
+                            };
+                            let Some(done) = done else {
+                                let t = began.elapsed().as_secs();
+                                status.set_label(&format!("{step}… {}:{:02}", t / 60, t % 60));
+                                return glib::ControlFlow::Continue;
+                            };
+                            btn.set_sensitive(true);
+                            match done {
+                                Ok(Outcome::Newest) => {
+                                    state.replace(Stage::Newest);
+                                    status.set_label("Up to date");
+                                    btn.set_visible(false);
+                                }
+                                Ok(Outcome::Installed { exe, .. }) => {
+                                    state.replace(Stage::Ready(exe));
+                                    status.set_label("The new Foil is ready");
+                                    btn.set_label("Restart Foil");
+                                    btn.set_tooltip_text(Some(
+                                        "Open the new Foil in place of this one",
+                                    ));
+                                    if let Some(app) = weak.upgrade() {
+                                        app.tell(
+                                            "A newer Foil is in place. Restart Foil, under Settings, to use it.",
+                                            Tone::Plain,
+                                            None,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    state.replace(Stage::Available);
+                                    status.set_label("The update did not work");
+                                    btn.set_label("Try again");
+                                    said.set_label(&format!(
+                                        "The update did not work; the Foil you have is untouched. {e}"
+                                    ));
+                                    said.set_visible(true);
+                                }
+                            }
+                            glib::ControlFlow::Break
+                        });
+                    }
+                }
             });
         }
         foot.append(&about);
@@ -858,6 +957,9 @@ impl Prefs {
             root,
             said,
             scroll,
+            update,
+            update_status: status,
+            update_state,
             opacity,
             opacity_value,
             motion,
@@ -1000,6 +1102,16 @@ impl Prefs {
     }
 
     pub fn open(&self) {
+        // "Up to date" was true when it was asked: a later look at the
+        // settings may ask again.
+        if *self.update_state.borrow() == Stage::Newest {
+            self.update_state.replace(Stage::Unknown);
+            self.update.set_visible(true);
+            self.update.set_label(CHECK);
+            let build = crate::update::commit().map(|c| format!("build {}", &c[..c.len().min(7)]));
+            self.update_status
+                .set_label(build.as_deref().unwrap_or("built by hand"));
+        }
         self.root.set_visible(true);
         self.scroll.vadjustment().set_value(0.0);
         self.opacity.grab_focus();

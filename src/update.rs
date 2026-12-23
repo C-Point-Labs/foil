@@ -19,6 +19,52 @@ pub enum Outcome {
     Installed { version: String, exe: PathBuf },
 }
 
+/// The commit this Foil was built from, when `bin/install` built it.
+pub fn commit() -> Option<&'static str> {
+    option_env!("FOIL_COMMIT").filter(|c| !c.is_empty())
+}
+
+/// The newest commit of `listing` (what `git ls-remote` printed), when it
+/// is another than `have`: a newer Foil is there to get.
+pub fn newer(listing: &str, have: Option<&str>) -> Result<Option<String>, String> {
+    let head: String = listing
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(12)
+        .collect();
+    if head.len() < 12 || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("GitHub did not say which Foil is the newest.".into());
+    }
+    Ok((have != Some(head.as_str())).then_some(head))
+}
+
+/// Ask GitHub which Foil is the newest: one anonymous question, only when
+/// the person asks. `Some` holds the commit of a newer one.
+pub fn check() -> Result<Option<String>, String> {
+    let repo = std::env::var("FOIL_REPO")
+        .unwrap_or_else(|_| "https://github.com/C-Point-Labs/foil.git".into());
+    let branch = std::env::var("FOIL_REF").unwrap_or_else(|_| "main".into());
+    let out = Command::new("timeout")
+        .args([
+            "20",
+            "git",
+            "ls-remote",
+            &repo,
+            &format!("refs/heads/{branch}"),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "Foil could not ask GitHub: git is not on this computer.".to_string())?;
+    if !out.status.success() {
+        return Err("GitHub could not be reached. Check the connection and try again.".into());
+    }
+    newer(&String::from_utf8_lossy(&out.stdout), commit())
+}
+
 /// What a line of the update's output means for the person waiting.
 pub fn step_of(line: &str) -> Option<&'static str> {
     // A step's line is bold in a terminal: the words are what counts.
@@ -161,6 +207,20 @@ mod tests {
             Some("Installing")
         );
         assert_eq!(step_of("   Compiling foil v0.1.0"), None);
+    }
+
+    #[test]
+    fn a_newer_foil_is_one_with_another_commit() {
+        let listing = "f08bbb4d4ac9860454920c311a7a0c76cb0e8604\trefs/heads/main\n";
+        assert_eq!(newer(listing, Some("f08bbb4d4ac9")), Ok(None));
+        assert_eq!(
+            newer(listing, Some("2a1acaa6cf8b")),
+            Ok(Some("f08bbb4d4ac9".into()))
+        );
+        // A Foil that does not know its own commit can always be updated.
+        assert_eq!(newer(listing, None), Ok(Some("f08bbb4d4ac9".into())));
+        assert!(newer("", Some("f08bbb4d4ac9")).is_err());
+        assert!(newer("not a commit at all\n", None).is_err());
     }
 
     #[test]

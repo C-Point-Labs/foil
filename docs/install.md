@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 ## Updating
 
-From the window: the gear, then **Update** at the foot of the panel. Foil runs the command below in the background and says each step there (getting the newest, building, installing). When this Foil is the newest it says so and builds nothing; when a newer one is in place the button becomes **Restart Foil**, which opens it in place of this one. Nothing in it asks for a password: when the firewall helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
+From the window: the gear, then **Check for updates** at the foot of the panel. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when the firewall helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
 
 ```sh
 foil --update

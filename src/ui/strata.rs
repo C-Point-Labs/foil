@@ -461,6 +461,17 @@ fn city(label: &str) -> &str {
     label.split(',').next().unwrap_or(label).trim()
 }
 
+/// A label's box with the room its plate takes.
+fn plated(b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let (px, py) = super::canvas::PLATE;
+    (
+        b.0 - px - 1.0,
+        b.1 - py - 1.0,
+        b.2 + 2.0 * px + 2.0,
+        b.3 + 2.0 * py + 2.0,
+    )
+}
+
 fn overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
@@ -1125,15 +1136,18 @@ impl Painter for Strata {
             let free = spots
                 .iter()
                 .map(|at| (at.0.clamp(4.0, (w - full - 4.0).max(4.0)), at.1, full, nh))
-                .find(|b| !taken.iter().any(|r| overlaps(*r, *b)));
+                .find(|b| !taken.iter().any(|r| overlaps(*r, plated(*b))));
             let Some(b) = free.or(forced.then_some((head.0 + 12.0, head.1 + 2.0, full, nh))) else {
                 continue;
             };
-            taken.push(b);
+            taken.push(plated(b));
+            // A name stands on a plate of its own: blocks, threads and other
+            // names behind it never run through the letters.
+            out.plate(b);
             let fade = if !focused || stands_out(x.name) {
                 1.0
             } else {
-                0.3
+                0.5
             };
             out.text_a(
                 &name,
@@ -1335,17 +1349,41 @@ impl Painter for Strata {
                 (-8.0 - full, 3.0),
                 (-full / 2.0, -nh - 8.0),
                 (-full / 2.0, 9.0),
+                // Where points crowd, a step further out, on a leader.
+                (14.0, -nh - 16.0),
+                (-14.0 - full, -nh - 16.0),
+                (14.0, 16.0),
+                (-14.0 - full, 16.0),
+                (-full / 2.0, -nh - 28.0),
+                (-full / 2.0, 28.0),
+                (26.0, -nh - 32.0),
+                (-26.0 - full, -nh - 32.0),
+                (26.0, 32.0),
+                (-26.0 - full, 32.0),
             ];
             let free = spots
                 .iter()
                 .map(|d| (at.0 + d.0, at.1 + d.1, full, nh))
                 .find(|b| {
-                    b.0 >= 2.0 && b.0 + b.2 <= w - 2.0 && !named.iter().any(|r| overlaps(*r, *b))
+                    b.0 >= 7.0
+                        && b.0 + b.2 <= w - 7.0
+                        && !named.iter().any(|r| overlaps(*r, plated(*b)))
                 });
             let Some(b) = free else { continue };
-            named.push(b);
+            named.push(plated(b));
+            // A name that had to step away from its point is tied to it.
+            let near = (at.0.clamp(b.0, b.0 + b.2), at.1.clamp(b.1, b.1 + b.3));
+            if (near.0 - at.0).hypot(near.1 - at.1) > 12.0 {
+                cr.move_to(at.0, at.1);
+                cr.line_to(near.0, near.1);
+                pen::set_a(cr, *col, 0.7);
+                cr.set_line_width(1.0);
+                let _ = cr.stroke();
+            }
+            // On a plate, clear of the dotted land and the arcs.
+            out.plate(b);
             let a = if sel_place.is_some() && !on {
-                0.45
+                0.55
             } else {
                 1.0
             };

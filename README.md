@@ -107,7 +107,7 @@ git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 
 | | |
 |---|---|
-| **Update** | In the window: the gear, then **Update** at the foot of the panel. Foil gets and builds the newest in the background, says each step there, and **Restart Foil** opens the new one in place of the old. Or `foil --update` yourself. It gets the newest source, builds it and puts it in place; when you already have the newest, it says so and builds nothing. A build that fails leaves the Foil you have untouched. (The install line again does the same.) |
+| **Update** | In the window: the gear, then **Check for updates** at the foot of the panel. When there is a newer Foil the button becomes **Update**: Foil gets and builds it in the background, says each step there, and **Restart Foil** opens the new one in place of the old. When there is none it says so, and there is no button. Or `foil --update` yourself. It gets the newest source, builds it and puts it in place; when you already have the newest, it says so and builds nothing. A build that fails leaves the Foil you have untouched. (The install line again does the same.) |
 | **Remove** | In the window: the gear, then **Remove…** at the foot of the panel (it says what goes, then opens a terminal). Or `foil --uninstall` yourself. It takes away Foil, its place in the desktop, its firewall helper with every block Foil added, and the source it was built from, and asks about each thing Foil kept: your settings, the history, the quarantine, the city database. `--purge` deletes those without asking, `--keep-data` keeps them. It ends by saying whether Foil is really gone. |
 | **Password** | Asked once, for the small helper that changes the firewall: the only part that runs as root. Decline it and Foil sets the helper up from its window the first time you block something. |
 | **Virus scanner** | Foil scans with ClamAV, and installs it from its window when it is missing. |
@@ -193,7 +193,7 @@ All of them, with the firewall commands: [Command line](docs/command-line.md).
 ## Privacy and security
 
 - **Foil runs as you.** No root, no setuid. The one exception is `foil-helper`, a small program (standard library only) that changes the firewall and sets up ClamAV and ufw. It is started through polkit, which asks for your password every time, and accepts nine fixed requests and nothing else.
-- **Nothing leaves this computer** unless you ask for a second opinion, and then only the metadata of what you asked about, never file contents. Locations are looked up in a local database: no DNS lookups, no web service.
+- **Nothing leaves this computer** unless you ask for a second opinion, and then only the metadata of what you asked about, never file contents. Foil asks GitHub for a newer version only when you press **Check for updates**: one anonymous question. Locations are looked up in a local database: no DNS lookups, no web service.
 - **Foil asks first.** Every change says what it will do and shows the exact rule or command. Foil never stops, blocks or removes anything by itself, and an agent can recommend an action but never carries one out.
 - **Your rules stay yours.** Foil's firewall rules carry its own label; it lists and removes only those.
 - **What Foil remembers** stays on this machine, private to you, and is listed file by file.

@@ -55,6 +55,9 @@ pub struct Out {
     pub pc: pango::Context,
     pub hits: Vec<(Target, Shape)>,
     pub texts: Vec<(pango::Layout, f64, f64, crate::theme::Rgb, f64)>,
+    /// Plates under labels (x, y, width, height of the words): drawn over
+    /// the drawing and under the text, so a label reads whatever it is on.
+    pub plates: Vec<(f64, f64, f64, f64)>,
     /// Clickable words that are not things ("+3 more"), and what they do.
     pub links: Vec<(Shape, Cmd)>,
 }
@@ -66,6 +69,10 @@ impl Out {
     /// Clickable words at `s` that run `cmd`.
     pub fn link(&mut self, s: Shape, cmd: Cmd) {
         self.links.push((s, cmd));
+    }
+    /// A plate under the words that take this box.
+    pub fn plate(&mut self, b: (f64, f64, f64, f64)) {
+        self.plates.push(b);
     }
     /// Text with its top-left at (x, y).
     pub fn text(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb) {
@@ -177,6 +184,7 @@ mod imp {
                 pc: obj.pango_context(),
                 hits: Vec::new(),
                 texts: Vec::new(),
+                plates: Vec::new(),
                 links: Vec::new(),
             };
             {
@@ -187,8 +195,32 @@ mod imp {
             // point near the edge is moved in rather than painted over the
             // panel's header or the list above.
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
-            let bg = app.tones.get().bg;
+            let tones = app.tones.get();
+            let bg = tones.bg;
             let halo = gtk::gdk::RGBA::new(bg.0 as f32, bg.1 as f32, bg.2 as f32, 0.85);
+            // A label's plate: the window's colour, nearly solid, with a
+            // hairline, a little wider than its words.
+            let plate = gtk::gdk::RGBA::new(bg.0 as f32, bg.1 as f32, bg.2 as f32, 0.92);
+            let line = gtk::gdk::RGBA::new(
+                tones.fg.0 as f32,
+                tones.fg.1 as f32,
+                tones.fg.2 as f32,
+                0.16,
+            );
+            for (x, y, pw, ph) in &out.plates {
+                let x = x.min(w - pw).max(0.0);
+                let r = graphene::Rect::new(
+                    (x - PLATE.0).round() as f32,
+                    (y - PLATE.1).round() as f32,
+                    (pw + 2.0 * PLATE.0).round() as f32,
+                    (ph + 2.0 * PLATE.1).round() as f32,
+                );
+                let rr = gtk::gsk::RoundedRect::from_rect(r, 3.0);
+                snapshot.push_rounded_clip(&rr);
+                snapshot.append_color(&plate, &r);
+                snapshot.pop();
+                snapshot.append_border(&rr, &[1.0; 4], &[line; 4]);
+            }
             for (layout, x, y, c, a) in &out.texts {
                 let (tw, th) = layout.pixel_size();
                 let x = x.min(w - tw as f64).max(0.0);
@@ -222,6 +254,9 @@ mod imp {
         }
     }
 }
+
+/// How far a label's plate reaches past its words, across and down.
+pub const PLATE: (f64, f64) = (5.0, 2.0);
 
 /// Where the halo under a word is drawn: a ring two pixels out.
 const HALO: [(f32, f32); 8] = [
