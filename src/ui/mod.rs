@@ -4624,10 +4624,10 @@ mod key_tests {
 
     #[test]
     fn the_readme_lists_every_key_the_window_knows() {
-        let readme = include_str!("../../README.md");
+        let readme = include_str!("../../docs/keys.md");
         for b in KEYS {
             let row = format!("| {} |", b.shown.replace("  ", ", "));
-            assert!(readme.contains(&row), "README misses {row}");
+            assert!(readme.contains(&row), "docs/keys.md misses {row}");
         }
     }
 
