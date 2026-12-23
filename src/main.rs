@@ -29,6 +29,7 @@ mod status;
 mod steam;
 mod theme;
 mod ui;
+mod uninstall;
 mod watch;
 
 const HELP: &str = "Foil: security at a glance for Omarchy

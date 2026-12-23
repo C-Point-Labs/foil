@@ -502,7 +502,7 @@ pub struct Tones {
     pub hair: Rgb,
     /// Button outlines and leader lines.
     pub border: Rgb,
-    /// The globe outline and quiet strokes.
+    /// Quiet strokes.
     pub mid: Rgb,
     pub land: Rgb,
     pub grat: Rgb,

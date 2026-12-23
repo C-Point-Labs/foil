@@ -348,22 +348,6 @@ pub fn draw_device(cr: &cairo::Context, g: Glyph, x: f64, y: f64, scale: f64) {
     }
 }
 
-/// Draw `g` `size` logical pixels square at (`x`, `y`) in a drawing's own
-/// (logical) cairo context, in its current source colour.
-pub fn draw_logical(cr: &cairo::Context, g: Glyph, x: f64, y: f64, size: f64) {
-    let s = cr
-        .user_to_device_distance(1.0, 0.0)
-        .map(|(dx, _)| dx.abs())
-        .ok()
-        .filter(|s| *s > 0.1)
-        .unwrap_or(1.0);
-    let (dx, dy) = cr.user_to_device(x, y);
-    let _ = cr.save();
-    cr.identity_matrix();
-    draw_device(cr, g, dx, dy, s * size / SIZE);
-    let _ = cr.restore();
-}
-
 /// The device scale a widget is drawn at, fractional scales included.
 fn scale_of(w: &impl IsA<gtk::Widget>) -> f64 {
     w.native()

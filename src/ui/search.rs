@@ -63,7 +63,9 @@ fn check_words(kind: Kind) -> &'static [&'static str] {
         Kind::Firewall | Kind::FirewallOff | Kind::FirewallMissing | Kind::FirewallUnreadable => {
             &["firewall", "ufw"]
         }
-        Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => &["map", "city database", "globe"],
+        Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
+            &["map", "city database", "places"]
+        }
         Kind::Watch | Kind::WatchStopped | Kind::WatchOff => &[
             "background watch",
             "watch",
@@ -452,9 +454,10 @@ mod tests {
         assert_eq!(rank("~/Downloads", "down"), Some(2));
         assert_eq!(rank("Unknown", "know"), Some(3));
         assert_eq!(rank("node", "ssh"), None);
-        // The place where the program "ssh" connects, then the port of sshd.
+        // The program "ssh" itself, the place where it connects, then the
+        // port of sshd.
         let rows = find(&demo(), "ssh");
-        assert_eq!(labels(&rows), ["Helsinki, FI", "22 · sshd"]);
+        assert_eq!(labels(&rows), ["ssh · 51022", "Helsinki, FI", "22 · sshd"]);
     }
 
     #[test]

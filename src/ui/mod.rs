@@ -1,5 +1,6 @@
-//! The window: "Atlas". A globe of where this machine talks to, a disc of
-//! the scanned folders, the last 24 hours, and an inspector on the right.
+//! The window: "Strata". The scanned folders, the running programs and the
+//! places this machine talks to as three sheets, one above the other; the
+//! last 24 hours under them, and an inspector on the right.
 //!
 //! The interface only reads a `model::Model` and sends `model::Action`s.
 //! `FOIL_DEMO=1` (or a variant: `src/ui/demo.rs`) shows the fixed mock-up model.
@@ -8,16 +9,14 @@ mod answer;
 mod attention;
 mod canvas;
 mod demo;
-mod disc;
 mod fit;
-mod globe;
 mod glyph;
 mod inspector;
-mod labels;
 mod notify;
 mod prefs;
 mod record;
 mod search;
+mod strata;
 use glyph::Glyph;
 mod text;
 mod timeline;
@@ -167,12 +166,8 @@ pub struct App {
     /// Folders added in this run that no scan has looked at yet.
     unscanned: RefCell<std::collections::HashSet<String>>,
     ticking: Cell<bool>,
-    /// A painter's own animation (the globe turning) runs until then.
+    /// A painter's own animation (the sheets sliding apart) runs until then.
     anim_until: Cell<i64>,
-    /// The globe should turn to face this place.
-    pub face: RefCell<Option<String>>,
-    /// The globe should turn back to its home view.
-    pub globe_home: Cell<bool>,
     /// A review of what needs attention, one item at a time.
     triage: RefCell<Option<Triage>>,
     /// Actions waiting to be carried out, one at a time.
@@ -204,7 +199,7 @@ struct Widgets {
     scan_btn: gtk::Button,
     /// A thin bar along the Scan button's foot while a scan runs.
     scan_bar: gtk::ProgressBar,
-    /// Under the disc: the folder and file being scanned, one line.
+    /// Under the stage: the folder and file being scanned, one line.
     scan_where: gtk::Label,
     /// Beside it, while the slow scanner does the work.
     scan_slow: gtk::Label,
@@ -214,11 +209,9 @@ struct Widgets {
     drawer_box: gtk::Box,
     /// The attention list as part of the page, when everything is stacked.
     list: inspector::Inspector,
-    net_summary: fit::Facts,
     legend: gtk::FlowBox,
     /// What `legend` shows now, so it is rebuilt only when that changes.
     legend_key: RefCell<String>,
-    files_summary: fit::Facts,
     time_summary: fit::Facts,
     unplaced: gtk::FlowBox,
     /// What `unplaced` shows now.
@@ -238,7 +231,6 @@ struct Widgets {
     gear: gtk::Button,
     main: gtk::Box,
     row: gtk::Box,
-    files_panel: gtk::Box,
     time_panel: gtk::Box,
     mode: Cell<Option<Mode>>,
     top_bar: gtk::Box,
@@ -313,11 +305,11 @@ const ABOUT: &str = "Security at a glance: a virus scan of your folders, who you
 const ABOUT_CREDITS: [(&str, &str); 3] = [
     (
         "Locations: DB-IP",
-        "Places on the globe come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
+        "Places on the map come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
     ),
     (
         "Coastlines: Natural Earth",
-        "The globe's land comes from Natural Earth's 1:110m land, in the public domain. <a href=\"https://www.naturalearthdata.com\">naturalearthdata.com</a>",
+        "The map's land comes from Natural Earth's 1:110m land, in the public domain. <a href=\"https://www.naturalearthdata.com\">naturalearthdata.com</a>",
     ),
     (
         "Virus scanner: ClamAV",
@@ -360,7 +352,7 @@ fn show_drawer(d: &gtk::Revealer, open: bool) {
 }
 
 thread_local! {
-    /// The Motion setting in force: transitions and the turning globe.
+    /// The Motion setting in force: transitions and the sheets sliding apart.
     static MOTION: Cell<Motion> = const { Cell::new(Motion::System) };
 }
 
@@ -436,23 +428,21 @@ impl App {
         }
         self.kick();
         if let Some(t) = t {
-            if let Target::Place(l) = &t {
-                self.face.replace(Some(l.clone()));
-            }
             self.reveal(&t);
         }
     }
 
-    /// Scroll the page so the drawing of `t` (a port's lane, the disc, the
-    /// globe) is in view.
+    /// Scroll the page so the drawing of `t` (a port's lane, the stage) is
+    /// in view.
     fn reveal(&self, t: &Target) {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
         let (canvas, span) = match t {
-            Target::Place(_) => (&w.canvases[0], None),
-            Target::Folder(_) => (&w.canvases[1], None),
-            Target::Port(_) => (&w.canvases[2], timeline::lane_span(self, t)),
-            _ => (&w.canvases[2], None),
+            Target::Place(_) | Target::Folder(_) | Target::Process(_) | Target::Programs => {
+                (&w.canvases[0], None)
+            }
+            Target::Port(_) => (&w.canvases[1], timeline::lane_span(self, t)),
+            _ => (&w.canvases[1], None),
         };
         let (a, b) = span.unwrap_or((0.0, canvas.height() as f64));
         // In the scrolled content's own coordinates, like the adjustment.
@@ -522,7 +512,7 @@ impl App {
         1.0 - (1.0 - t).powi(3)
     }
 
-    /// The scan fraction the disc shows now (eased while scanning).
+    /// The scan fraction the files sheet shows now (eased while scanning).
     pub fn scan_fraction(&self) -> f64 {
         match &self.model.borrow().scan {
             ScanState::Running { fraction, .. } => {
@@ -894,7 +884,7 @@ impl App {
         self.cats.borrow().mark(slot)
     }
 
-    /// A top folder's colour, by its place on the disc: step 0 its slice,
+    /// A top folder's colour, by its place among the folders: step 0 its own,
     /// 1 its subfolders' (a step calmer), 2 the full colour for marks.
     pub fn folder_colour(&self, index: usize, step: u8) -> Rgb {
         let c = self.cats.borrow();
@@ -1018,7 +1008,7 @@ impl App {
             b.set_tooltip_text(Some(&if on {
                 "Show every program again".to_string()
             } else {
-                format!("Show only {name} on the globe and the timeline")
+                format!("Show only {name} on the stage and the timeline")
             }));
             let weak = self.self_weak();
             b.connect_clicked(move |_| {
@@ -1208,7 +1198,7 @@ impl App {
             text::scan_summary(&self.model.borrow())
         };
         let bad = self.scan_error.borrow().is_some()
-            || !disc::open_threats(&self.model.borrow()).is_empty();
+            || !strata::open_threats(&self.model.borrow()).is_empty();
         self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
         // A scan stopped on purpose needs no word on the desktop.
         if !stopped {
@@ -1630,6 +1620,18 @@ impl App {
             Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
                 self.ask_own(inspector::Ask::Quarantine { path });
             }
+            Cmd::Uninstall(path) => {
+                // The demo has no package database to ask.
+                let package = if self.demo {
+                    Ok(path.rsplit('/').next().unwrap_or("package").to_string())
+                } else {
+                    crate::uninstall::owner(&path)
+                };
+                match package {
+                    Ok(package) => self.ask_own(inspector::Ask::Uninstall { package }),
+                    Err(why) => self.tell(why, Tone::Plain, None),
+                }
+            }
             Cmd::Copy(text) => self.copy(&text),
             Cmd::Show(t) => {
                 self.picked_at.set(now_us());
@@ -1678,6 +1680,14 @@ impl App {
             Cmd::ToggleQuarantine => {
                 self.quarantine_open.set(!self.quarantine_open.get());
                 self.render();
+            }
+            Cmd::OpenQuarantine => {
+                self.quarantine_open.set(true);
+                self.open_overview();
+            }
+            Cmd::OpenFolders => {
+                self.folders_open.set(true);
+                self.open_overview();
             }
             Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),
             Cmd::Restore(id) => self.restore(id),
@@ -1783,8 +1793,15 @@ impl App {
             let held = |id: &str| m.quarantine.iter().find(|q| q.id == id).cloned();
             let gone = || "That file is no longer in the quarantine.".to_string();
             match &act {
-                inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(path)),
+                inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(
+                    path,
+                    m.processes
+                        .programs
+                        .iter()
+                        .any(|p| p.path() == Some(path.as_str())),
+                )),
                 inspector::Ask::Quit => Ok(inspector::quit_confirm()),
+                inspector::Ask::Uninstall { package } => Ok(inspector::uninstall_confirm(package)),
                 inspector::Ask::Restore { id } => {
                     held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
                 }
@@ -1843,6 +1860,26 @@ impl App {
             }
             inspector::Ask::Restore { id } => {
                 self.restore(id);
+                return;
+            }
+            inspector::Ask::Uninstall { package } => {
+                let name = package.clone();
+                self.act_then(
+                    Action::Uninstall { package },
+                    Some(Box::new(move |app: &App, r| {
+                        app.asked.replace(None);
+                        match r {
+                            Ok(_) => app.tell(
+                                format!(
+                                    "A terminal is open with the command that removes {name}. It shows what goes and asks before it does."
+                                ),
+                                Tone::Plain,
+                                None,
+                            ),
+                            Err(e) => app.tell(e, Tone::Warn, None),
+                        }
+                    })),
+                );
                 return;
             }
             inspector::Ask::Delete { id } => {
@@ -2215,9 +2252,12 @@ impl App {
         let w = self.w.borrow();
         let w = w.as_ref()?;
         Some(match t {
-            Target::Place(_) | Target::Address(_) => w.canvases[0].clone(),
-            Target::Folder(_) => w.canvases[1].clone(),
-            _ => w.canvases[2].clone(),
+            Target::Place(_)
+            | Target::Address(_)
+            | Target::Folder(_)
+            | Target::Process(_)
+            | Target::Programs => w.canvases[0].clone(),
+            _ => w.canvases[1].clone(),
         })
     }
 
@@ -2363,14 +2403,11 @@ impl App {
             w.scan_skipped.set_label(&skipped);
         }
 
-        w.net_summary.set_label(&text::net_summary(&m));
-        w.files_summary.set_label(&text::files_summary(&m));
         w.time_summary.set_label(&text::time_summary(&m));
-        for l in [&w.net_summary, &w.files_summary, &w.time_summary] {
-            l.set_tooltip_text(Some(&l.label()));
-        }
+        w.time_summary
+            .set_tooltip_text(Some(&w.time_summary.label()));
 
-        // Places that cannot be put on the map are listed under the globe;
+        // Places that cannot be put on the map are listed under the stage;
         // rebuilt only when they or the selection changed.
         let unplaced: Vec<_> = m.places.iter().filter(|p| p.at.is_none()).collect();
         let map_offer = inspector::map_offer(&m);
@@ -2683,18 +2720,6 @@ impl App {
         }
         w.row.set_vexpand(!stacked);
         w.time_panel.set_vexpand(stacked);
-        let narrow = matches!(mode, Mode::Narrow | Mode::Tiny);
-        w.row.set_orientation(if narrow {
-            gtk::Orientation::Vertical
-        } else {
-            gtk::Orientation::Horizontal
-        });
-        w.row.set_homogeneous(!narrow);
-        w.files_panel
-            .remove_css_class(if narrow { "rule-left" } else { "rule-top" });
-        w.files_panel
-            .add_css_class(if narrow { "rule-top" } else { "rule-left" });
-        let _ = &w.time_panel;
     }
 }
 
@@ -2904,8 +2929,6 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         unscanned: RefCell::new(Default::default()),
         ticking: Cell::new(false),
         anim_until: Cell::new(0),
-        face: RefCell::new(None),
-        globe_home: Cell::new(false),
         triage: RefCell::new(None),
         queue: RefCell::new(Default::default()),
         busy: Cell::new(false),
@@ -3071,16 +3094,11 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     tools.append(&gear);
     top.append(&tools);
 
-    // The three drawings.
-    let globe = Canvas::new(
+    // The two drawings: the stage and the timeline under it.
+    let stage = Canvas::new(
         &app,
-        Rc::new(globe::Globe::default()),
-        "A globe showing where this machine's connections go",
-    );
-    let disc = Canvas::new(
-        &app,
-        Rc::new(disc::Disc::default()),
-        "A disc of the scanned folders: each slice is a folder, sized by how many files it holds",
+        Rc::new(strata::Strata::default()),
+        "Three sheets, one above the other: the scanned folders, the running programs and a map of where this computer's connections go, with a thread from each program file to its program and on to the places it talks to",
     );
     let tl = Canvas::new(
         &app,
@@ -3088,46 +3106,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         "A timeline of the last 24 hours: connections, open ports, scans and signature updates",
     );
 
-    let net_panel = panel(&[]);
-    net_panel.set_hexpand(true);
-    let (h, net_summary) = panel_header("Network");
-    net_panel.append(&h);
-    net_panel.append(&globe);
-    let unplaced = gtk::FlowBox::new();
-    unplaced.set_selection_mode(gtk::SelectionMode::None);
-    unplaced.set_column_spacing(8);
-    unplaced.set_row_spacing(8);
-    unplaced.set_max_children_per_line(12);
-    unplaced.set_homogeneous(false);
-    net_panel.append(&unplaced);
-    // DB-IP's CC BY 4.0 licence asks for this credit wherever places are
-    // shown; a click opens their site in the browser.
-    let credit = label("", &["foil-muted", "foil-small"]);
-    credit.set_markup("Locations: <a href=\"https://db-ip.com\">DB-IP.com</a>");
-    credit.set_tooltip_text(Some("Opens db-ip.com in your browser"));
-    credit.set_xalign(1.0);
-    credit.set_halign(gtk::Align::End);
-    credit.set_margin_top(6);
-    credit.set_visible(false);
-    net_panel.append(&credit);
-
-    let files_panel = panel(&["rule-left"]);
-    files_panel.set_hexpand(true);
-    let (h, files_summary) = panel_header("Files");
-    let add = inspector::button("+ Add folder", Some("f"));
-    add.add_css_class("quiet");
-    add.set_cursor_from_name(Some("pointer"));
-    add.set_tooltip_text(Some(
-        "Choose another folder for Foil to scan (f). You can also drop a folder on the disc.",
-    ));
-    let weak = Rc::downgrade(&app);
-    add.connect_clicked(move |_| {
-        if let Some(app) = weak.upgrade() {
-            app.pick_folder();
-        }
-    });
-    h.insert_child_after(&add, h.first_child().as_ref());
-    files_panel.append(&h);
+    let row = panel(&[]);
+    row.set_hexpand(true);
     // A folder dropped from a file manager is added to the scan list.
     let drop = gtk::DropTarget::new(
         gtk::gdk::FileList::static_type(),
@@ -3147,8 +3127,16 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         }
         any
     });
-    disc.add_controller(drop);
-    files_panel.append(&disc);
+    stage.add_controller(drop);
+    row.append(&stage);
+    // Places that cannot be put on the map, under the stage.
+    let unplaced = gtk::FlowBox::new();
+    unplaced.set_selection_mode(gtk::SelectionMode::None);
+    unplaced.set_column_spacing(8);
+    unplaced.set_row_spacing(8);
+    unplaced.set_max_children_per_line(12);
+    unplaced.set_homogeneous(false);
+    row.append(&unplaced);
     // Where the scan is, on one line that never grows: long paths lose
     // their middle. Empty (but there) when no scan runs.
     let where_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -3171,12 +3159,14 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_skipped.set_visible(false);
     where_row.append(&scan_skipped);
     where_row.append(&scan_slow);
-    files_panel.append(&where_row);
-
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    row.set_homogeneous(true);
-    row.append(&net_panel);
-    row.append(&files_panel);
+    // DB-IP's CC BY 4.0 licence asks for this credit wherever places are
+    // shown; a click opens their site in the browser.
+    let credit = label("", &["foil-muted", "foil-small"]);
+    credit.set_markup("Locations: <a href=\"https://db-ip.com\">DB-IP.com</a>");
+    credit.set_tooltip_text(Some("Opens db-ip.com in your browser"));
+    credit.set_visible(false);
+    where_row.append(&credit);
+    row.append(&where_row);
 
     let time_panel = panel(&["rule-top"]);
     time_panel.set_vexpand(true);
@@ -3194,7 +3184,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let list = inspector::Inspector::new(&app);
     list.set_flow();
     // The programs' colours, once, at the end of the overview: click one to
-    // follow it on the globe and the timeline.
+    // follow it on the stage and the timeline.
     let legend = gtk::FlowBox::new();
     legend.set_selection_mode(gtk::SelectionMode::None);
     legend.set_column_spacing(4);
@@ -3210,7 +3200,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let legend_title = label("Programs", &["foil-muted", "foil-small"]);
     legend_title.set_wrap(true);
     legend_title.set_tooltip_text(Some(
-        "Each program's colour on the globe and the timeline. Click one to follow it.",
+        "Each program's colour on the stage and the timeline. Click one to follow it.",
     ));
     legend_box.append(&legend_title);
     legend_box.append(&legend);
@@ -3298,15 +3288,13 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         drawer,
         drawer_box,
         list,
-        net_summary,
         legend,
         legend_key: RefCell::new(String::new()),
-        files_summary,
         time_summary,
         unplaced,
         unplaced_key: RefCell::new(String::new()),
         credit,
-        canvases: vec![globe, disc, tl],
+        canvases: vec![stage, tl],
         inspector,
         scroll: scroll.clone(),
         keys,
@@ -3317,7 +3305,6 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         gear: gear.clone(),
         main,
         row,
-        files_panel,
         time_panel,
         mode: Cell::new(None),
         top_bar,
@@ -3700,7 +3687,10 @@ enum KeyCmd {
     No,
     Copy,
     Menu,
-    Home,
+    Pause,
+    Network,
+    Programs,
+    Files,
     AddFolder,
     PutBack,
     Delete,
@@ -3846,10 +3836,28 @@ const KEYS: &[Binding] = {
             what: "more for the thing with the focus ring: copy, block, stop…",
         },
         Binding {
-            cmd: KeyCmd::Home,
-            keys: &[(K::_0, false), (K::KP_0, false)],
-            shown: "0",
-            what: "globe back to its home view",
+            cmd: KeyCmd::Pause,
+            keys: &[(K::z, false), (K::Z, false)],
+            shown: "z",
+            what: "pause the program shown, or let it run again",
+        },
+        Binding {
+            cmd: KeyCmd::Network,
+            keys: &[(K::_1, false), (K::KP_1, false)],
+            shown: "1",
+            what: "the network sheet as a list: every place",
+        },
+        Binding {
+            cmd: KeyCmd::Programs,
+            keys: &[(K::_2, false), (K::KP_2, false)],
+            shown: "2",
+            what: "the programs sheet as a list: every running program",
+        },
+        Binding {
+            cmd: KeyCmd::Files,
+            keys: &[(K::_3, false), (K::KP_3, false)],
+            shown: "3",
+            what: "the files sheet as a list: every folder",
         },
         Binding {
             cmd: KeyCmd::AddFolder,
@@ -3944,7 +3952,7 @@ fn keys_panel() -> gtk::Box {
     scroll.set_child(Some(&grid));
     b.append(&scroll);
     let hint = label(
-        "Click a place on the globe, a slice of the disc or a moment on the timeline to see it in the side panel. Right-click one for more.",
+        "Click a place, a program, a folder or a moment on the timeline to see it in the side panel. Right-click one for more.",
         &["foil-muted", "foil-small"],
     );
     hint.set_wrap(true);
@@ -4107,10 +4115,12 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
                 }
             }
             KeyCmd::AddFolder => app.pick_folder(),
-            KeyCmd::Home => {
-                app.globe_home.set(true);
-                app.kick();
+            KeyCmd::Pause => {
+                app.key_action("z");
             }
+            KeyCmd::Network => app.run(Cmd::OpenPlaces),
+            KeyCmd::Programs => app.pick(Target::Programs),
+            KeyCmd::Files => app.run(Cmd::OpenFolders),
             KeyCmd::Copy => {
                 if selecting(&win) {
                     return glib::Propagation::Proceed;

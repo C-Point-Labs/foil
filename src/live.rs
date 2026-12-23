@@ -309,7 +309,21 @@ impl Live {
                 crate::procs::set_expected(&identity, expected).map(|()| None)
             }
             // Its id, so the window can offer to put it back.
+            Action::Uninstall { package } => crate::uninstall::open(&package).map(|()| None),
+            // A finding of the last scan, or (from a running program's page)
+            // a program file of the user's own.
             Action::Quarantine { path } => scan::quarantine_finding(&path)
+                .or_else(|e| {
+                    scan::quarantine_own(&path).map_err(|own| {
+                        if e.to_string().contains("not a finding")
+                            || e.to_string().contains("no scan result")
+                        {
+                            own
+                        } else {
+                            e
+                        }
+                    })
+                })
                 .map(|e| {
                     crate::activity::record(crate::activity::What::Quarantined {
                         path: path.clone(),

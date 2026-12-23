@@ -5,7 +5,7 @@
 //! so it is one item, and one decision applies to every key in it.
 
 use super::Target;
-use super::disc::open_threats;
+use super::strata::open_threats;
 use crate::model::Model;
 use crate::status::{Check, Kind, Level, in_sentence};
 
@@ -128,7 +128,7 @@ pub enum Item {
     Threat {
         path: String,
         signature: String,
-        /// The deepest folder holding it: what the disc highlights.
+        /// The deepest folder holding it: what the files sheet highlights.
         folder: String,
         /// Its top-level folder's label, "~/Downloads".
         top: String,

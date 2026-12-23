@@ -467,7 +467,7 @@ impl Prefs {
         };
         body.append(&setting(
             "Motion",
-            "Transitions and the turning globe. System follows your desktop's animation setting.",
+            "Transitions and the sheets sliding apart. System follows your desktop's animation setting.",
             &motion.root,
             true,
         ));
@@ -496,7 +496,7 @@ impl Prefs {
         }
         body.append(&setting(
             "Count local connections",
-            "Also count connections inside this machine and your home network. They are counted, never placed on the globe.",
+            "Also count connections inside this machine and your home network. They are counted, never placed on the map.",
             &show_local,
             true,
         ));

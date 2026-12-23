@@ -223,6 +223,9 @@ pub struct Program {
     pub expected: bool,
     /// `None` without any sign.
     pub standing: Option<Standing>,
+    /// Held still (by Foil's Pause, or by a `kill -STOP`): it keeps its
+    /// memory and its connections, and uses no processor until resumed.
+    pub paused: bool,
 }
 
 impl Program {
@@ -346,6 +349,8 @@ pub struct Raw {
     pub memory_kb: u64,
     /// Started, in clock ticks after boot.
     pub start_ticks: u64,
+    /// Stopped by a signal (state T in `/proc/<pid>/stat`).
+    pub stopped: bool,
 }
 
 /// What the checks need beyond one process.
@@ -843,6 +848,7 @@ pub fn read(proc: &Path, pid: u32, own_ns: Option<&str>) -> Option<Raw> {
         cpu_ticks: utime + stime,
         memory_kb,
         start_ticks,
+        stopped: f.first() == Some(&"T"),
     })
 }
 
@@ -1043,6 +1049,7 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             remotes,
             signs,
             standing,
+            paused: r.stopped,
         });
     }
     programs.sort_by(|a, b| {
@@ -1087,8 +1094,9 @@ pub fn sample(now: u64) -> Vec<Program> {
         signs: Vec::new(),
         expected: false,
         standing: None,
+        paused: false,
     };
-    vec![
+    let mut v = vec![
         one(
             2211,
             "firefox",
@@ -1122,8 +1130,8 @@ pub fn sample(now: u64) -> Vec<Program> {
         one(
             1544,
             "syncthing",
-            "/usr/bin/syncthing",
-            &["/usr/bin/syncthing", "serve", "--no-browser"],
+            "/home/demo/.local/bin/syncthing",
+            &["/home/demo/.local/bin/syncthing", "serve", "--no-browser"],
             0.8,
             96,
             6,
@@ -1170,7 +1178,66 @@ pub fn sample(now: u64) -> Vec<Program> {
             6,
             "root",
         ),
-    ]
+    ];
+    // The rest of a desktop at work: a browser's many processes, the
+    // programs that talk, a few tools run from the user's own folder.
+    let crowd: &[(&str, &str, u32, usize, f32, u64)] = &[
+        ("firefox", "/usr/lib/firefox/firefox", 2400, 11, 4.0, 180),
+        ("node", "/usr/bin/node", 40211, 4, 9.0, 140),
+        (
+            "transmission",
+            "/usr/bin/transmission-gtk",
+            3302,
+            1,
+            3.2,
+            88,
+        ),
+        ("ssh", "/usr/bin/ssh", 51022, 1, 0.6, 9),
+        ("postgres", "/usr/bin/postgres", 900, 6, 0.7, 40),
+        (
+            "rust-analyzer",
+            "/home/demo/.local/bin/rust-analyzer",
+            7700,
+            2,
+            31.0,
+            900,
+        ),
+        ("deno", "/home/demo/.local/bin/deno", 7810, 3, 5.5, 120),
+        ("alacritty", "/usr/bin/alacritty", 5100, 3, 1.1, 60),
+        ("pipewire", "/usr/bin/pipewire", 1320, 2, 0.9, 18),
+        ("wireplumber", "/usr/bin/wireplumber", 1330, 1, 0.2, 14),
+        ("clamd", "/usr/bin/clamd", 700, 1, 0.4, 1_100),
+        ("foil", "/usr/bin/foil", 6100, 2, 0.6, 70),
+        ("dbus-broker", "/usr/bin/dbus-broker", 640, 2, 0.1, 6),
+        (
+            "xdg-desktop-por",
+            "/usr/lib/xdg-desktop-portal",
+            1500,
+            3,
+            0.1,
+            22,
+        ),
+        ("mako", "/usr/bin/mako", 1420, 1, 0.0, 12),
+        ("hypridle", "/usr/bin/hypridle", 1430, 1, 0.0, 8),
+        ("bash", "/usr/bin/bash", 5200, 5, 0.0, 6),
+    ];
+    for &(name, exe, pid, n, cpu, mb) in crowd {
+        for k in 0..n {
+            // The first of a program does most of its work.
+            let share = if k == 0 { 1.0 } else { 0.9 / (k as f32 + 0.6) };
+            v.push(one(
+                pid + k as u32,
+                name,
+                exe,
+                &[name],
+                (cpu * share * 10.0).round() / 10.0,
+                (mb / (k as u64 + 1)).max(4),
+                4,
+                "demo",
+            ));
+        }
+    }
+    v
 }
 
 /// The libraries in `/etc/ld.so.preload`.
@@ -1775,6 +1842,7 @@ mod tests {
             memory_kb: 0,
             cpu: 0.0,
             standing: Some(Standing::Suspicious),
+            paused: false,
         };
         assert!(s.counts());
         assert_eq!(s.identity(), "exe:/tmp/x");

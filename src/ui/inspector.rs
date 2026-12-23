@@ -3,8 +3,8 @@
 
 use super::answer;
 use super::attention::{self, Item, PORT_CHOICES, Triage};
-use super::disc::has_threat;
 use super::glyph::{self, Glyph};
+use super::strata::has_threat;
 use super::text::{ago, clock, long, plural, short, thousands, took, total_files};
 use super::{App, Target};
 use crate::firewall::software::Job as Software;
@@ -82,14 +82,21 @@ pub enum Cmd {
     /// Open or close the overview's "Places (n)" list.
     TogglePlaces,
     /// The overview with its "Places (n)" list open: every place, also
-    /// those the globe has no room to name.
+    /// those the map has no room to name.
     OpenPlaces,
     /// Show what quarantining this file does, then ask.
     Quarantine(String),
+    /// Find the package this program file came from, show what removing
+    /// it does, then ask.
+    Uninstall(String),
     /// Show the file in the file manager, selected in its folder.
     Reveal(String),
     /// Open or close the overview's "Quarantine (n)" list.
     ToggleQuarantine,
+    /// The overview with its "Quarantine (n)" list open.
+    OpenQuarantine,
+    /// The overview with its "Folders (n)" list open.
+    OpenFolders,
     /// Show what putting this quarantined file back does, then ask.
     PutBack(String),
     /// Put this quarantined file back now (the Undo of quarantining it).
@@ -118,6 +125,8 @@ pub enum Ask {
     Delete { id: String },
     /// Delete every quarantined file for good.
     DeleteAll,
+    /// Remove this package, in a terminal, with the package manager.
+    Uninstall { package: String },
 }
 
 /// Where quarantined files go, as the data layer puts them (`scan`).
@@ -128,8 +137,25 @@ pub fn quarantine_dir() -> String {
     }
 }
 
+/// What uninstalling `package` does: Foil only opens the terminal.
+pub fn uninstall_confirm(package: &str) -> Confirm {
+    Confirm {
+        question: format!("Uninstall {package}?"),
+        consequences: vec![
+            format!("Foil opens a terminal with the package manager's own command to remove {package}, together with what only it needed."),
+            "The package manager lists there what it would remove and asks before it does. Your password is asked in that terminal, not by Foil.".into(),
+            "Your own files and settings stay. A program running from it keeps running until you stop it or it closes.".into(),
+            "Foil cannot undo this; installing the package again brings it back.".into(),
+        ],
+        commands: vec![crate::uninstall::command(package).join(" ")],
+        confirm: "Open the terminal".into(),
+        password: false,
+        irreversible: true,
+    }
+}
+
 /// What quarantining `path` does, in the confirmation's words.
-pub fn quarantine_confirm(path: &str) -> Confirm {
+pub fn quarantine_confirm(path: &str, running: bool) -> Confirm {
     let name = file_name(path);
     let folder = path
         .rsplit_once('/')
@@ -144,7 +170,12 @@ pub fn quarantine_confirm(path: &str) -> Confirm {
                 quarantine_dir()
             ),
             "Nothing is deleted: the file can be put back from that folder.".into(),
-        ],
+        ]
+        .into_iter()
+        .chain(running.then(|| {
+            "The program running from it now keeps running until you stop it; it cannot be started again while its file is in quarantine.".to_string()
+        }))
+        .collect(),
         commands: Vec::new(),
         confirm: "Move to quarantine".into(),
         password: false,
@@ -172,13 +203,19 @@ pub fn restore_confirm(q: &Quarantined) -> Result<Confirm, String> {
     } else {
         format!("The scanner flagged it as {}", q.signature)
     };
+    let after = if q.signature == crate::quarantine::BY_HAND {
+        "No scan flagged it: you moved it here yourself. It can run again once it is back."
+            .to_string()
+    } else {
+        format!(
+            "{flagged}. Foil shows it as a threat again, and every scan flags it again, until you delete it or put it in quarantine again."
+        )
+    };
     Ok(Confirm {
         question: format!("Put {name} back?"),
         consequences: vec![
             format!("Foil moves it back to {folder}, with the permissions it had."),
-            format!(
-                "{flagged}. Foil shows it as a threat again, and every scan flags it again, until you delete it or put it in quarantine again."
-            ),
+            after,
         ],
         commands: Vec::new(),
         confirm: "Put it back".into(),
@@ -826,7 +863,9 @@ fn quarantine_page(m: &Model, id: &str) -> Option<Detail> {
         format!("{} · {}", ago(age), date(q.time)),
         date(q.time),
     ));
-    if !q.signature.is_empty() {
+    if q.signature == crate::quarantine::BY_HAND {
+        facts.push(fact("Why", "You moved it here from its program's page"));
+    } else if !q.signature.is_empty() {
         facts.push(copyable("Signature", q.signature.clone()));
     }
     facts.push(copyable_as(
@@ -856,7 +895,9 @@ fn quarantine_page(m: &Model, id: &str) -> Option<Detail> {
         tone: Tone::Muted,
         title: name,
         text: match q.signature.as_str() {
-            "" => "Foil moved this file here, where it cannot run.".into(),
+            "" | crate::quarantine::BY_HAND => {
+                "Foil moved this file here, where it cannot run.".into()
+            }
             sig => format!(
                 "Foil moved this file here, where it cannot run, because the scanner flagged it as {sig}."
             ),
@@ -1113,7 +1154,7 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
             "The firewall's settings can only be read by the administrator, so Foil cannot tell what gets in. It looks again by itself."
         }
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
-            "Foil places connections on the globe with DB-IP's free city database (IP to City Lite). It is downloaded once a month as you, into Foil's own folder; no password is needed. This is optional: the verdict does not depend on it."
+            "Foil places connections on the map with DB-IP's free city database (IP to City Lite). It is downloaded once a month as you, into Foil's own folder; no password is needed. This is optional: the verdict does not depend on it."
         }
         Kind::Watch => {
             "While this window is closed, Foil keeps watch as you: it checks files a moment after they arrive or change in the folders on your list, checks a game when Steam has installed or updated it, scans the folder list once a day, and keeps the 24-hour record of your connections going. A threat is told on your desktop at once. It never asks for your password, and you switch it off in Settings."
@@ -1475,9 +1516,32 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
         Vec::new()
     };
     let mut actions = Vec::new();
+    if s.paused {
+        facts.insert(
+            2,
+            fact("State", "Paused: it stands still until you resume it"),
+        );
+    }
     // Foil may stop only the user's own programs: those whose program file
     // it may read.
     if s.exe.is_some() {
+        // Holding it still is the careful first step: nothing is lost, and
+        // it can run on afterwards.
+        let (name, pid, start) = (s.name.clone(), s.pid, s.start_ticks);
+        actions.push(Act {
+            label: if s.paused {
+                format!("Resume {}…", s.name)
+            } else {
+                format!("Pause {}…", s.name)
+            },
+            key: "z",
+            tone: Tone::Plain,
+            cmd: Cmd::Ask(if s.paused {
+                Act_::ResumeProcess { name, pid, start }
+            } else {
+                Act_::PauseProcess { name, pid, start }
+            }),
+        });
         actions.push(Act {
             label: format!("Stop {}…", s.name),
             key: "s",
@@ -1504,6 +1568,23 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
             tone: Tone::Plain,
             cmd: Cmd::Reveal(path.to_string()),
         });
+        // A program file of the user's own can go where it cannot run. What
+        // the system installed is the package manager's to remove.
+        if super::text::home_short(path).starts_with("~/") {
+            actions.push(Act {
+                label: "Quarantine its program file…".into(),
+                key: "",
+                tone: Tone::Plain,
+                cmd: Cmd::Quarantine(path.to_string()),
+            });
+        } else if m.processes.packages {
+            actions.push(Act {
+                label: "Uninstall…".into(),
+                key: "",
+                tone: Tone::Plain,
+                cmd: Cmd::Uninstall(path.to_string()),
+            });
+        }
     }
     if s.standing.is_some() || s.expected {
         actions.push(Act {
@@ -1788,7 +1869,7 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
     let step = Some(format!("{} of {n}", t.at + 1));
     match t.current() {
         Some(i @ Item::Threat { path, top, .. }) => {
-            let threat = super::disc::open_threats(m)
+            let threat = super::strata::open_threats(m)
                 .into_iter()
                 .find(|x| x.path == *path)
                 .cloned();
@@ -3869,7 +3950,7 @@ impl Inspector {
         // otherwise it is in the ? overlay.
         if o.rows.is_empty() {
             page.append(&para(
-                "Click a place on the globe, a slice of the disc or a moment on the timeline. Press ? for keys.",
+                "Click a place, a program, a folder or a moment on the timeline. Press ? for keys.",
                 &["foil-muted", "foil-small"],
             ));
         }
@@ -4524,7 +4605,7 @@ mod tests {
         let path = "/home/demo/Downloads/installers/invoice.pdf.exe";
         let asked = Asked {
             act: Ask::Quarantine { path: path.into() },
-            confirm: Ok(quarantine_confirm(path)),
+            confirm: Ok(quarantine_confirm(path, false)),
             busy: false,
         };
         let d = confirmation(&asked);

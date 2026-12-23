@@ -51,6 +51,20 @@ pub enum Act {
         /// Clock ticks after boot, from `/proc/<pid>/stat`.
         start: u64,
     },
+    /// Hold one of the user's own processes still: it keeps its memory and
+    /// its connections and uses no processor until resumed. Checked like
+    /// `StopProcess`.
+    PauseProcess {
+        name: String,
+        pid: u32,
+        start: u64,
+    },
+    /// Let a paused process run again.
+    ResumeProcess {
+        name: String,
+        pid: u32,
+        start: u64,
+    },
 }
 
 /// What the confirmation shows before an action runs.
@@ -109,6 +123,8 @@ pub fn sample(act: &Act) -> Confirm {
             None,
             Act::StopProgram { name } | Act::Stop { name, .. } | Act::StopProcess { name, .. },
         ) => stop_words(name, 1),
+        (None, Act::PauseProcess { name, .. }) => pause_words(name),
+        (None, Act::ResumeProcess { name, .. }) => resume_words(name),
         (None, _) => Confirm::default(),
     }
 }
@@ -149,7 +165,11 @@ fn request(act: &Act) -> Option<Request> {
         Act::UnblockAll => Request::RemoveAll,
         Act::FirewallOn => Request::FirewallOn,
         Act::Software(job) => Request::Software(*job),
-        Act::StopProgram { .. } | Act::Stop { .. } | Act::StopProcess { .. } => return None,
+        Act::StopProgram { .. }
+        | Act::Stop { .. }
+        | Act::StopProcess { .. }
+        | Act::PauseProcess { .. }
+        | Act::ResumeProcess { .. } => return None,
     })
 }
 
@@ -180,6 +200,14 @@ pub fn confirm(act: &Act) -> Result<Confirm, String> {
             if let Act::StopProcess { name, pid, start } = act {
                 exactly(Path::new("/proc"), name, *pid, *start)?;
                 return Ok(stop_words(name, 1));
+            }
+            if let Act::PauseProcess { name, pid, start } = act {
+                exactly(Path::new("/proc"), name, *pid, *start)?;
+                return Ok(pause_words(name));
+            }
+            if let Act::ResumeProcess { name, pid, start } = act {
+                exactly(Path::new("/proc"), name, *pid, *start)?;
+                return Ok(resume_words(name));
             }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
             let procs = running(Path::new("/proc"), name, pids, &holders(name))?;
@@ -242,6 +270,14 @@ pub fn perform(act: &Act) -> Result<Option<String>, String> {
                 return report(name, &signal(proc, &[p], std::time::Duration::from_secs(3)))
                     .map(|()| None);
             }
+            if let Act::PauseProcess { name, pid, start }
+            | Act::ResumeProcess { name, pid, start } = act
+            {
+                let proc = Path::new("/proc");
+                let p = exactly(proc, name, *pid, *start)?;
+                let pause = matches!(act, Act::PauseProcess { .. });
+                return hold(proc, name, p, pause).map(|()| None);
+            }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
             stop(name, pids).map(|()| None)
         }
@@ -262,6 +298,8 @@ pub fn done(act: &Act) -> String {
         Act::StopProgram { name } | Act::Stop { name, .. } | Act::StopProcess { name, .. } => {
             format!("Stopped {name}.")
         }
+        Act::PauseProcess { name, .. } => format!("Paused {name}."),
+        Act::ResumeProcess { name, .. } => format!("{name} runs again."),
     }
 }
 
@@ -269,6 +307,11 @@ pub fn done(act: &Act) -> String {
 pub fn undo(act: &Act) -> Option<Act> {
     match act {
         Act::Block { targets, .. } => Some(Act::Unblock(targets.clone())),
+        Act::PauseProcess { name, pid, start } => Some(Act::ResumeProcess {
+            name: name.clone(),
+            pid: *pid,
+            start: *start,
+        }),
         _ => None,
     }
 }
@@ -377,7 +420,11 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
             // Waiting for the scanner runs nothing, but is a step.
             c.password = !preview.steps.is_empty();
         }
-        Act::StopProgram { .. } | Act::Stop { .. } | Act::StopProcess { .. } => {}
+        Act::StopProgram { .. }
+        | Act::Stop { .. }
+        | Act::StopProcess { .. }
+        | Act::PauseProcess { .. }
+        | Act::ResumeProcess { .. } => {}
     }
     c.consequences.extend(preview.notes.iter().cloned());
     if preview.set_up && c.password {
@@ -450,6 +497,68 @@ fn stop_words(name: &str, copies: usize) -> Confirm {
         confirm: format!("Stop {name}"),
         password: false,
         irreversible: true,
+    }
+}
+
+fn pause_words(name: &str) -> Confirm {
+    Confirm {
+        question: format!("Pause {name}?"),
+        consequences: vec![
+            format!("{name} stands still: it uses no processor, and sends and answers nothing."),
+            "It keeps its memory, its open files and its connections, and nothing in it is lost. Its window stops responding until you resume it.".into(),
+            "Resume lets it run on from where it was. A restart of the computer ends it like any other program.".into(),
+        ],
+        commands: Vec::new(),
+        confirm: format!("Pause {name}"),
+        password: false,
+        irreversible: false,
+    }
+}
+
+fn resume_words(name: &str) -> Confirm {
+    Confirm {
+        question: format!("Resume {name}?"),
+        consequences: vec![format!(
+            "{name} runs on from where it was paused, with its connections."
+        )],
+        commands: Vec::new(),
+        confirm: format!("Resume {name}"),
+        password: false,
+        irreversible: false,
+    }
+}
+
+/// Hold a process still (SIGSTOP) or let it run again (SIGCONT), and check
+/// that it took.
+fn hold(proc: &Path, name: &str, p: Proc, pause: bool) -> Result<(), String> {
+    let sent = Command::new("/usr/bin/kill")
+        .arg(if pause { "-STOP" } else { "-CONT" })
+        .arg("--")
+        .arg(p.pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let verb = if pause { "pause" } else { "resume" };
+    if !sent {
+        return Err(format!("Could not {verb} {name} (process {}).", p.pid));
+    }
+    // The kernel changes its state at once; give it a moment all the same.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match stat(proc, p.pid) {
+            Some((_, state, start)) if start == p.start => {
+                if (state == 'T') == pause {
+                    return Ok(());
+                }
+            }
+            _ => return Err(format!("{name} is not running any more.")),
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!("{name} (process {}) did not {verb}.", p.pid));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -730,6 +839,56 @@ mod tests {
 
     fn ip(s: &str) -> Target {
         Target::address(s).unwrap()
+    }
+
+    #[test]
+    fn a_pause_can_be_taken_back_and_a_stop_cannot() {
+        let pause = Act::PauseProcess {
+            name: "tool".into(),
+            pid: 4242,
+            start: 9,
+        };
+        let c = sample(&pause);
+        assert_eq!(c.question, "Pause tool?");
+        assert!(!c.irreversible && !c.password);
+        assert!(
+            c.consequences
+                .iter()
+                .any(|s| s.contains("nothing in it is lost"))
+        );
+        assert_eq!(
+            undo(&pause),
+            Some(Act::ResumeProcess {
+                name: "tool".into(),
+                pid: 4242,
+                start: 9,
+            })
+        );
+        assert_eq!(done(&pause), "Paused tool.");
+        let stop = Act::StopProcess {
+            name: "tool".into(),
+            pid: 4242,
+            start: 9,
+        };
+        assert!(sample(&stop).irreversible);
+        assert_eq!(undo(&stop), None);
+    }
+
+    #[test]
+    fn a_process_of_ones_own_is_held_still_and_let_go() {
+        // A real child of the test: paused, seen as paused, resumed.
+        let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let proc = Path::new("/proc");
+        let (name, _, start) = stat(proc, child.id()).unwrap();
+        let p = exactly(proc, &name, child.id(), start).unwrap();
+        hold(proc, &name, p, true).unwrap();
+        assert_eq!(stat(proc, child.id()).unwrap().1, 'T');
+        hold(proc, &name, p, false).unwrap();
+        assert_ne!(stat(proc, child.id()).unwrap().1, 'T');
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Gone: there is nothing to hold any more.
+        assert!(hold(proc, &name, p, true).is_err());
     }
 
     #[test]

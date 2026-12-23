@@ -706,6 +706,7 @@ mod tests {
             signs: vec![Sign::Traced { by: "x".into() }],
             expected,
             standing: Some(standing),
+            paused: false,
         };
         let mut r = Report::default();
         assert!(programs_check(&r).is_none(), "never looked: no claim");

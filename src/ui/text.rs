@@ -73,25 +73,12 @@ pub fn total_files(m: &Model) -> u64 {
 
 pub fn net_summary(m: &Model) -> String {
     let mut parts = vec![plural(m.connections, "connection", "connections")];
-    // Counted only when the setting is on; never placed on the globe.
+    // Counted only when the setting is on; never placed on the map.
     if let Some(n) = m.local_connections {
         parts.push(format!("{n} local"));
     }
     parts.push(plural(m.places.len(), "place", "places"));
     parts.join(" · ")
-}
-
-/// Files per tick on the disc's outer ring: about 20, rounded to a nice
-/// number so the ring never has more than about 600 ticks.
-pub fn files_per_tick(total: u64) -> u64 {
-    let raw = (total as f64 / 600.0).max(20.0);
-    let mag = 10f64.powf(raw.log10().floor());
-    let nice = [1.0, 2.0, 5.0, 10.0]
-        .iter()
-        .map(|k| k * mag)
-        .find(|v| *v >= raw)
-        .unwrap_or(10.0 * mag);
-    nice.max(20.0) as u64
 }
 
 /// Some folder's files are still being counted (in the background). A
@@ -103,8 +90,7 @@ pub fn counting(m: &Model) -> bool {
 
 pub fn files_summary(m: &Model) -> String {
     let total = total_files(m);
-    let tick = format!("1 tick ≈ {} files", thousands(files_per_tick(total)));
-    let threats = super::disc::open_threats(m).len();
+    let threats = super::strata::open_threats(m).len();
     let head = match &m.scan {
         ScanState::Running { fraction, .. } => {
             // The folder by its name, never a long file path.
@@ -140,7 +126,7 @@ pub fn files_summary(m: &Model) -> String {
         }
         return parts.join(" · ");
     }
-    format!("{head} · {tick}")
+    head
 }
 
 pub fn time_summary(m: &Model) -> String {
@@ -280,7 +266,7 @@ pub fn quote(s: &str) -> String {
 /// One line for the end of a scan: what it looked at and what it found.
 pub fn scan_summary(m: &Model) -> String {
     let files = thousands(total_files(m));
-    let head = match super::disc::open_threats(m).len() {
+    let head = match super::strata::open_threats(m).len() {
         0 => format!("Scan finished: {files} files, nothing found."),
         n => format!(
             "Scan finished: {} found in {files} files.",
@@ -460,7 +446,7 @@ mod tests {
             scan_where(&m),
             "~/Documents › projects/atlas/reports/2024-q3-final-draft (copy).pdf"
         );
-        assert!(files_summary(&m).starts_with("scanning ~/Documents · 34% · "));
+        assert_eq!(files_summary(&m), "scanning ~/Documents · 34%");
         // Idle: the button scans, and there is nowhere to name.
         let m = crate::model::demo();
         assert_eq!(scan_button(&m), "Scan now");
@@ -528,8 +514,6 @@ mod tests {
         assert_eq!(long(77 * 60), "77 minutes");
         assert_eq!(long(3600 * 2), "2 hours");
         assert_eq!(took(89_100), "89 s");
-        assert_eq!(files_per_tick(11_641), 20);
-        assert_eq!(files_per_tick(100_000), 200);
     }
 
     #[test]
@@ -541,9 +525,6 @@ mod tests {
         assert_eq!(net_summary(&l), "63 connections · 4 local · 7 places");
         l.timeline.recording = false;
         assert!(time_summary(&l).starts_with("History is off · "));
-        assert_eq!(
-            files_summary(&m),
-            "11,641 files · clean · 1 tick ≈ 20 files"
-        );
+        assert_eq!(files_summary(&m), "11,641 files · clean");
     }
 }

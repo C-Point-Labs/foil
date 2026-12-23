@@ -136,9 +136,9 @@ mod tests {
     #[test]
     fn facts_drop_whole_from_the_end() {
         assert_eq!(
-            super::variants("22,067 files · clean · 1 tick ≈ 50 files"),
+            super::variants("22,067 files · clean · 3 scans"),
             [
-                "22,067 files · clean · 1 tick ≈ 50 files",
+                "22,067 files · clean · 3 scans",
                 "22,067 files · clean",
                 "22,067 files"
             ]

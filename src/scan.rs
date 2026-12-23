@@ -1707,6 +1707,38 @@ pub fn quarantine_finding_in(
     })
 }
 
+/// Quarantine a file no scan flagged, because its owner asks: the program
+/// file of a running program. Only the user's own regular files inside
+/// their home folder; never a link, never anything of the system's.
+pub fn quarantine_own(path: &str) -> std::io::Result<crate::quarantine::Entry> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    quarantine_own_in(&Quarantine::default(), home.as_deref(), Path::new(path))
+}
+
+pub fn quarantine_own_in(
+    q: &Quarantine,
+    home: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<crate::quarantine::Entry> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: &str| Err(std::io::Error::other(why.to_string()));
+    let Some(home) = home.filter(|h| h.is_absolute()) else {
+        return refuse("your home folder is not known");
+    };
+    if !path.starts_with(home) || path == home {
+        return refuse("it is not in your home folder, so it is not Foil's to move");
+    }
+    if q.holds(path) {
+        return refuse("it is in the quarantine already");
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    let me = std::fs::metadata(home)?.uid();
+    if !meta.is_file() || meta.uid() != me {
+        return refuse("it is not a file of your own");
+    }
+    q.add(path, crate::quarantine::BY_HAND, None)
+}
+
 /// Put a quarantined file back where it was, and show it in the saved
 /// report as a threat again when the last scan found it. Returns where it
 /// went. Refuses, in a sentence, when it cannot go back.
@@ -1760,6 +1792,30 @@ pub fn restore_quarantined_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_of_your_own_goes_to_quarantine_by_hand() {
+        let home = tempfile::tempdir().unwrap();
+        let q = Quarantine::at(home.path().join("q"));
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        // Outside the home folder, a folder, a link, no home at all: refused.
+        assert!(quarantine_own_in(&q, Some(home.path()), Path::new("/usr/bin/env")).is_err());
+        assert!(quarantine_own_in(&q, Some(home.path()), &bin).is_err());
+        let link = bin.join("link");
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        assert!(quarantine_own_in(&q, Some(home.path()), &link).is_err());
+        assert!(quarantine_own_in(&q, None, &tool).is_err());
+        assert!(tool.exists());
+        // The file itself: moved, recorded as moved by hand, and it comes back.
+        let e = quarantine_own_in(&q, Some(home.path()), &tool).unwrap();
+        assert!(!tool.exists());
+        assert_eq!(e.signature, crate::quarantine::BY_HAND);
+        assert_eq!(q.restore(&e.id).unwrap(), tool);
+        assert!(tool.exists());
+    }
 
     #[test]
     fn a_file_put_back_is_a_threat_again_in_the_saved_result() {

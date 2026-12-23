@@ -385,7 +385,7 @@ pub enum Topic<'a> {
     Socket {
         socket: &'a crate::net::Socket,
     },
-    /// A place on the globe: its label, remote addresses and local programs.
+    /// A place on the map: its label, remote addresses and local programs.
     Place {
         place: &'a crate::model::Place,
     },
@@ -3103,6 +3103,7 @@ mod tests {
             cpu: 97.0,
             expected: false,
             standing: Some(Standing::Suspicious),
+            paused: false,
         };
         let q = Question::new(&Topic::Process { suspect: &s }, "English");
         assert!(!q.json.contains("hunter2"));

@@ -226,6 +226,7 @@ fn suspicious_programs(m: &mut Model) {
             cpu: 96.0,
             expected: false,
             standing: Some(Standing::Suspicious),
+            paused: false,
         },
         Program {
             key: "3120@120044".into(),
@@ -246,6 +247,7 @@ fn suspicious_programs(m: &mut Model) {
             cpu: 0.2,
             expected: false,
             standing: Some(Standing::Unusual),
+            paused: false,
         },
     ];
     flagged.append(&mut m.processes.programs);
@@ -520,8 +522,22 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 }
             }
         }
+        // The terminal would open; the demo opens nothing.
+        Action::Uninstall { .. } => {}
         Action::Quarantine { path } => {
-            let Some(t) = set_quarantined(m, path, true) else {
+            // A finding, or the program file of a running program.
+            let own = m
+                .processes
+                .programs
+                .iter()
+                .any(|p| p.path() == Some(path.as_str()));
+            let Some(t) = set_quarantined(m, path, true).or(own.then(|| Threat {
+                path: path.clone(),
+                signature: crate::quarantine::BY_HAND.into(),
+                quarantined: true,
+                size: Some(4_200_000),
+                sha256: None,
+            })) else {
                 return Err(format!(
                     "Could not quarantine {path}: not a finding of the last scan"
                 ));
@@ -647,6 +663,14 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                     .processes
                     .programs
                     .retain(|s| !(s.pid == *pid && s.start_ticks == *start)),
+                Act::PauseProcess { pid, start, .. } | Act::ResumeProcess { pid, start, .. } => {
+                    let pause = matches!(act, Act::PauseProcess { .. });
+                    for s in &mut m.processes.programs {
+                        if s.pid == *pid && s.start_ticks == *start {
+                            s.paused = pause;
+                        }
+                    }
+                }
             }
         }
         // Started here, moved along by `run_setup`.
@@ -940,7 +964,7 @@ pub fn run_scan(weak: Weak<App>) {
         let f = (f + 0.012).min(1.0);
         if f >= 1.0 {
             let files = super::text::total_files(&m);
-            let threats = super::disc::open_threats(&m).len();
+            let threats = super::strata::open_threats(&m).len();
             m.scan = ScanState::Done {
                 age_secs: 0,
                 took_ms: 10_000,
@@ -973,18 +997,18 @@ mod tests {
     #[test]
     fn a_quarantined_demo_file_can_be_put_back_and_one_that_is_in_the_way_cannot() {
         let mut t = model("threat");
-        let path = super::super::disc::open_threats(&t)[0].path.clone();
+        let path = super::super::strata::open_threats(&t)[0].path.clone();
         let id = apply(&mut t, &Action::Quarantine { path: path.clone() })
             .unwrap()
             .unwrap();
         assert_eq!(t.quarantine[0].id, id);
         assert_eq!(t.quarantine[0].name(), "invoice.pdf.exe");
-        assert!(super::super::disc::open_threats(&t).is_empty());
+        assert!(super::super::strata::open_threats(&t).is_empty());
         assert_eq!(
             apply(&mut t, &Action::Restore { id: id.clone() }),
             Ok(Some(path))
         );
-        assert_eq!(super::super::disc::open_threats(&t).len(), 1);
+        assert_eq!(super::super::strata::open_threats(&t).len(), 1);
         let blocked = t.quarantine.iter().find(|q| q.blocked.is_some()).unwrap();
         let err = apply(
             &mut t.clone(),
@@ -1013,7 +1037,7 @@ mod tests {
             t.verdict.text,
             "Action needed: invoice.pdf.exe was flagged as a threat"
         );
-        let path = super::super::disc::open_threats(&t)[0].path.clone();
+        let path = super::super::strata::open_threats(&t)[0].path.clone();
         apply(&mut t, &Action::Quarantine { path }).unwrap();
         assert_eq!(t.verdict.level, Level::Warn);
         for p in t.open_ports.clone() {

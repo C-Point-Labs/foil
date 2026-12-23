@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 
 const INDEX: &str = "index.json";
 
+/// What a file is recorded as when no scan flagged it: its owner moved it
+/// here from a running program's page.
+pub const BY_HAND: &str = "moved by you";
+
 /// One quarantined file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {

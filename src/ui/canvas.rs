@@ -1,4 +1,4 @@
-//! A drawn view (globe, disc, timeline) as a GTK widget.
+//! A drawn view (the stage, the timeline) as a GTK widget.
 //!
 //! The widget asks its painter for a height for every width, draws it with
 //! cairo, and turns pointer motion and clicks into `Target`s using the hit
@@ -21,6 +21,9 @@ pub enum Shape {
     /// Centre, inner and outer radius, start and end angle in radians,
     /// clockwise from twelve o'clock.
     Sector(f64, f64, f64, f64, f64, f64),
+    /// Four corners in order, around a convex shape (a cell on a slanted
+    /// sheet).
+    Quad([(f64, f64); 4]),
 }
 
 impl Shape {
@@ -32,6 +35,15 @@ impl Shape {
                 let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
                 let a = (x - cx).atan2(-(y - cy)).rem_euclid(TAU);
                 d >= r0 && d <= r1 && a >= a0 && a <= a1
+            }
+            Shape::Quad(q) => {
+                // Inside when the point is on the same side of every edge.
+                let side = |i: usize| {
+                    let (a, b) = (q[i], q[(i + 1) % 4]);
+                    (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0)
+                };
+                let s: Vec<f64> = (0..4).map(side).collect();
+                s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
             }
         }
     }
@@ -379,6 +391,10 @@ impl Canvas {
                     let (r, a) = ((r0 + r1) / 2.0, (a0 + a1) / 2.0);
                     (cx + r * a.sin(), cy - r * a.cos())
                 }
+                Shape::Quad(q) => (
+                    q.iter().map(|p| p.0).sum::<f64>() / 4.0,
+                    q.iter().map(|p| p.1).sum::<f64>() / 4.0,
+                ),
             })
     }
 
@@ -469,32 +485,7 @@ pub mod pen {
         }
     }
 
-    /// Fit a layout's text into `max` px, cut as `how` says (see
-    /// `labels::shorten`); a hard cap at the end if even that is too wide.
-    pub fn fit(l: &pango::Layout, max: f64, how: crate::ui::labels::Cut) {
-        if size(l).0 <= max {
-            return;
-        }
-        let full = l.text().to_string();
-        let probe = l.copy();
-        let short = crate::ui::labels::shorten(&full, how, &|t: &str| {
-            probe.set_text(t);
-            size(&probe).0 <= max
-        });
-        l.set_text(&short);
-        cap(l, max);
-    }
-
     /// A 1 px accent outline, for keyboard focus.
-    /// A small square of a category colour, its top-left at (x, y).
-    pub fn swatch(cr: &cairo::Context, x: f64, y: f64, c: Rgb) {
-        set(cr, c);
-        cr.rectangle(x.round(), y.round(), SWATCH, SWATCH);
-        let _ = cr.fill();
-    }
-
-    pub const SWATCH: f64 = 6.0;
-
     pub fn focus_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, accent: Rgb) {
         set(cr, accent);
         cr.set_line_width(1.0);

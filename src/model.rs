@@ -21,7 +21,7 @@ pub struct Verdict {
     pub checks: Vec<crate::status::Check>,
 }
 
-/// A point on the globe, in degrees.
+/// A point on the map, in degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeoPoint {
     pub lat: f32,
@@ -35,7 +35,7 @@ pub struct Place {
     /// "Frankfurt, DE". "Unknown location" when the address cannot be placed.
     pub label: String,
     /// `None` when the address cannot be placed; such places are listed
-    /// beside the globe instead of drawn on it.
+    /// beside the map instead of drawn on it.
     pub at: Option<GeoPoint>,
     /// Remote addresses, most connections first.
     pub addresses: Vec<String>,
@@ -283,10 +283,10 @@ pub struct Model {
     /// When this model was read, in seconds since 1970: the timeline's "now",
     /// so a moment on it can be named by its time.
     pub now: u64,
-    /// The city database is installed, so places can go on the globe.
+    /// The city database is installed, so places can go on the map.
     pub geo_db: bool,
     /// Where this machine is, when known (from the system time zone, without
-    /// any network request). `None` centres the globe on the busiest place.
+    /// any network request). `None` puts this computer in the middle of the map.
     pub home: Option<GeoPoint>,
     pub places: Vec<Place>,
     /// Every program in `places` and on the timeline: most connections now
@@ -518,6 +518,11 @@ pub enum Action {
         identity: String,
         expected: bool,
     },
+    /// Open a terminal with the package manager's own command to remove
+    /// this package (`uninstall`).
+    Uninstall {
+        package: String,
+    },
     Quarantine {
         path: String,
     },
@@ -684,7 +689,7 @@ pub fn demo() -> Model {
         "firefox" => (Some(2817), Some("/usr/lib/firefox/firefox")),
         "node" => (Some(40211), Some("/usr/bin/node")),
         "transmission" => (Some(3302), Some("/usr/bin/transmission-gtk")),
-        "syncthing" => (Some(1544), Some("/usr/bin/syncthing")),
+        "syncthing" => (Some(1544), Some("/home/demo/.local/bin/syncthing")),
         "ssh" => (Some(51022), Some("/usr/bin/ssh")),
         _ => (None, None),
     };

@@ -119,7 +119,10 @@ Keys, read only, never written by Foil:
 | n | No, leave everything as it is |
 | Ctrl+C | Copy the address, path or port shown (the verdict on the overview) |
 | Menu, Shift+F10 | More for the thing with the focus ring: copy, block, stop… |
-| 0 | Globe back to its home view |
+| z | Pause the program shown, or let it run again |
+| 1 | The network sheet as a list: every place |
+| 2 | The programs sheet as a list: every running program |
+| 3 | The files sheet as a list: every folder |
 | f | Add a folder to scan |
 | /, Ctrl+F | Search places, addresses, ports, folders and files; Esc closes it |
 | p | Put a file in quarantine back where it was |
