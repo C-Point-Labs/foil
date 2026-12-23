@@ -817,6 +817,37 @@ impl Painter for Strata {
             }
             let (x0, x1) = (c0 as f64 * fw, c1 as f64 * fw);
             let q = g.corners(x0, 0.0, x1, D, z0);
+            // Where one folder ends and the next begins: a clear channel
+            // across the sheet with a line down it, and each folder its own
+            // length of the sheet's front edge, so they are told apart
+            // without pointing at them.
+            if i > 0 {
+                let (a, b) = (g.p(x0, 0.0, z0), g.p(x0, D, z0));
+                cr.move_to(a.0, a.1);
+                cr.line_to(b.0, b.1);
+                pen::set(cr, t.bg.mix(t.fg, 0.07));
+                cr.set_line_width(4.6);
+                let _ = cr.stroke_preserve();
+                pen::set_a(cr, t.fg, 0.6);
+                cr.set_line_width(1.0);
+                let _ = cr.stroke();
+            }
+            let inset = |edge: bool| if edge { 0.0 } else { 2.2 };
+            let (la, lb) = (
+                g.p(x0 + inset(i == 0), 0.0, z0),
+                g.p(x1 - inset(i + 1 == m.folders.len()), 0.0, z0),
+            );
+            let drop = 5.0 * g.s;
+            poly(cr, &[la, lb, (lb.0, lb.1 + drop), (la.0, la.1 + drop)]);
+            let lip = if mine || app.is_hover(&ft) {
+                0.62
+            } else if sel_folder.is_some() {
+                0.2
+            } else {
+                0.36
+            };
+            pen::set_a(cr, t.fg, lip);
+            let _ = cr.fill();
             if mine || app.is_focus(&ft) {
                 poly(cr, &q);
                 pen::set(cr, t.accent);
