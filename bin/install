@@ -15,9 +15,10 @@
 # folders once a day. All of it lives in your home folder and needs no
 # password. --no-menu, --no-bar and --no-watch leave one out; Foil's Settings
 # switch the watch on and off later.
-# --geoip also downloads DB-IP's free city database (CC BY 4.0, ~125 MB) so
-# Foil can show where connections go (the window offers the same download);
-# run it again monthly to refresh. Lookups stay offline: Foil never sends
+# Installing also downloads DB-IP's free city database (CC BY 4.0, ~125 MB)
+# when it is not there yet, so Foil shows where connections go from the
+# first look. --no-map leaves it out (the window offers the same download);
+# --geoip downloads it afresh. Lookups stay offline: Foil never sends
 # addresses anywhere.
 # --uninstall removes Foil again; it asks before deleting your settings,
 # history, quarantine and the city database, and keeps them by default.
@@ -150,19 +151,20 @@ uninstall() {
   echo "Foil is removed."
 }
 
-build=1 geoip=0 helper=1 mode=install data=ask
+build=1 geoip=auto helper=1 mode=install data=ask
 integrate=()
 for arg in "$@"; do
   case $arg in
     --no-build) build=0 ;;
     --geoip) geoip=1 ;;
+    --no-map) geoip=0 ;;
     --no-helper) helper=0 ;;
     --no-menu | --no-bar | --no-watch) integrate+=("$arg") ;;
     --remove-helper) mode=remove-helper ;;
     --uninstall) mode=uninstall ;;
     --purge) data=purge ;;
     --keep-data) data=keep ;;
-    *) echo "usage: bin/install [--no-build] [--geoip] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
+    *) echo "usage: bin/install [--no-build] [--geoip] [--no-map] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
   esac
 done
 case $mode in
@@ -216,16 +218,27 @@ if ((build)); then
 fi
 
 # The city database: the same download as in the window (foil --geoip).
+# Fetched by itself when it is not there yet, so the map works at once.
+if [[ $geoip == auto ]]; then
+  geoip=0
+  [[ -e ${FOIL_GEOIP:-$data_home/foil/dbip-city-lite.mmdb} ]] || geoip=1
+  wanted=0
+else
+  wanted=$geoip
+fi
 if ((geoip)); then
+  ((wanted)) || echo "Getting the city database for the map (free, from DB-IP, about 125 MB)"
   foil_bin=
   for candidate in target/release/foil "$bin_dir/foil"; do
     if [[ -x $candidate ]]; then foil_bin=$candidate; break; fi
   done
-  if [[ -z $foil_bin ]]; then
+  if [[ -z $foil_bin ]] && ! ((wanted)); then
+    :
+  elif [[ -z $foil_bin ]]; then
     echo "Foil is not built yet, so it cannot download the city database; run bin/install --geoip without --no-build." >&2
     exit 1
   fi
-  "$foil_bin" --geoip || echo "The city database was not installed; Foil works without it and offers the download in its window." >&2
+  [[ -z $foil_bin ]] || "$foil_bin" --geoip || echo "The city database was not installed; Foil works without it and offers the download in its window." >&2
 fi
 
 # Icon first: a new desktop entry makes launchers rescan icons.

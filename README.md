@@ -111,7 +111,7 @@ git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 | **Remove** | In the window: the gear, then **Foil**, then **Remove Foil…** (it says what goes, then opens a terminal). Or `foil --uninstall` yourself. It takes away Foil, its place in the desktop, its firewall helper with every block Foil added, and the source it was built from, and asks about each thing Foil kept: your settings, the history, the quarantine, the city database. `--purge` deletes those without asking, `--keep-data` keeps them. It ends by saying whether Foil is really gone. |
 | **Password** | Asked once, for the small helper that changes the firewall: the only part that runs as root. Decline it and Foil sets the helper up from its window the first time you block something. |
 | **Virus scanner** | Foil scans with ClamAV, and installs it from its window when it is missing. |
-| **Map** | The city database for the map (DB-IP, about 125 MB) is a one-click download in the window, or add `--geoip` to the install. Lookups stay offline. |
+| **Map** | The city database for the map (DB-IP, about 125 MB) is downloaded when you install (`--no-map` leaves it out; the window then offers it with one click). Lookups stay offline. |
 
 Options, the first run and what each step does: [Installing, updating and removing](docs/install.md).
 
@@ -232,7 +232,7 @@ bin/shots OUT     # the real window offscreen, at several widths and states, as 
 
 ## Data and attribution
 
-- IP geolocation by [DB-IP](https://db-ip.com), "IP to City Lite", licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded on request (from the window, `foil --geoip` or `bin/install --geoip`), not included in Foil.
+- IP geolocation by [DB-IP](https://db-ip.com), "IP to City Lite", licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded when Foil is installed (or from the window, or with `foil --geoip`), not included in Foil.
 - Coastlines from [Natural Earth](https://www.naturalearthdata.com) 1:110m land, public domain, simplified by `design/land.py`.
 - Virus scanning by [ClamAV](https://www.clamav.net).
 

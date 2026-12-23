@@ -407,14 +407,8 @@ impl Prefs {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("foil-sheet-body");
 
-        // Every section's heading, for the links that jump to it.
-        let mut sections: Vec<(&str, gtk::Label)> = Vec::new();
         // Appearance.
-        sections.push(("Appearance", {
-            let l = section("Appearance");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Appearance"));
         let opacity = gtk::Scale::with_range(
             gtk::Orientation::Horizontal,
             OPACITY_MIN as f64,
@@ -451,7 +445,7 @@ impl Prefs {
         }
         body.append(&setting(
             "Background opacity",
-            "How much of the desktop shows through the window. The blur behind it comes from your desktop, not from Foil.",
+            "How much of the desktop shows through.",
             &slider,
             false,
         ));
@@ -463,17 +457,13 @@ impl Prefs {
         };
         body.append(&setting(
             "Motion",
-            "Transitions and the sheets sliding apart. System follows your desktop's animation setting.",
+            "System follows your desktop.",
             &motion.root,
             true,
         ));
 
         // Network.
-        sections.push(("Network", {
-            let l = section("Network");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Network"));
         let refresh = {
             let send = send.clone();
             let names: Vec<String> = REFRESH_CHOICES.iter().map(|s| format!("{s} s")).collect();
@@ -484,7 +474,7 @@ impl Prefs {
         };
         body.append(&setting(
             "Refresh",
-            "How often Foil reads this machine's connections again.",
+            "How often connections are read.",
             &refresh.root,
             true,
         ));
@@ -496,17 +486,13 @@ impl Prefs {
         }
         body.append(&setting(
             "Count local connections",
-            "Also count connections inside this machine and your home network. They are counted, never placed on the map.",
+            "Inside this machine and your home network.",
             &show_local,
             true,
         ));
 
         // History.
-        sections.push(("History", {
-            let l = section("History");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("History"));
         let keep_history = gtk::Switch::new();
         keep_history.update_property(&[gtk::accessible::Property::Label("Keep history")]);
         {
@@ -515,25 +501,21 @@ impl Prefs {
         }
         body.append(&setting(
             "Keep history",
-            "Record the last 24 hours and what Foil did, on this machine. Off: nothing new is written, and what is there stays.",
+            "The last 24 hours and what Foil did, kept on this machine.",
             &keep_history,
             true,
         ));
         body.append(&action_row(
             Rc::downgrade(app),
             "Clear history",
-            "Forget the 24-hour timeline (connections, scans and opened ports) and the record of what Foil did.",
+            "The timeline and the record of what Foil did.",
             "Clear the 24-hour history and the record of what Foil did? They cannot be brought back.",
             "Clear history",
             |_| (Action::ClearHistory, None),
         ));
 
         // Second opinion.
-        sections.push(("Second opinion", {
-            let l = section("Second opinion");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Second opinion"));
         let promise = text(
             "Foil only sends the facts you see, never file contents.",
             &["foil-strong", "foil-promise"],
@@ -559,7 +541,7 @@ impl Prefs {
         }
         body.append(&setting(
             "Agent",
-            "Who gives the second opinion. Choosing one applies at once.",
+            "Who gives the second opinion.",
             &agents,
             false,
         ));
@@ -603,17 +585,13 @@ impl Prefs {
         };
         body.append(&setting(
             "Answer language",
-            "The language the agent answers in, from the next question. Auto follows the system language.",
+            "Auto follows the system language.",
             &language.root,
             false,
         ));
 
         // Notifications.
-        sections.push(("Notifications", {
-            let l = section("Notifications");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Notifications"));
         let notifications = gtk::Switch::new();
         notifications.update_property(&[gtk::accessible::Property::Label("Notifications")]);
         {
@@ -623,17 +601,13 @@ impl Prefs {
         }
         body.append(&setting(
             "Notifications",
-            "When a scan ends or finds a threat while Foil's window is not in front, say so on the desktop. Clicking one opens Foil on that page.",
+            "When a scan ends or finds a threat while Foil is not in front.",
             &notifications,
             true,
         ));
 
         // The background watch.
-        sections.push(("Background", {
-            let l = section("Background");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Background"));
         let watch = gtk::Switch::new();
         watch.update_property(&[gtk::accessible::Property::Label(
             "Keep watch in the background",
@@ -644,7 +618,7 @@ impl Prefs {
         }
         body.append(&setting(
             "Keep watch in the background",
-            "Also while this window is closed: check files as they arrive, games Steam installs or updates, your folders once a day, and tell you when a port opens or a program connects to the internet for the first time. Off: Foil only checks while it is open.",
+            "Checks new files, opened ports and your folders once a day, also while this window is closed.",
             &watch,
             true,
         ));
@@ -659,7 +633,7 @@ impl Prefs {
         }
         body.append(&setting(
             "Quarantine threats on arrival",
-            "When the background watch flags a file that just arrived, move it to quarantine at once; you can put it back from there. Off: the file stays where it is and Foil asks you.",
+            "Move a flagged file to quarantine at once. Off: Foil asks first.",
             &quarantine_new,
             true,
         ));
@@ -674,21 +648,17 @@ impl Prefs {
         }
         body.append(&setting(
             "Tell me about first connections",
-            "When the background watch sees a program connected to the internet that Foil never saw connect before, say so on the desktop, once per program. Off: it is still listed under What Foil did.",
+            "A desktop note the first time a program goes online.",
             &first_connections,
             true,
         ));
 
         // Scan.
-        sections.push(("Scan", {
-            let l = section("Scan");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Scan"));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset folders to Foil's defaults",
-            "Scan the standard folders again instead of the list you made.",
+            "Instead of the list you made.",
             "Go back to the default folders? Folders you added leave the list.",
             "Reset folders",
             |_| (Action::ResetFolders, None),
@@ -696,7 +666,7 @@ impl Prefs {
         body.append(&action_row(
             Rc::downgrade(app),
             "Forget all ports marked as expected",
-            "Every open port counts again until you mark it once more.",
+            "Every open port counts again.",
             "Forget every port marked as expected?",
             "Forget them",
             |app| {
@@ -714,15 +684,11 @@ impl Prefs {
                 (Action::ResetExpected, back)
             },
         ));
-        sections.push(("All settings", {
-            let l = section("All settings");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("All settings"));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset all settings",
-            "Everything on this sheet back to how Foil starts.",
+            "Everything here, back to how Foil starts.",
             "Put every setting back to its default?",
             "Reset settings",
             |app| {
@@ -738,16 +704,12 @@ impl Prefs {
 
         // Foil itself, last: which one this is, getting the newest, and
         // taking it off this computer.
-        sections.push(("Foil", {
-            let l = section("Foil");
-            body.append(&l);
-            l
-        }));
+        body.append(&section("Foil"));
         let weak = Rc::downgrade(app);
         body.append(&link_row(
             "Update Foil…",
             &format!(
-                "This is {}. Opens a terminal that gets the newest from GitHub and builds it; nothing is built when this is the newest.",
+                "This is {}. Gets the newest from GitHub, in a terminal.",
                 crate::version()
             ),
             move || {
@@ -760,7 +722,7 @@ impl Prefs {
         let weak = Rc::downgrade(app);
         body.append(&link_row(
             "Remove Foil…",
-            "Takes all of Foil off this computer: the app, its firewall helper, the background watch, the shield in the bar and the file manager's entry. Says first what goes, and asks what to keep.",
+            "All of it. Says first what goes, and asks what to keep.",
             move || {
                 if let Some(app) = weak.upgrade() {
                     app.close_prefs();
@@ -769,16 +731,12 @@ impl Prefs {
             },
         ));
         let weak = Rc::downgrade(app);
-        body.append(&link_row(
-            "About Foil",
-            "The licence, and the data and programs Foil uses.",
-            move || {
-                if let Some(app) = weak.upgrade() {
-                    app.close_prefs();
-                    app.about();
-                }
-            },
-        ));
+        body.append(&link_row("About Foil", "Licence and credits.", move || {
+            if let Some(app) = weak.upgrade() {
+                app.close_prefs();
+                app.about();
+            }
+        }));
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
@@ -786,28 +744,6 @@ impl Prefs {
         scroll.set_child(Some(&body));
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
-        // The sections by name, under the title: a click brings one up.
-        let nav = gtk::FlowBox::new();
-        nav.add_css_class("foil-sheet-nav");
-        nav.set_selection_mode(gtk::SelectionMode::None);
-        nav.set_max_children_per_line(12);
-        nav.set_column_spacing(0);
-        nav.set_row_spacing(0);
-        for (name, heading) in &sections {
-            let b = inspector::button(name, None);
-            b.add_css_class("quiet");
-            let (scroll, heading) = (scroll.clone(), heading.clone());
-            b.connect_clicked(move |_| {
-                if let Some(child) = scroll.child()
-                    && let Some(p) =
-                        heading.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
-                {
-                    scroll.vadjustment().set_value(p.y() as f64 - 12.0);
-                }
-            });
-            nav.insert(&b, -1);
-        }
-        sheet.insert_child_after(&nav, Some(&said));
         // As wide as the side panel it takes the place of, and narrower with
         // the window.
         let clamp = adw::Clamp::new();

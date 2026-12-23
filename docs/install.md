@@ -75,7 +75,7 @@ Installing also puts Foil where you will meet it, without a password and all ins
 
 The one thing installing asks your password for is Foil's helper, the small program that changes the firewall and sets up the software Foil stands on (see [Security model](security.md)). Decline it and nothing is broken: Foil sets the helper up from its window the first time it needs it. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 
-To see where connections go on the map, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
+To see where connections go on the map, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Installing downloads it when it is not there yet; `--no-map` leaves it out. Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
 
 ```sh
 bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/foil/

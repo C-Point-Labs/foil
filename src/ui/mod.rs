@@ -2508,53 +2508,11 @@ impl App {
             }
             w.unplaced.set_visible(!unplaced.is_empty());
             if !unplaced.is_empty() {
-                let note = gtk::Label::new(Some(if m.geo_db {
-                    "Not on the map"
-                } else {
-                    "Not on the map: places need the free city database"
-                }));
+                // Only which places, each a click away. Getting the city
+                // database is offered once, under Set up, not here as well.
+                let note = gtk::Label::new(Some("Not on the map"));
                 note.add_css_class("foil-muted");
-                note.set_wrap(true);
                 w.unplaced.append(&note);
-                // One click puts them on the map; the download runs in the
-                // background and the map fills when it is done.
-                let map_cmd = match (&map_task, &map_offer) {
-                    (crate::setup::Task::Running { doing, .. }, _) => {
-                        let l = gtk::Label::new(Some(doing));
-                        l.add_css_class("foil-muted");
-                        w.unplaced.append(&l);
-                        Some((
-                            "Stop".to_string(),
-                            "Stop downloading the city database".to_string(),
-                            Cmd::Do(Action::StopSetUp(crate::setup::Job::Map)),
-                        ))
-                    }
-                    (crate::setup::Task::Failed(why), Some(a)) => {
-                        let l = gtk::Label::new(Some(why));
-                        l.add_css_class("foil-muted");
-                        l.set_wrap(true);
-                        w.unplaced.append(&l);
-                        Some(("Try again".to_string(), a.label.clone(), a.cmd.clone()))
-                    }
-                    (_, Some(a)) => Some((
-                        "Show them on the map".to_string(),
-                        format!("{}: free from DB-IP, no password needed", a.label),
-                        a.cmd.clone(),
-                    )),
-                    _ => None,
-                };
-                if let Some((text, tip, cmd)) = map_cmd {
-                    let b = inspector::button(&text, None);
-                    b.add_css_class("quiet");
-                    b.set_tooltip_text(Some(&tip));
-                    let weak = self.self_weak();
-                    b.connect_clicked(move |_| {
-                        if let Some(app) = weak.upgrade() {
-                            app.run(cmd.clone());
-                        }
-                    });
-                    w.unplaced.append(&b);
-                }
                 for p in unplaced {
                     let t = Target::Place(p.label.clone());
                     let b = inspector::button(&format!("{} · {}", p.label, p.connections), None);

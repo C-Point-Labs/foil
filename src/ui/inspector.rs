@@ -743,13 +743,12 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
         (
             "Nothing needs you".to_string(),
             if super::text::counting(m) {
-                "Nothing is open that you did not approve. Files are still being counted.".into()
+                "No open ports you did not approve. Files are still being counted.".into()
             } else if matches!(m.scan, ScanState::Never) {
-                "Nothing is open that you did not approve. Scan now (Space) to check your files."
-                    .into()
+                "No open ports you did not approve. No scan yet.".into()
             } else {
                 format!(
-                    "Nothing is open that you did not approve and no threats in {} files. Scan now (Space) to check your files again.",
+                    "No open ports you did not approve · no threats in {} files.",
                     thousands(total_files(m))
                 )
             },

@@ -740,8 +740,6 @@ button.foil-pick.off { opacity: 0.55; }
 }
 .foil-sheet.foil-side { border-width: 0 0 0 1px; border-radius: 0; }
 .foil-sheet-head { padding: 16px 24px 12px 24px; border-bottom: 1px solid @foil_hair; }
-.foil-sheet-nav { padding: 6px 16px; border-bottom: 1px solid @foil_hair; }
-.foil-sheet-nav > flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 .foil-sheet-body { padding: 0 24px 20px 24px; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
 .foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }
