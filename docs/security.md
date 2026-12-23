@@ -1,0 +1,52 @@
+# Security model
+
+- Foil runs entirely as your user: no root, no setuid. The single exception is `foil-helper` (the `helper/` folder, standard library only), which changes the firewall, sets up ClamAV and ufw, and is started through polkit, which asks for your password every time and says what is about to change.
+- The helper accepts nine fixed requests (block an address, close a port, remove a block, remove all, firewall on, expire, set up the virus scanner, update virus signatures, install the firewall) and nothing else, apart from putting itself in place and taking itself away (`bin/install`). Arguments are parsed into typed values and passed to `/usr/bin/ufw` as a fixed list of words: no shell, no rule text from outside. It refuses anything that would cut you off: this computer's own addresses, the router, the name servers, and a remote login in use.
+- The three software requests take no arguments at all. The helper decides their steps itself from what it reads on the machine (is ClamAV installed, are there signatures, are its services running, is ufw installed) and runs only fixed programs at absolute paths with fixed words: `/usr/bin/pacman -S --needed --noconfirm clamav` (or `ufw`), before it `/usr/bin/pacman -Sy` only on a computer that has no list of available software at all (installed and never updated, where every install fails otherwise; it never upgrades anything), `/usr/bin/freshclam`, `/usr/bin/systemctl enable --now` for ClamAV's two services or `ufw.service`, and `/usr/bin/ufw --force enable`. Each runs with an empty environment, no input, a time limit, and only the end of its output kept; `foil-helper --dry-run <request>` prints the exact steps, which is what the confirmation shows. Each has its own polkit action and message. The city database for the map is downloaded by Foil itself, as you, without a password.
+- Foil's rules carry a label (`foil:…`) in ufw's own files. Foil lists and removes only rules with that label and of the exact shape it writes; your rules and Omarchy's are never touched.
+- Blocks "until restart" are taken out at start-up by `foil-expire.service`, which runs the helper with no input.
+- `foil` carries the SHA-256 of the helper it was built with (`bin/install` sets it). It only ever offers to set up a helper copy with exactly that digest, checked again right before the password prompt; a plain `cargo build` never offers to set one up.
+- Scans use `clamdscan --fdpass`, so the daemon only sees files you can read.
+- Quarantine moves a file to `~/.local/share/foil/quarantine` (directory `0700`), read-only and non-executable. Symlinks are refused.
+- The network view reads `/proc/net`. Processes of other users (system services) show as "system", because Foil does not ask for privileges to inspect them.
+- Programs are run with argument lists, never through a shell.
+- Pausing, resuming and stopping a program are signals sent as you, to exactly one process of your own, checked by its id and start time right before; never to Foil itself or to what the desktop stands on.
+- Uninstalling goes through no helper of Foil's: Foil asks pacman which package owns a file, accepts only a plain package name as the answer, and opens your terminal with `sudo pacman -Rns -- <package>`. What is removed is decided there, between you and the package manager.
+- A file goes to quarantine by your own choice only when it is a regular file of your own inside your home folder; anything else is refused.
+- Locations are looked up offline in the local database: no DNS lookups, no web service. Private, loopback and link-local addresses are never looked up. Where your own machine is comes from the system time zone.
+- What Foil remembers stays on this machine, private to you (`0700` directories, `0600` files); see "What Foil remembers" below. Foil only records while it runs: its window, or the background watch.
+- The background watch is a service of your own user, with no more rights than the window. The file manager entries and the bar's shield run this Foil by its full path with a fixed list of words; the shield starts nothing until it is clicked, and shows text from Foil's status file as plain text only.
+- Folder counts are taken during a scan, never follow symbolic links and stop at 250,000 files.
+- No secrets are stored by Foil; the API key file is only read, and only when it is private.
+
+## What Foil remembers
+
+| File | Holds |
+|---|---|
+| `~/.config/foil/settings.json` | Your settings. Keys Foil does not know (from a newer version) are kept. |
+| `~/.config/foil/folders.json` | Folders you added to or took off the scan list (only the changes from the defaults). |
+| `~/.config/foil/expected.json` | Ports you marked as expected. |
+| `~/.config/foil/expected-programs.json` | Programs you marked as expected: their program file, or their name. |
+| `~/.local/state/foil/history.jsonl` | 24 hours of history: connection counts per program, when ports opened, scans, signature updates. **Settings → Keep history** turns recording off. |
+| `~/.local/state/foil/last-scan.json` | The last scan's result: its folders, and per finding the file path, signature, SHA-256 and size. |
+| `~/.local/state/foil/scan-cache` | Per file found clean: its path, size, modification time and inode, and the signature version. Never file contents. |
+| `~/.local/share/foil/quarantine/index.json` | Per quarantined file: where it was (exactly), SHA-256, signature, size, permissions and when it moved. |
+| `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, when you added it. |
+| `~/.local/state/foil/claude-cwd` | The empty folder an agent runs in, with the last question for a terminal agent. |
+| `~/.local/state/foil/activity.jsonl` | What Foil did: the last 300 scans, quarantine moves, ports that opened and first connections of a program (its name, one address it reached, the port and the place), with the paths and threats they name (at most 12 each). Off with **Keep history**; **Clear history** clears it. |
+| `~/.local/state/foil/status.json` | The verdict in one small file for the bar's shield: what needs attention, whether the watch runs, the latest thing Foil did. |
+| `~/.local/state/foil/watch.json` | What the running background watch covers: how many folders and Steam libraries, since when. Gone when it stops. |
+| `~/.local/state/foil/steam.json` | Per Steam game: the version Foil last checked, so a game is checked once per install or update. |
+| `~/.local/state/foil/programs.json` | The names of the programs Foil has seen connected to the internet (5,000 at most), so each is told once. Names only: no addresses, no times. Not written while **Keep history** is off; **Clear history** clears it, and the next look takes note afresh without telling. |
+| `~/.local/state/foil/bar-placed` | An empty file: the shield was put on the bar once. |
+| `~/.local/state/foil/menus` | The file managers Foil added its menu entry to, so one that arrives later gets it too and one you removed it from does not get it back. |
+
+A settings, folder or expected-ports file that cannot be read is kept beside it as `.bak` and the defaults apply. `bin/install --uninstall` offers to delete each of these.
+
+What Foil puts outside those, all in your home folder, and what removes it again (`foil --integrate remove`): `~/.local/share/folio/plugins/foil/`, `~/.local/share/nautilus-python/extensions/foil.py` or `~/.local/share/nautilus/scripts/Scan With Foil`, `~/.config/omarchy/plugins/com.cpointlabs.foil/` and `~/.config/systemd/user/foil-watch.service`.
+
+What Foil does **not** do: stop, pause or remove a program by itself (it tells you and waits), see programs a kernel rootkit hides, stop a file from being opened before it is checked (the background watch checks a file a moment after it arrives, it does not stand in the way; ClamAV's own `clamonacc` does that if you want it), recognise a file ClamAV does not know, watch folders outside your list as they change, block one program while leaving others alone, general firewall management beyond its own blocks, or rootkit detection. **What Foil checks** in the window says the same.
+
+---
+
+[← Back to the README](../README.md)

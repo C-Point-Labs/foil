@@ -6,10 +6,10 @@
   <summary>Security at a glance for your desktop</summary>
   <description>
     <p>
-      Foil shows in one window whether your computer is in good shape: a virus
-      scan of the folders where downloads and startup programs live, every
-      connection to the internet on a map, the ports other devices can reach,
-      and the firewall.
+      Foil shows in one window whether your computer is in good shape, as
+      three sheets above each other: your scanned files, every running
+      program, and a map of the places this computer talks to, with the ports
+      other devices can reach and the firewall.
     </p>
     <ul>
       <li>Scans with ClamAV and moves threats to a quarantine you can undo</li>
@@ -17,6 +17,7 @@
       <li>Checks new files, and games Steam installs, as they arrive, also while its window is closed</li>
       <li>Records every scan with what it covered and what it left out</li>
       <li>Shows where connections go, looked up offline</li>
+      <li>Flags running programs that behave as malware does, and pauses, stops or uninstalls them</li>
       <li>Blocks an address or closes a port with one click</li>
       <li>Sets up the virus scanner, its signatures and the firewall from its window</li>
       <li>Asks an AI agent of your choice for a second opinion, sending only metadata</li>

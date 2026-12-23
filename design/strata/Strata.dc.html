@@ -1,0 +1,1020 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Foil, strata</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap">
+<style>
+:root{--bg:#121212;--bg2:#0d0d0d;--raise:#1e1e1e;--line:#2c2c2c;--fg:#bebebe;--hi:#f0f0f0;--dim:#8a8a8d;--accent:#e68e0d;--accentFg:#121212;--ok:#9ece6a;--warn:#e0af68;--bad:#ef6461;--p0:#e68e0d;--p1:#2a9df4;--p2:#ffc107;--p3:#1fb68a;--p4:#b678e0;--p5:#a39a3a}
+body{margin:0;background:var(--bg)}
+a{color:var(--accent)}a:hover{color:var(--hi)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer;text-align:left}
+button:focus-visible,[role=button]:focus-visible{outline:1px solid var(--accent);outline-offset:2px}
+[role=button]{cursor:pointer}
+.b{min-height:36px;padding:0 12px;border:1px solid var(--line);border-radius:4px;display:inline-flex;align-items:center;gap:10px;transition:background .12s,border-color .12s,color .12s}
+.b:hover{border-color:var(--dim);background:var(--raise)}
+.pri{border-color:var(--accent);color:var(--accent)}.pri:hover{background:var(--accent);border-color:var(--accent);color:var(--accentFg)}
+.k{border:1px solid var(--line);border-radius:3px;padding:0 5px;font-size:11px;line-height:16px;color:var(--dim);white-space:nowrap}
+.pri:hover .k{color:var(--accentFg);border-color:var(--accentFg)}
+.r{width:100%;box-sizing:border-box;min-height:36px;padding:6px 20px;display:flex;align-items:center;gap:10px;transition:background .12s}
+.r:hover{background:var(--raise)}
+svg text{font-family:'JetBrains Mono',ui-monospace,monospace}
+.lbl{paint-order:stroke;stroke:var(--bg2);stroke-width:3px;stroke-linejoin:round}
+.hit{fill:transparent;stroke-width:1.2}[role=button]:hover>.hit{fill:var(--fg);fill-opacity:.07}
+.pulse{animation:run linear infinite}
+.beacon{transform-box:fill-box;transform-origin:center;animation:ping 2.8s ease-out infinite}
+input{font:inherit;color:var(--hi)}input::placeholder{color:var(--dim)}
+.boot .L0{--from:-150px;animation:lift 1.3s cubic-bezier(.2,.9,.2,1) both}
+.boot .L2{--from:150px;animation:lift 1.3s cubic-bezier(.2,.9,.2,1) both}
+.boot .T{animation:fade .7s 1.1s both}
+@keyframes lift{from{transform:translateY(var(--from))}}
+@keyframes fade{from{opacity:0}}
+@keyframes run{from{stroke-dashoffset:0}to{stroke-dashoffset:-100}}
+@keyframes ping{from{transform:scale(.3);opacity:.9}to{transform:scale(1);opacity:0}}
+@media (prefers-reduced-motion:reduce){.pulse,.beacon,.boot .L0,.boot .L2,.boot .T{animation:none}.pulse{display:none}}
+</style>
+</helmet>
+<div class="{{ boot }}" style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 13px; line-height: 1.45">
+
+<header style="display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 10px 20px; border-bottom: 1px solid var(--line)">
+<svg aria-hidden="true" viewBox="96 72 320 372" style="width: 20px; height: 23px; flex: none"><path d="M256 84L404 134V258C404 346 338 402 256 430C174 402 108 346 108 258V134Z" style="fill: none; stroke: var(--accent); stroke-width: 26; stroke-linejoin: round"></path><path d="M186 318C192 178 290 150 342 200" style="fill: none; stroke: var(--accent); stroke-width: 24; stroke-linecap: round"></path><circle cx="186" cy="318" r="26" style="fill: var(--accent)"></circle><circle cx="342" cy="200" r="30" style="fill: var(--accent)"></circle></svg>
+<span style="font-weight: 700; color: var(--hi); letter-spacing: .02em">foil</span>
+<div style="position: relative; flex: 1 1 220px; max-width: 420px; margin-left: 14px">
+<sc-if value="{{ showSearchBtn }}" hint-placeholder-val="{{ true }}">
+<button class="b" onClick="{{ openSearch }}" style="width: 100%; box-sizing: border-box; justify-content: space-between; color: var(--dim)"><span>Search</span><span class="k" aria-hidden="true">/</span></button>
+</sc-if>
+<sc-if value="{{ searching }}" hint-placeholder-val="{{ false }}">
+<input data-search="1" class="b" aria-label="Search programs, places and folders" placeholder="Program, place or folder" value="{{ query }}" onChange="{{ onQuery }}" onKeyDown="{{ onSearchKey }}" style="width: 100%; box-sizing: border-box; border-color: var(--accent); background: var(--bg2); outline: none">
+<div style="position: absolute; z-index: 5; top: 42px; left: 0; right: 0; padding: 6px 0; background: var(--bg2); border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 16px 48px rgba(0, 0, 0, .45)">
+<sc-for list="{{ results }}" as="x" hint-placeholder-count="5">
+<button onClick="{{ x.pick }}" class="r" style="min-height: 34px; padding: 4px 12px; background: {{ x.on }}">
+<span style="flex: 0 0 66px; font-size: 11px; color: var(--dim)">{{ x.tag }}</span>
+<span style="flex: none; color: {{ x.ink }}">{{ x.name }}</span>
+<span style="flex: 1 1 0; min-width: 0; text-align: right; font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ x.sub }}</span>
+</button>
+</sc-for>
+<sc-if value="{{ noResults }}" hint-placeholder-val="{{ false }}">
+<div style="padding: 8px 12px; color: var(--dim)">Nothing by that name in files, programs or network.</div>
+</sc-if>
+</div>
+</sc-if>
+</div>
+<span style="flex: 1 1 0"></span>
+<button class="b pri" onClick="{{ toggleScan }}"><span>{{ scanLabel }}</span><span class="k" aria-hidden="true">Space</span></button>
+<button class="b" aria-label="Keys" onClick="{{ keysPick }}" style="width: 36px; padding: 0; justify-content: center">?</button>
+<button class="b" aria-label="Settings" style="width: 36px; padding: 0; justify-content: center"><svg aria-hidden="true" viewBox="0 0 24 24" style="width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"></path><circle cx="16" cy="7" r="2"></circle><circle cx="8" cy="17" r="2"></circle></svg></button>
+</header>
+
+<div style="flex-grow: 1; display: flex; flex-wrap: wrap">
+
+<main style="flex: 999 1 640px; min-width: 0; display: flex; flex-wrap: wrap">
+
+<section style="flex: 1 1 300px; min-width: 0; box-sizing: border-box; padding: 28px 8px 20px 28px; display: flex; flex-direction: column; gap: 22px">
+<div style="display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: center; gap: 14px">
+<span aria-hidden="true" style="flex: none; width: 12px; height: 12px; border-radius: 50%; background: {{ tone }}; box-shadow: 0 0 0 4px color-mix(in srgb, {{ tone }} 22%, transparent), 0 0 22px {{ tone }}"></span>
+<h1 style="margin: 0; font-size: 44px; line-height: 1; font-weight: 700; letter-spacing: -.03em; color: var(--hi); white-space: nowrap">{{ verdict }}</h1>
+</div>
+<div style="color: var(--dim)">{{ verdictSub }}</div>
+<sc-if value="{{ showNeeds }}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 10px; margin-top: 10px">
+<sc-for list="{{ needList }}" as="x" hint-placeholder-count="2">
+<div style="display: flex; align-items: center; gap: 12px">
+<button onClick="{{ x.pick }}" style="flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; min-height: 36px; justify-content: center">
+<span style="color: var(--hi); font-weight: 700">{{ x.title }}</span>
+<span style="color: {{ x.tone }}; font-size: 12px">{{ x.sub }}</span>
+</button>
+<button class="b" onClick="{{ x.run }}" style="flex: none; color: {{ x.tone }}; border-color: {{ x.tone }}">{{ x.act }}</button>
+</div>
+</sc-for>
+</div>
+</sc-if>
+<sc-if value="{{ attention }}" hint-placeholder-val="{{ false }}">
+<div><button class="b pri" onClick="{{ review }}" style="margin-top: 6px"><span>{{ reviewLabel }}</span><span class="k" aria-hidden="true">r</span></button></div>
+</sc-if>
+</div>
+<div style="display: flex; flex-direction: column; border-top: 1px solid var(--line)">
+<sc-for list="{{ checks }}" as="c" hint-placeholder-count="6">
+<button aria-label="{{ c.aria }}" onClick="{{ c.pick }}" class="r" style="min-height: 34px; padding: 5px 8px; border-bottom: 1px solid var(--line); background: {{ c.on }}">
+<span aria-hidden="true" style="flex: none; width: 7px; height: 7px; border-radius: 50%; background: {{ c.tone }}"></span>
+<span style="color: var(--hi)">{{ c.name }}</span>
+<span style="margin-left: auto; text-align: right; color: {{ c.ink }}">{{ c.value }}</span>
+</button>
+</sc-for>
+</div>
+<div style="margin-top: auto; display: flex; flex-direction: column; gap: 6px; font-size: 12px">
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding-bottom: 2px"><span style="color: var(--hi); font-weight: 700; font-size: 13px">What Foil did</span><button onClick="{{ changesPick }}" style="color: var(--dim)">{{ changesLabel }}</button></div>
+<sc-for list="{{ log }}" as="l" hint-placeholder-count="3">
+<div style="display: flex; align-items: baseline; gap: 12px">
+<span style="flex: none; color: var(--dim)">{{ l.t }}</span>
+<span style="flex: 1 1 0; min-width: 0; color: var(--fg)">{{ l.text }}</span>
+<span style="flex: none; color: {{ l.ink }}">{{ l.res }}</span>
+</div>
+</sc-for>
+</div>
+</section>
+
+<div style="flex: 8 1 440px; min-width: 0; display: flex; align-items: center; justify-content: center">
+<svg role="group" aria-label="This computer in three layers: scanned files at the bottom, running programs in the middle, the network on top" viewBox="30 26 802 654" style="width: 100%; max-height: 640px; display: block">
+<defs>
+<linearGradient id="glass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color: var(--raise)"></stop><stop offset="1" style="stop-color: var(--bg2)"></stop></linearGradient>
+<filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"></feGaussianBlur></filter>
+<filter id="haze" x="-30%" y="-80%" width="160%" height="260%"><feGaussianBlur stdDeviation="28"></feGaussianBlur></filter>
+</defs>
+<ellipse aria-hidden="true" cx="430" cy="585" rx="300" ry="36" filter="url(#haze)" style="fill: var(--accent); opacity: .22"></ellipse>
+<path aria-hidden="true" d="{{ postsBack }}" style="fill: none; stroke: var(--dim); stroke-width: .8; stroke-dasharray: 2 5; opacity: .5"></path>
+
+<g class="L0" style="opacity: {{ lop0 }}">
+<path aria-hidden="true" d="{{ sheet0.edge }}" style="fill: var(--line)"></path>
+<path aria-hidden="true" d="{{ sheet0.top }}" style="fill: url(#glass); stroke: var(--line); stroke-width: 1"></path>
+<path aria-hidden="true" d="{{ cellsDim }}" style="fill: var(--fg); opacity: {{ cellsOp }}"></path>
+<path aria-hidden="true" d="{{ cellsLit }}" style="fill: var(--accent); opacity: .85"></path>
+<path aria-hidden="true" d="{{ sweep }}" filter="url(#soft)" style="fill: var(--accent)"></path>
+<path aria-hidden="true" d="{{ sweep }}" style="fill: var(--hi)"></path>
+<path aria-hidden="true" d="{{ beam }}" style="fill: var(--accent); fill-opacity: .12; stroke: var(--accent); stroke-opacity: .55; stroke-width: .8"></path>
+<sc-for list="{{ seeds }}" as="x" hint-placeholder-count="3">
+<path aria-hidden="true" d="{{ x.d }}" style="fill: {{ x.color }}; opacity: {{ x.op }}"></path>
+</sc-for>
+<path aria-hidden="true" d="{{ sheet0.marks }}" style="fill: none; stroke: var(--dim); stroke-width: 1"></path>
+<sc-for list="{{ strips }}" as="x" hint-placeholder-count="5">
+<g role="button" tabindex="0" aria-label="{{ x.aria }}" onClick="{{ x.pick }}">
+<path class="hit" d="{{ x.hit }}" style="stroke: var(--accent); stroke-opacity: {{ x.ring }}"></path>
+<path d="{{ x.leader }}" style="fill: none; stroke: var(--dim); stroke-width: .8"></path>
+<text x="{{ x.x }}" y="{{ x.y }}" style="font-size: 12px; fill: {{ x.ink }}">{{ x.label }}<tspan dx="7" style="fill: var(--dim)">{{ x.n }}</tspan></text>
+</g>
+</sc-for>
+<path aria-hidden="true" d="{{ moved }}" style="fill: none; stroke: var(--bad); stroke-width: 1; stroke-dasharray: 2 4; opacity: .8"></path>
+<g role="button" tabindex="0" aria-label="Quarantine: files held where they cannot run" onClick="{{ trayPick }}">
+<path d="{{ tray.edge }}" style="fill: var(--line)"></path>
+<path class="hit" d="{{ tray.top }}" style="stroke: var(--dim); stroke-dasharray: 3 3"></path>
+<path d="{{ tray.top }}" style="fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-opacity: {{ trayRing }}"></path>
+<sc-for list="{{ held }}" as="x" hint-placeholder-count="1">
+<path d="{{ x.d }}" style="fill: {{ x.color }}"></path>
+</sc-for>
+<text x="{{ tray.lx }}" y="{{ tray.ly }}" style="font-size: 12px; fill: {{ trayInk }}">quarantine<tspan dx="7" style="fill: var(--dim)">{{ trayNote }}</tspan></text>
+</g>
+<g role="button" tabindex="0" aria-label="Files layer, as a list" onClick="{{ pickL0 }}">
+<rect class="hit" x="34" y="{{ c0 }}" width="150" height="42" rx="3" style="stroke: var(--accent); stroke-opacity: {{ ring0 }}"></rect>
+<text x="40" y="{{ n0 }}" style="font-size: 14px; font-weight: 700; fill: var(--hi)">Files</text>
+<rect aria-hidden="true" x="90" y="{{ k0 }}" width="16" height="15" rx="3" style="fill: none; stroke: var(--line)"></rect>
+<text aria-hidden="true" x="98" y="{{ n0 }}" text-anchor="middle" style="font-size: 11px; fill: var(--dim)">3</text>
+<text x="40" y="{{ n0b }}" style="font-size: 12px; fill: {{ filesInk }}">{{ filesNote }}</text>
+</g>
+</g>
+
+<g class="T" style="opacity: {{ thr }}">
+<g aria-hidden="true" filter="url(#soft)" style="opacity: .6">
+<sc-for list="{{ ties }}" as="x" hint-placeholder-count="3">
+<path d="{{ x.d }}" style="fill: none; stroke: {{ x.color }}; stroke-width: {{ x.glow }}; opacity: {{ x.op }}"></path>
+</sc-for>
+</g>
+<sc-for list="{{ ties }}" as="x" hint-placeholder-count="3">
+<g aria-hidden="true" style="opacity: {{ x.op }}">
+<path d="{{ x.d }}" style="fill: none; stroke: {{ x.color }}; stroke-width: {{ x.w }}"></path>
+<path class="pulse" d="{{ x.d }}" pathLength="100" style="fill: none; stroke: var(--hi); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: .1 99.9; animation-duration: 3.4s"></path>
+</g>
+</sc-for>
+
+</g>
+<g class="L1" style="opacity: {{ lop1 }}">
+<path aria-hidden="true" d="{{ sheet1.edge }}" style="fill: var(--line)"></path>
+<path aria-hidden="true" d="{{ sheet1.top }}" style="fill: url(#glass); fill-opacity: .9; stroke: var(--line); stroke-width: 1"></path>
+<path aria-hidden="true" d="{{ idle }}" style="fill: var(--fg); opacity: {{ idleOp }}"></path>
+<sc-for list="{{ fields }}" as="x" hint-placeholder-count="8">
+<g role="button" tabindex="0" aria-label="{{ x.aria }}" onClick="{{ x.pick }}">
+<path class="hit" d="{{ x.hit }}" style="stroke: {{ x.color }}; stroke-opacity: {{ x.ring }}"></path>
+<path d="{{ x.d }}" style="fill: {{ x.color }}; opacity: {{ x.op }}"></path>
+</g>
+</sc-for>
+<sc-for list="{{ pillars }}" as="p" hint-placeholder-count="40">
+<g aria-hidden="true" style="opacity: {{ p.op }}; pointer-events: none"><path d="{{ p.top }}{{ p.front }}{{ p.side }}" style="fill: none; stroke: var(--hi); stroke-width: .8; stroke-opacity: {{ p.ice }}"></path><g style="opacity: {{ p.lit }}">
+<path d="{{ p.side }}" style="fill: color-mix(in srgb, {{ p.color }} 30%, var(--bg2))"></path>
+<path d="{{ p.front }}" style="fill: color-mix(in srgb, {{ p.color }} 58%, var(--bg2))"></path>
+<path d="{{ p.top }}" style="fill: {{ p.color }}"></path>
+</g></g>
+</sc-for>
+<sc-for list="{{ heads }}" as="h" hint-placeholder-count="5">
+<text class="lbl" aria-hidden="true" x="{{ h.x }}" y="{{ h.y }}" text-anchor="middle" style="font-size: 12px; font-weight: 500; fill: {{ h.ink }}; opacity: {{ h.op }}; pointer-events: none">{{ h.text }}<tspan dx="6" style="fill: var(--dim); font-weight: 400">{{ h.cpu }}</tspan></text>
+</sc-for>
+<path aria-hidden="true" d="{{ sheet1.marks }}" style="fill: none; stroke: var(--dim); stroke-width: 1"></path>
+<g role="button" tabindex="0" aria-label="Programs layer, as a list" onClick="{{ pickL1 }}">
+<rect class="hit" x="34" y="{{ c1 }}" width="150" height="42" rx="3" style="stroke: var(--accent); stroke-opacity: {{ ring1 }}"></rect>
+<text x="40" y="{{ n1 }}" style="font-size: 14px; font-weight: 700; fill: var(--hi)">Programs</text>
+<rect aria-hidden="true" x="115" y="{{ k1 }}" width="16" height="15" rx="3" style="fill: none; stroke: var(--line)"></rect>
+<text aria-hidden="true" x="123" y="{{ n1 }}" text-anchor="middle" style="font-size: 11px; fill: var(--dim)">2</text>
+<text x="40" y="{{ n1b }}" style="font-size: 12px; fill: {{ progInk }}">{{ progNote }}</text>
+</g>
+</g>
+
+<g class="T" style="opacity: {{ thr }}">
+<sc-for list="{{ stubs }}" as="x" hint-placeholder-count="0">
+<path aria-hidden="true" d="{{ x.d }}" style="fill: none; stroke: {{ x.color }}; stroke-width: 1.6; opacity: {{ x.op }}"></path>
+</sc-for>
+<g aria-hidden="true" filter="url(#soft)" style="opacity: .55">
+<sc-for list="{{ fans }}" as="x" hint-placeholder-count="5">
+<path d="{{ x.d }}" style="fill: none; stroke: {{ x.color }}; stroke-width: 5; opacity: {{ x.op }}"></path>
+</sc-for>
+</g>
+<sc-for list="{{ fans }}" as="x" hint-placeholder-count="5">
+<g aria-hidden="true" style="opacity: {{ x.op }}">
+<path d="{{ x.d }}" style="fill: none; stroke: {{ x.color }}; stroke-width: {{ x.w }}"></path>
+<path class="pulse" d="{{ x.d }}" pathLength="100" style="fill: none; stroke: var(--hi); stroke-width: 2.6; stroke-linecap: round; stroke-dasharray: .1 99.9; animation-duration: 2.6s"></path>
+</g>
+</sc-for>
+
+</g>
+<g class="L2" style="opacity: {{ lop2 }}">
+<path aria-hidden="true" d="{{ sheet2.edge }}" style="fill: var(--line)"></path>
+<path aria-hidden="true" d="{{ sheet2.top }}" style="fill: url(#glass); fill-opacity: .86; stroke: var(--line); stroke-width: 1"></path>
+<path aria-hidden="true" d="{{ grat }}" style="fill: none; stroke: var(--fg); stroke-width: .7; opacity: .1"></path>
+<path aria-hidden="true" d="{{ dots }}" style="fill: none; stroke: var(--fg); stroke-width: 2.2; stroke-linecap: round; opacity: .7"></path>
+<sc-for list="{{ drawn }}" as="a" hint-placeholder-count="6">
+<path aria-hidden="true" d="{{ a.track }}" style="fill: none; stroke: {{ a.color }}; stroke-width: .9; stroke-dasharray: 1 4; opacity: {{ a.op }}"></path>
+</sc-for>
+<g aria-hidden="true" filter="url(#soft)" style="opacity: .7">
+<sc-for list="{{ drawn }}" as="a" hint-placeholder-count="6">
+<path d="{{ a.d }}" style="fill: none; stroke: {{ a.color }}; stroke-width: {{ a.glow }}; opacity: {{ a.op }}"></path>
+</sc-for>
+</g>
+<sc-for list="{{ drawn }}" as="a" hint-placeholder-count="6">
+<g aria-hidden="true" style="opacity: {{ a.op }}">
+<path d="{{ a.d }}" style="fill: none; stroke: {{ a.color }}; stroke-width: {{ a.w }}; stroke-linecap: round; stroke-dasharray: {{ a.dash }}"></path>
+<path class="pulse" d="{{ a.d }}" pathLength="100" style="fill: none; stroke: var(--hi); stroke-width: 3; stroke-linecap: round; stroke-dasharray: .1 99.9; opacity: {{ a.pulse }}; animation-duration: {{ a.dur }}; animation-delay: {{ a.delay }}"></path>
+</g>
+</sc-for>
+<g aria-hidden="true" style="opacity: {{ beat }}"><ellipse class="beacon" cx="{{ hx }}" cy="{{ hy }}" rx="30" ry="12" style="fill: none; stroke: var(--accent); stroke-width: 1.5"></ellipse></g>
+<ellipse aria-hidden="true" cx="{{ hx }}" cy="{{ hy }}" rx="22" ry="9.5" style="fill: none; stroke: var(--hi); stroke-width: 1.6; opacity: {{ shut }}"></ellipse>
+<ellipse aria-hidden="true" cx="{{ hx }}" cy="{{ hy }}" rx="10" ry="4.6" style="fill: var(--bg2); stroke: var(--hi); stroke-width: 1.5"></ellipse>
+<ellipse aria-hidden="true" cx="{{ hx }}" cy="{{ hy }}" rx="4.4" ry="2.2" style="fill: var(--hi)"></ellipse>
+<sc-for list="{{ arcs }}" as="a" hint-placeholder-count="7">
+<g role="button" tabindex="0" aria-label="{{ a.aria }}" onClick="{{ a.pick }}" style="opacity: {{ a.op }}">
+<path d="{{ a.leader }}" style="fill: none; stroke: var(--dim); stroke-width: .8"></path>
+<circle cx="{{ a.x }}" cy="{{ a.y }}" r="11" style="fill: transparent"></circle>
+<circle cx="{{ a.x }}" cy="{{ a.y }}" r="{{ a.r }}" style="fill: {{ a.fill }}; stroke: {{ a.edge }}; stroke-width: 1.5"></circle>
+<path d="{{ a.cross }}" style="fill: none; stroke: var(--hi); stroke-width: 1.6; stroke-linecap: round"></path>
+<text class="lbl" x="{{ a.tx }}" y="{{ a.ty }}" text-anchor="{{ a.anchor }}" style="font-size: 12.5px; font-weight: {{ a.weight }}; fill: {{ a.ink }}">{{ a.label }}<tspan dx="7" style="fill: var(--dim); font-weight: 400">{{ a.n }}</tspan></text>
+</g>
+</sc-for>
+<path aria-hidden="true" d="{{ sheet2.marks }}" style="fill: none; stroke: var(--dim); stroke-width: 1"></path>
+<g role="button" tabindex="0" aria-label="Network layer, as a list" onClick="{{ pickL2 }}">
+<rect class="hit" x="34" y="{{ c2 }}" width="150" height="58" rx="3" style="stroke: var(--accent); stroke-opacity: {{ ring2 }}"></rect>
+<text x="40" y="{{ n2 }}" style="font-size: 14px; font-weight: 700; fill: var(--hi)">Network</text>
+<rect aria-hidden="true" x="107" y="{{ k2 }}" width="16" height="15" rx="3" style="fill: none; stroke: var(--line)"></rect>
+<text aria-hidden="true" x="115" y="{{ n2 }}" text-anchor="middle" style="font-size: 11px; fill: var(--dim)">1</text>
+<text x="40" y="{{ n2b }}" style="font-size: 12px; fill: var(--dim)">{{ netNote }}</text>
+<text x="40" y="{{ n2c }}" style="font-size: 12px; fill: var(--dim)">{{ netNote2 }}</text>
+</g>
+</g>
+<path aria-hidden="true" d="{{ postsFront }}" style="fill: none; stroke: var(--dim); stroke-width: .8; stroke-dasharray: 2 5; opacity: .5"></path>
+</svg>
+</div>
+</main>
+
+<aside style="flex: 1 1 350px; min-width: 0; box-sizing: border-box; box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); display: flex; flex-direction: column; padding-bottom: 12px">
+
+<sc-if value="{{ showOverview }}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 14px 20px 4px"><span style="color: var(--hi); font-weight: 700">Network</span><button onClick="{{ pickL2 }}" style="color: var(--dim); font-size: 12px">{{ placesAll }}</button></div>
+<sc-for list="{{ placeRows }}" as="p" hint-placeholder-count="5">
+<button aria-label="{{ p.aria }}" onClick="{{ p.pick }}" class="r" style="display: grid; grid-template-columns: 8px auto minmax(0, 1fr) 0 26px; min-height: 30px; padding: 4px 20px; background: {{ p.on }}; opacity: {{ p.op }}">
+<span aria-hidden="true" style="width: 8px; height: 8px; border-radius: {{ p.round }}; background: {{ p.color }}"></span>
+<span style="color: {{ p.ink }}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.name }}<span style="color: var(--dim); font-size: 12px; margin-left: 7px">{{ p.sub }}</span></span>
+<span style="text-align: right; color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.a }}</span>
+<span style="text-align: right; color: var(--dim); font-size: 12px; white-space: nowrap">{{ p.b }}</span>
+<span style="text-align: right; color: var(--fg); white-space: nowrap">{{ p.c }}</span>
+</button>
+</sc-for>
+
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 16px 20px 2px"><span style="color: var(--hi); font-weight: 700">Programs</span><button onClick="{{ pickL1 }}" style="color: var(--dim); font-size: 12px">All 315</button></div>
+<div aria-hidden="true" style="display: grid; grid-template-columns: 8px minmax(0, 1fr) 36px 62px 26px; gap: 10px; padding: 0 20px 2px; font-size: 11px; color: var(--dim); text-align: right"><span></span><span></span><span>cpu</span><span>mem</span><span>net</span></div>
+<sc-for list="{{ table }}" as="p" hint-placeholder-count="6">
+<button aria-label="{{ p.aria }}" onClick="{{ p.pick }}" class="r" style="display: grid; grid-template-columns: 8px minmax(0, 1fr) 36px 62px 26px; min-height: 30px; padding: 4px 20px; background: {{ p.on }}; opacity: {{ p.op }}">
+<span aria-hidden="true" style="width: 8px; height: 8px; border-radius: {{ p.round }}; background: {{ p.color }}"></span>
+<span style="color: {{ p.ink }}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.name }}<span style="color: var(--dim); font-size: 12px; margin-left: 7px">{{ p.sub }}</span></span>
+<span style="text-align: right; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.a }}</span>
+<span style="text-align: right; color: var(--dim); font-size: 12px; white-space: nowrap">{{ p.b }}</span>
+<span style="text-align: right; color: var(--fg); white-space: nowrap">{{ p.c }}</span>
+</button>
+</sc-for>
+
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 16px 20px 4px"><span style="color: var(--hi); font-weight: 700">Files</span><button style="color: var(--dim); font-size: 12px; display: inline-flex; gap: 8px; align-items: center"><span>Add folder</span><span class="k" aria-hidden="true">f</span></button></div>
+<sc-for list="{{ folders }}" as="f" hint-placeholder-count="5">
+<button onClick="{{ f.pick }}" class="r" style="min-height: 30px; padding: 4px 20px; background: {{ f.on }}">
+<span style="flex: 1 1 0; min-width: 0; color: {{ f.ink }}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ f.name }}</span>
+<span style="flex: none; color: var(--bad); font-size: 12px">{{ f.state }}</span>
+<span aria-hidden="true" style="flex: 0 0 64px; height: 4px; background: var(--raise)"><span style="display: block; height: 4px; width: {{ f.bar }}; background: var(--dim)"></span></span>
+<span style="flex: 0 0 50px; text-align: right; color: var(--fg)">{{ f.n }}</span>
+</button>
+</sc-for>
+</sc-if>
+
+<sc-if value="{{ showList }}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-direction: column; gap: 12px; padding: 12px 0">
+<div style="padding: 0 20px"><button onClick="{{ back }}" style="min-height: 36px; display: inline-flex; align-items: center; gap: 10px; color: var(--dim)"><span>Overview</span><span class="k" aria-hidden="true">Esc</span></button></div>
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 0 20px">
+<span style="font-size: 12px; color: var(--dim)">{{ lKind }}</span>
+<h2 style="margin: 0; font-size: 26px; line-height: 1.15; font-weight: 700; letter-spacing: -.02em; color: var(--hi)">{{ lTitle }}</h2>
+<span style="color: var(--fg)">{{ lText }}</span>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px">
+<sc-for list="{{ lChips }}" as="c" hint-placeholder-count="3">
+<button class="b" aria-pressed="{{ c.pressed }}" onClick="{{ c.pick }}" style="min-height: 30px; font-size: 12px; color: {{ c.ink }}; border-color: {{ c.edge }}">{{ c.label }}</button>
+</sc-for>
+</div>
+<div>
+<div aria-hidden="true" style="display: grid; grid-template-columns: {{ lGrid }}; gap: 10px; padding: 0 20px 2px; font-size: 11px; color: var(--dim); text-align: right"><span></span><span></span><span>{{ lA }}</span><span>{{ lB }}</span><span>{{ lC }}</span></div>
+<div style="max-height: 372px; overflow-y: auto">
+<sc-for list="{{ lRows }}" as="p" hint-placeholder-count="12">
+<button aria-label="{{ p.aria }}" onClick="{{ p.pick }}" class="r" style="display: grid; grid-template-columns: {{ lGrid }}; min-height: 30px; padding: 4px 20px; background: {{ p.on }}">
+<span aria-hidden="true" style="width: 8px; height: 8px; border-radius: {{ p.round }}; background: {{ p.color }}"></span>
+<span style="color: {{ p.ink }}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.name }}<span style="color: var(--dim); font-size: 12px; margin-left: 7px">{{ p.sub }}</span></span>
+<span style="text-align: right; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ p.a }}</span>
+<span style="text-align: right; color: var(--dim); font-size: 12px; white-space: nowrap">{{ p.b }}</span>
+<span style="text-align: right; color: var(--fg); white-space: nowrap">{{ p.c }}</span>
+</button>
+</sc-for>
+</div>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 0 20px; color: var(--dim); font-size: 12px"><span>{{ lFoot }}</span>
+<sc-if value="{{ hasLAct }}" hint-placeholder-val="{{ false }}"><button class="b" onClick="{{ lActRun }}" style="min-height: 32px; font-size: 12px; color: var(--fg)">{{ lActLabel }}</button></sc-if>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ showAsk }}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px 40px; padding: 12px 20px">
+<div style="flex: 0 0 100%"><button onClick="{{ back }}" style="min-height: 36px; display: inline-flex; align-items: center; gap: 10px; color: var(--dim)"><span>Cancel</span><span class="k" aria-hidden="true">Esc</span></button></div>
+<div style="flex: 1 1 290px; min-width: 0; display: flex; flex-direction: column; gap: 8px">
+<span style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim)"><span aria-hidden="true" style="flex: none; width: 7px; height: 7px; border-radius: 50%; background: {{ askInk }}; box-shadow: 0 0 10px {{ askInk }}"></span>Before Foil does this</span>
+<h2 style="margin: 0; font-size: 24px; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; color: var(--hi); overflow-wrap: anywhere">{{ askTitle }}</h2>
+<span style="color: var(--fg)">{{ askText }}</span>
+</div>
+<div style="flex: 1 1 290px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+<code style="display: block; padding: 10px 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg2); color: var(--hi); font: inherit; font-size: 12px; overflow-wrap: anywhere">{{ askCmd }}</code>
+<sc-if value="{{ hasOpts }}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{ askOpts }}" as="c" hint-placeholder-count="2">
+<button class="b" aria-pressed="{{ c.pressed }}" onClick="{{ c.pick }}" style="flex: 1 1 110px; justify-content: center; min-height: 32px; font-size: 12px; white-space: nowrap; color: {{ c.ink }}; border-color: {{ c.edge }}">{{ c.label }}</button>
+</sc-for>
+</div>
+</sc-if>
+<button class="b" onClick="{{ runAsk }}" style="justify-content: space-between; min-height: 40px; color: {{ askInk }}; border-color: {{ askInk }}"><span style="font-weight: 700">{{ askYes }}</span><span class="k" aria-hidden="true">Enter</span></button>
+<span style="font-size: 12px; color: var(--dim)">{{ askNote }}</span>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ showDetail }}" hint-placeholder-val="{{ false }}">
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px 40px; padding: 12px 20px">
+<div style="flex: 0 0 100%"><button onClick="{{ back }}" style="min-height: 36px; display: inline-flex; align-items: center; gap: 10px; color: var(--dim)"><span>Overview</span><span class="k" aria-hidden="true">Esc</span></button></div>
+<div style="flex: 1 1 290px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; flex-direction: column; gap: 6px">
+<span style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: {{ dTone }}"><span aria-hidden="true" style="flex: none; width: 7px; height: 7px; border-radius: 50%; background: {{ dLamp }}; box-shadow: 0 0 10px {{ dLamp }}"></span>{{ dKind }}</span>
+<h2 style="margin: 0; font-size: 26px; line-height: 1.15; font-weight: 700; letter-spacing: -.02em; color: var(--hi); overflow-wrap: anywhere">{{ dTitle }}</h2>
+<sc-if value="{{ hasText }}" hint-placeholder-val="{{ false }}"><span style="color: var(--fg)">{{ dText }}</span></sc-if>
+</div>
+<sc-if value="{{ hasTiles }}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; gap: 8px">
+<sc-for list="{{ dTiles }}" as="x" hint-placeholder-count="3">
+<div style="flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 8px 10px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg2)">
+<span style="font-size: 11px; color: var(--dim); white-space: nowrap">{{ x.k }}</span>
+<span style="font-size: 17px; font-weight: 700; color: {{ x.ink }}; white-space: nowrap">{{ x.v }}</span>
+<svg aria-hidden="true" viewBox="0 0 92 24" preserveAspectRatio="none" style="display: block; width: 100%; height: 18px"><path d="{{ x.spark }}" vector-effect="non-scaling-stroke" style="fill: none; stroke: {{ x.color }}; stroke-width: 1.5; stroke-linejoin: round"></path><rect x="0" y="19" height="3" width="{{ x.bar }}" style="fill: {{ x.color }}"></rect></svg>
+</div>
+</sc-for>
+</div>
+</sc-if>
+</div>
+<sc-if value="{{ hasChain }}" hint-placeholder-val="{{ true }}">
+<div style="flex: 1 1 290px; min-width: 0; display: flex; flex-direction: column; border-bottom: 1px solid var(--line)">
+<sc-for list="{{ dChain }}" as="c" hint-placeholder-count="3">
+<div style="display: flex; align-items: stretch; gap: 12px; border-top: 1px solid var(--line)">
+<span aria-hidden="true" style="flex: none; width: 10px; position: relative">
+<span style="position: absolute; left: 4px; width: 2px; top: {{ c.lineTop }}; bottom: {{ c.lineBot }}; background: {{ c.color }}; opacity: .5"></span>
+<span style="position: absolute; left: 0; top: 14px; width: 10px; height: 10px; border-radius: {{ c.round }}; background: {{ c.color }}"></span>
+</span>
+<button onClick="{{ c.pick }}" style="flex: 1 1 0; min-width: 0; min-height: 36px; padding: 9px 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px">
+<span style="flex: 0 0 62px; font-size: 11px; color: var(--dim)">{{ c.layer }}</span>
+<span style="flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column">
+<span style="color: {{ c.ink }}; font-weight: {{ c.weight }}; overflow-wrap: anywhere">{{ c.text }}</span>
+<span style="font-size: 12px; color: var(--dim)">{{ c.sub }}</span>
+</span>
+</button>
+<sc-if value="{{ c.hasAct }}" hint-placeholder-val="{{ false }}"><button class="b" onClick="{{ c.run }}" style="flex: none; align-self: center; color: {{ c.actInk }}; border-color: {{ c.actInk }}">{{ c.act }}</button></sc-if>
+</div>
+</sc-for>
+</div>
+</sc-if>
+<div style="flex: 1 1 290px; min-width: 0; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px">
+<sc-for list="{{ dActions }}" as="a" hint-placeholder-count="4">
+<button class="b" onClick="{{ a.run }}" style="flex: 1 1 {{ a.basis }}; justify-content: space-between; gap: 8px; padding: 0 10px; font-size: 12px; white-space: nowrap; color: {{ a.ink }}; border-color: {{ a.edge }}"><span>{{ a.label }}</span><sc-if value="{{ a.hasKey }}" hint-placeholder-val="{{ true }}"><span class="k" aria-hidden="true">{{ a.key }}</span></sc-if></button>
+</sc-for>
+</div>
+</div>
+</sc-if>
+</aside>
+</div>
+
+<section style="border-top: 1px solid var(--line); padding: 14px 20px 10px; display: flex; flex-direction: column; gap: 6px">
+<div style="display: flex; justify-content: space-between; align-items: baseline; gap: 4px 16px; flex-wrap: wrap"><span style="color: var(--hi); font-weight: 700">Last 24 hours</span><span style="color: var(--dim); font-size: 12px">{{ dayNote }}</span></div>
+<svg role="img" aria-label="Connections over the last 24 hours, busiest at 16:47" viewBox="0 0 1440 96" preserveAspectRatio="none" style="display: block; width: 100%; height: 64px; border-bottom: 1px solid var(--line)">
+<path d="{{ dayAll }}" style="fill: var(--fg); opacity: {{ dayOp }}"></path>
+<path d="{{ dayTop }}" style="fill: {{ dayTopInk }}; opacity: {{ dayTopOp }}"></path>
+<path d="{{ dayMine }}" style="fill: {{ dayMineInk }}"></path>
+</svg>
+<div style="position: relative; height: 20px; font-size: 12px; color: var(--dim)">
+<sc-if value="{{ showMarks }}" hint-placeholder-val="{{ true }}">
+<button aria-label="Scan at 01:47, 22,085 files, clean" style="position: absolute; left: 29.2%; top: 0; height: 20px; display: flex; align-items: center; gap: 8px; margin-left: -5px"><span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--hi)"></span><span>scan 01:47</span></button>
+<button aria-label="Signatures updated at 09:04" style="position: absolute; left: 59.5%; top: 0; height: 20px; display: flex; align-items: center; gap: 8px; margin-left: -1px"><span aria-hidden="true" style="width: 2px; height: 10px; background: var(--hi)"></span><span>signatures 09:04</span></button>
+</sc-if>
+<span style="position: absolute; left: 0; top: 0; line-height: 20px">18:47</span>
+<span style="position: absolute; right: 0; top: 0; line-height: 20px; color: var(--hi)">now</span>
+</div>
+</section>
+
+<footer style="display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 8px 20px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px">
+<span><span class="k">Tab</span> move</span><span><span class="k">Enter</span> open</span><span><span class="k">/</span> search</span><span><span class="k">1</span> <span class="k">2</span> <span class="k">3</span> layers</span><span><span class="k">r</span> review</span><span><span class="k">Space</span> scan</span><span><span class="k">?</span> all keys</span>
+</footer>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"situation": {"editor": "enum", "options": ["All clear", "Needs you", "First run"], "default": "All clear"}, "theme": {"editor": "enum", "options": ["Matte Black", "Tokyo Night", "Gruvbox", "Hackerman", "Catppuccin Latte"], "default": "Matte Black"}, "reach": {"editor": "enum", "options": ["West", "Worldwide"], "default": "West"}, "live": {"editor": "boolean", "default": true}, "$preview": {"width": 1440, "height": 900}}'>
+class Component extends DCLogic {
+  state = { sel: null, scan: null, done: {}, log: [], ask: null, opt: 0, search: null, hit: 0, sort: 'busy', tick: 0, booted: false, scanned: false };
+
+  MASK = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwfwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPj/z////zEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//+////wcAAPADgAEAAOADAAAAAAAAAAAAAAAAzN4f/v///wcAAB8AAAAAAAA4AAAAAAAAAAAAAAACAOAH/P///wcAAAwAAAAAAAAwAAAAAAAAAAAAAAC8cQwAAP///wcAAAAAAIAHAMD/DwBwAAAAAAAAAOABAAAAAPz//wMAAAAAAGAAAPz/AQAAAAAAAAAAAOBdYfMDAPj//wEAAAAAABjAwP///z9gAAAAAIAAAGD8A/P/APD//wEAAAAAADjg/v///3//HwAAAPD/Aw/8X4PwB/D//wAAAOA/AADh/v///////wMOAf7///8Px57BB+D/DwAAAPz/Y/zf/f//////////N/j///////+Bf/D/AQAAAP7/x////v//////////GP7//////7/wJ+AfAH4AAD9++P//////////////AOD//////8+GH8AfAAwAwJ////////////////9/APz//////wNwCIAPAAAA8M///////////////98/APzf/////wHwAwAGAAAA+M///////////////+AHAPAB+P///wHwMwAAAAAA8A//////////////ZxgAAIABgP///wPgfwAAAAAQAAf///////////8fAB8AAGAAAP///x/gfwAAAAAwQMf///////////8PAB8AAAAAAP7////5/wMAAABoQMD///////////8DAA8AAAAAAPz////5/wcAAADs8P////////////9/AAcAAAAAAPj////7/wMAAADg+f//////////////AAEAAAAAAPj//////wIAAAAQ/v////////////+/AAAAAAAAAMD/////Gw4AAACA//////////////8fAAAAAAAAAOD/////HxAAAADA//////////////8fAAAAAAAAAOD//////wAAAACA//9P/v////////8PAAAAAAAAAOD/////NwAAAACA//wH/P/////////HAQAAAAAAAOD/////AQAAAAD8g/EH8P/////////gAAAAAAAAAOD/////AAAAAAD8Aebn+f///////38AAAAAAAAAAOD///8/AAAAAAD8AGT8/////////xpgAAAAAAAAAMD///8/AAAAAAD8AMD8////////fxggAAAAAAAAAID///8fAAAAAABwfAD8/////////zE4AAAAAAAAAID///8fAAAAAACwfwAA/////////zA/AAAAAAAAAAD+//8PAAAAAAD4fwAA/////////wAEAAAAAAAAAAD8//8HAAAAAAD8/+OA/////////4EAAAAAAAAAAADo//8DAAAAAAD8/+///////////wEAAAAAAAAAAADo/wkCAAAAAAD+//////z//////wEAAAAAAAAAAADYfwACAAAAAAD///8///n//////wEAAAAAAAAAAACgfwAGAAAAAMD///9//+P//////wAAAAAAAAAAAAAgfwAAAAAAAMD///9//jPg////fwAAAAAAAAAAAABAfgAAAAAAAOD//////H/A////PwEAAAAAAAAAAAAAfAAIAAAAAOD//////f/A/+//BwAAAAAAAAAAAAAAfDAwAAAAAOD/////+X8A/sN/AAAAAAAAAAAAAAAA+DgAAwAAAOD/////+T8A/oB/AwAAAAAAAAAAAAAA4B8AAAAAAOD/////8x8AfoB/AAMAAAAAAAAAAAAAgP4AAAAAAOD/////8wcAPoD+AAEAAAAAAAAAAAAAAPgAAAAAAOD/////5wEAHAD+AQAAAAAAAAAAAAAAAMAAAAAAAOD/////HwAAHAD8AQQAAAAAAAAAAAAAAICAAgAAAMD/////HwMAHADgAAAAAAAAAAAAAAAAAADBfgAAAID//////wMAGABAAAAAAAAAAAAAAAAAAADy/wAAAID//////wEAIAAEAAwAAAAAAAAAAAAAAADw/wEAAAD//////wEAIAAAAAgAAAAAAAAAAAAAAADw/x8AAAD8+P///wAAAAAZYAAAAAAAAAAAAAAAAADg/z8AAAAAwP///wAAAAAbcAAAAAAAAAAAAAAAAADw/z8AAAAAwP//fwAAAAAWPAAAAAAAAAAAAAAAAAD4/z8AAAAAwP//HwAAAAAcficAAAAAAAAAAAAAAAD8//8AAAAAwP//DwAAAAAYPoABAAAAAAAAAAAAAAD8//8DAAAAwP//BwAAAAA4vgEaAAAAAAAAAAAAAAD8//8/AAAAgP//AwAAAABwEAL/AAAAAAAAAAAAAAD8////AAAAAP//AwAAAABgAADwAQAAAAAAAAAAAAD8////AQAAAP//AwAAAADAAADwAwAAAAAAAAAAAAD4////AQAAAP7/AwAAAAAAHADgBgAAAAAAAAAAAADw////AAAAAP7/BwAAAAAAAAQADAAAAAAAAAAAAADw//9/AAAAAP7/BwAAAAAAAAAAAAAAAAAAAAAAAADg//8/AAAAAP7/BwAAAAAAAICHAAAAAAAAAAAAAADg//8/AAAAAP//BwEAAAAAANCDAAAAAAAAAAAAAACA//8/AAAAAP//hwEAAAAAAPjHAQAAAAAAAAAAAAAA//8/AAAAAP//4QEAAAAAAPzfAQAAAAAAAAAAAAAA/v8/AAAAAP//4AEAAAAAAP7/AwAAAAAAAAAAAAAA/v8fAAAAAP5/4AAAAAAAgP//BwAAAAAAAAAAAAAA/v8fAAAAAP7/4AAAAAAA4P//D0AAAAAAAAAAAAAA/v8HAAAAAPz/4AAAAAAA8P//HwAAAAAAAAAAAAAA/v8AAAAAAPx/YAAAAAAA8P//HwAAAAAAAAAAAAAA/v8AAAAAAPw/AAAAAAAA8P//PwAAAAAAAAAAAAAA/n8AAAAAAPw/AAAAAAAA8P//PwAAAAAAAAAAAAAA/38AAAAAAPgfAAAAAAAA4P//PwAAAAAAAAAAAAAA/z8AAAAAAPAPAAAAAAAA4P//PwAAAAAAAAAAAAAA/x8AAAAAAPAHAAAAAAAA4A/+PwAAAAAAAAAAAAAA/w8AAAAAAPABAAAAAAAA4AP0HwAAAAAAAAAAAAAA/wMAAAAAAAAAAAAAAAAAAADwHwAIAAAAAAAAAACA/wMAAAAAAAAAAAAAAAAAAADgDwAQAAAAAAAAAACA/wEAAAAAAAAAAAAAAAAAAADAAgBwAAAAAAAAAACAfwAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAACAHwAAAAAAAAAAAAAAAAAAAAAABgAYAAAAAAAAAACAHwAAAAAAAAAAAAAAAAAAAAAABgAEAAAAAAAAAADADwAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAAAAAADABwAAAAAAAAAAAAAAAAAAAAAAAIADAAAAAAAAAADADwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADADwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAgwEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACABwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAHwAAAQ4P/4HAAAAAAAAAAAAAAAAGAAAAAAAAAAAwP8/4P//////BwAAAAAAAAAAAAAAPwAAAAAAAADg//8//P///////wMAAAAAAAAAAACAewAAAACI/v////8///////////8BAAAAAAAACBAAfAAAAID///////////////////8DAAAAAAAe8P//fwAAAMD//////////////////38AAACA////////DwAAAP7//////////////////x8AAMDz//////8/AAAA+P///////////////////x8AABj///////8PAIAH/////////////////////38AAADA//////8/gOAD4P///////////////////wcAAAD+////////HwDw/////////////////////w8AAAD8//////////////////////////////////8A////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////';
+
+  THEMES = {
+    'Matte Black': { bg: '#121212', bg2: '#0d0d0d', raise: '#1e1e1e', line: '#2c2c2c', fg: '#bebebe', hi: '#f0f0f0', dim: '#8a8a8d', accent: '#e68e0d', accentFg: '#121212', ok: '#9ece6a', warn: '#e0af68', bad: '#ef6461', p: ['#e68e0d', '#2a9df4', '#ffc107', '#1fb68a', '#b678e0', '#a39a3a'] },
+    'Tokyo Night': { bg: '#1a1b26', bg2: '#13141c', raise: '#24283b', line: '#2f3549', fg: '#a9b1d6', hi: '#d5dcff', dim: '#8089b3', accent: '#7aa2f7', accentFg: '#13141c', ok: '#9ece6a', warn: '#e0af68', bad: '#f7768e', p: ['#7aa2f7', '#e0af68', '#9ece6a', '#ad8ee6', '#eb927b', '#449dab'] },
+    'Gruvbox': { bg: '#282828', bg2: '#1e1e1e', raise: '#3c3836', line: '#45403d', fg: '#d4be98', hi: '#f2e5bc', dim: '#a89984', accent: '#7daea3', accentFg: '#1e1e1e', ok: '#a9b665', warn: '#d8a657', bad: '#ea6962', p: ['#7daea3', '#d8a657', '#a9b665', '#d3869b', '#e1875c', '#89b482'] },
+    'Hackerman': { bg: '#0b0c16', bg2: '#080910', raise: '#151828', line: '#232a44', fg: '#b5c5db', hi: '#ddf7ff', dim: '#8089b0', accent: '#82fb9c', accentFg: '#080910', ok: '#4fe88f', warn: '#e0af68', bad: '#f7768e', p: ['#82fb9c', '#7cf8f7', '#829dd4', '#50f7d4', '#b48ead', '#e0af68'] },
+    'Catppuccin Latte': { bg: '#eff1f5', bg2: '#e6e9ef', raise: '#dce0e8', line: '#ccd0da', fg: '#4c4f69', hi: '#1e2030', dim: '#5c5f77', accent: '#1a5ae0', accentFg: '#ffffff', ok: '#267318', warn: '#8f5a00', bad: '#c40e35', p: ['#1e66f5', '#df8e1d', '#40a02b', '#ea76cb', '#d84e2b', '#179299'] },
+  };
+
+  HOME = { lat: 52.09, lon: 5.11 };
+  // hue -1: talks to nobody outside this computer, so it stays uncoloured.
+  PROGRAMS = [
+    { name: 'node', hue: -1, pid: 15581, mem: 177, n: 9, file: '~/.local/share/lerd/bin/node', block: [24, 1, 3, 3], top: [25, 2], cpu: [24, 4, 2, 1] },
+    { name: 'claude-desktop', hue: 4, pid: 11061, mem: 708, n: 14, file: '/usr/bin/claude-desktop', block: [12, 0, 7, 2], top: [15, 0], cpu: [19, 14, 3, 2, 1] },
+    { name: 'claude', hue: 2, pid: 15429, mem: 245, n: 6, file: '~/.local/bin/claude', folder: 3, block: [12, 4, 3, 2], top: [13, 5], cpu: [15, 3, 1] },
+    { name: 'brave', hue: 0, pid: 13854, mem: 417, n: 28, file: '/opt/brave-origin-bin/brave', block: [2, 0, 7, 4], top: [4, 1], cpu: [15, 11, 6, 4, 3, 2, 2, 1, 1, 1] },
+    { name: 'npm exec', hue: -1, pid: 15521, mem: 108, n: 4, file: '/usr/bin/node', block: [18, 4, 2, 2], top: [18, 4], cpu: [13, 10, 1] },
+    { name: 'ChatGPT', hue: 1, pid: 9120, mem: 310, n: 8, file: '/usr/bin/chromium', block: [29, 0, 4, 2], top: [30, 0], cpu: [5, 2, 1] },
+    { name: 'codex', hue: -1, pid: 14407, mem: 96, n: 3, file: '~/.local/bin/codex', folder: 3, block: [25, 6, 3, 1], top: [26, 6], cpu: [3, 1] },
+    { name: 'amp', hue: 3, pid: 12288, mem: 84, n: 2, file: '~/.local/bin/amp', folder: 3, block: [31, 5, 2, 1], top: [31, 5], cpu: [2, 1] },
+  ];
+  MINER = { name: 'xmrig', pid: 21877, mem: 38, n: 1, file: '~/Downloads/xmrig', folder: 1, cell: [10, 0], cpu: 96 };
+  // Quiet system programs: one cell each, named only in the full list and in search.
+  OTHERS = [
+    { name: 'Hyprland', hue: -1, pid: 1412, mem: 212, n: 1, file: '/usr/bin/Hyprland', top: [21, 7], cpu: [2] },
+    { name: 'pipewire', hue: -1, pid: 1533, mem: 46, n: 3, file: '/usr/bin/pipewire', top: [4, 7], cpu: [1] },
+    { name: 'foil', hue: -1, pid: 20114, mem: 92, n: 2, file: '/usr/bin/foil', top: [33, 7], cpu: [1] },
+    { name: 'clamd', hue: -1, pid: 988, mem: 1184, n: 1, file: '/usr/bin/clamd', top: [9, 6], cpu: [0] },
+    { name: 'wireplumber', hue: -1, pid: 1540, mem: 38, n: 1, file: '/usr/bin/wireplumber', top: [6, 5], cpu: [0] },
+    { name: 'systemd', hue: -1, pid: 1, mem: 31, n: 2, file: '/usr/lib/systemd/systemd', top: [0, 7], cpu: [0] },
+    { name: 'dbus-broker', hue: -1, pid: 1290, mem: 9, n: 2, file: '/usr/bin/dbus-broker', top: [16, 7], cpu: [0] },
+    { name: 'iwd', hue: -1, pid: 870, mem: 12, n: 1, file: '/usr/lib/iwd/iwd', top: [22, 4], cpu: [0] },
+    { name: 'bluetoothd', hue: -1, pid: 866, mem: 7, n: 1, file: '/usr/lib/bluetooth/bluetoothd', top: [29, 4], cpu: [0] },
+    { name: 'xdg-desktop-portal', hue: -1, pid: 1620, mem: 58, n: 4, file: '/usr/lib/xdg-desktop-portal', top: [10, 3], cpu: [0] },
+  ];
+  PLACES = [
+    { name: 'San Francisco', cc: 'US', lat: 37.79, lon: -122.40, progs: [['claude', 13], ['claude-desktop', 4]], lab: [-10, 4, 'end'], wide: [-12, 12, 'end'] },
+    { name: 'Kansas City', cc: 'US', lat: 39.10, lon: -94.58, progs: [['amp', 11]], lab: [-6, -10, 'end'], wide: [-4, 22, 'middle'] },
+    { name: 'Montreal', cc: 'CA', lat: 45.50, lon: -73.57, progs: [['ChatGPT', 15]], lab: [12, -2, 'start'], wide: [8, -10, 'start'] },
+    { name: 'Newark', cc: 'US', lat: 40.74, lon: -74.17, progs: [['brave', 4]], lab: [12, 14, 'start'], wide: [12, 6, 'start'] },
+    { name: 'Amsterdam', cc: 'NL', lat: 52.37, lon: 4.90, progs: [['brave', 17]], lab: [30, -14, 'start'] },
+    { name: 'London', cc: 'GB', lat: 51.51, lon: -0.13, progs: [['brave', 4]], lab: [50, 5, 'start'] },
+    { name: 'Paris', cc: 'FR', lat: 48.86, lon: 2.35, progs: [['brave', 3]], lab: [49, 18, 'start'] },
+  ];
+  // Places further away, for the "Worldwide" reach: the map widens to hold them.
+  FAR = [
+    { name: 'Shanghai', cc: 'CN', lat: 31.23, lon: 121.47, progs: [['brave', 6]], lab: [12, -3, 'start'] },
+    { name: 'Shenzhen', cc: 'CN', lat: 22.54, lon: 114.06, progs: [['brave', 2]], lab: [12, 13, 'start'] },
+  ];
+  MINER_PLACE = { name: 'Miami', cc: 'US', lat: 25.76, lon: -80.19, progs: [['xmrig', 1]], lab: [10, 5, 'start'], wide: [10, 16, 'start'] };
+  FOLDERS = [
+    { name: '~/Documents', short: '~/Documents', n: 20568, cols: 60 }, { name: '~/Downloads', short: '~/Downloads', n: 1425, cols: 15 },
+    { name: '~/.local/share/applications', short: 'applications', n: 61, cols: 3 }, { name: '~/.local/bin', short: '~/.local/bin', n: 27, cols: 2 }, { name: '~/.config/autostart', short: 'autostart', n: 4, cols: 2 },
+  ];
+
+  componentDidMount() {
+    this.paint();
+    document.addEventListener('keydown', this.onKey);
+    this.ticker = setInterval(() => { if ((this.props.live ?? true) && !document.hidden && this.state.scan === null) this.setState({ tick: this.state.tick + 1 }); }, 2000);
+    if (!this.state.booted) this.bootTimer = setTimeout(() => this.setState({ booted: true }), 2200);
+  }
+  componentDidUpdate() {
+    this.paint();
+    const on = this.state.search !== null;
+    if (on && !this._searching) { const el = document.querySelector('[data-search]'); if (el) el.focus(); }
+    this._searching = on;
+  }
+  componentWillUnmount() { clearInterval(this.timer); clearInterval(this.ticker); clearTimeout(this.bootTimer); document.removeEventListener('keydown', this.onKey); }
+
+  theme() { return this.THEMES[this.props.theme] || this.THEMES['Matte Black']; }
+
+  // The theme reaches every element as CSS variables on the page root.
+  paint() {
+    const t = this.theme(), s = document.documentElement.style;
+    ['bg', 'bg2', 'raise', 'line', 'fg', 'hi', 'dim', 'accent', 'accentFg', 'ok', 'warn', 'bad'].forEach((k) => s.setProperty('--' + k, t[k]));
+    t.p.forEach((c, i) => s.setProperty('--p' + i, c));
+  }
+
+  land() {
+    if (this._land) return this._land;
+    const raw = atob(this.MASK), W = 240, H = 120;
+    this._land = (lat, lon) => {
+      const r = Math.min(H - 1, Math.max(0, Math.floor((90 - lat) / 1.5)));
+      const c = ((Math.floor((lon + 180) / 1.5) % W) + W) % W, k = r * W + c;
+      return (raw.charCodeAt(k >> 3) >> (k & 7)) & 1;
+    };
+    return this._land;
+  }
+
+  // Three sheets in one axonometric drawing: files at the bottom, programs in
+  // the middle, the network on top. x runs right, y runs back, z runs up.
+  strata() {
+    const world = (this.props.reach ?? 'West') === 'Worldwide';
+    if (this._s && this._world === world) return this._s;
+    this._world = world;
+    const W = 560, D = 280, KX = 0.5, KY = 0.44, OX = 70, OY = 620, ZP = 196, ZN = 392, f = (v) => v.toFixed(1);
+    const P = (x, y, z) => [OX + x + y * KX, OY - y * KY - z];
+    const s = (x, y, z) => { const q = P(x, y, z); return f(q[0]) + ',' + f(q[1]); };
+    const quad = (x0, y0, x1, y1, z) => 'M' + s(x0, y0, z) + 'L' + s(x1, y0, z) + 'L' + s(x1, y1, z) + 'L' + s(x0, y1, z) + 'z';
+    const rise = (a, b) => 'M' + f(a[0]) + ',' + f(a[1]) + 'C' + f(a[0]) + ',' + f(a[1] - (a[1] - b[1]) * 0.55) + ' ' + f(b[0]) + ',' + f(b[1] + (a[1] - b[1]) * 0.55) + ' ' + f(b[0]) + ',' + f(b[1]);
+    const sheet = (z) => {
+      let marks = '';
+      [[0, 0], [W, 0], [W, D], [0, D]].forEach((c) => { const dx = c[0] ? -18 : 18, dy = c[1] ? -18 : 18; marks += 'M' + s(c[0] + dx, c[1], z) + 'L' + s(c[0], c[1], z) + 'L' + s(c[0], c[1] + dy, z); });
+      for (let x = 0; x <= W; x += 20) marks += 'M' + s(x, 0, z - 5) + 'L' + s(x, 0, z - (x % 100 ? 7 : 10));
+      return { top: quad(0, 0, W, D, z), edge: 'M' + s(0, 0, z) + 'L' + s(W, 0, z) + 'L' + s(W, D, z) + 'L' + s(W, D, z - 5) + 'L' + s(W, 0, z - 5) + 'L' + s(0, 0, z - 5) + 'z', marks: marks };
+    };
+    const posts = (pts) => pts.map((c) => 'M' + s(c[0], c[1], 0) + 'L' + s(c[0], c[1], ZN)).join('');
+
+    // Network: the map frames itself on the places in use. West, south, east, north.
+    const F = world ? [-140, -8, 150, 76] : [-138, 18, 22, 66], spanX = F[2] - F[0], spanY = F[3] - F[1];
+    const map = (lat, lon) => [((lon - F[0]) * W) / spanX, ((lat - F[1]) * D) / spanY];
+    const land = this.land();
+    let dots = '', grat = '';
+    for (let lat = F[1] + spanY / 40, row = 0; lat < F[3]; lat += spanY / 20, row++) for (let lon = F[0] + (0.4 + (row % 2) * 0.5) * (spanX / 114); lon < F[2]; lon += spanX / 114) {
+      if (land(lat, lon)) { const m = map(lat, lon); dots += 'M' + s(m[0], m[1], ZN) + 'h0'; }
+    }
+    for (let lon = -120; lon < F[2]; lon += world ? 30 : 20) { const a = map(F[1], lon), b = map(F[3], lon); grat += 'M' + s(a[0], a[1], ZN) + 'L' + s(b[0], b[1], ZN); }
+    for (let lat = world ? 0 : 30; lat <= 60; lat += world ? 20 : 15) { const a = map(lat, F[0]), b = map(lat, F[2]); grat += 'M' + s(a[0], a[1], ZN) + 'L' + s(b[0], b[1], ZN); }
+    const hm = map(this.HOME.lat, this.HOME.lon), home = P(hm[0], hm[1], ZN);
+    const place = (p0) => {
+      const p = world && p0.wide ? { ...p0, lab: p0.wide } : p0, m = map(p.lat, p.lon), q = P(m[0], m[1], ZN), dist = Math.hypot(m[0] - hm[0], m[1] - hm[1]);
+      let d = '', track = '';
+      if (dist > 6) {
+        const h = 16 + 0.23 * dist;
+        for (let k = 0; k <= 44; k++) { const t = k / 44; d += (k ? 'L' : 'M') + s(hm[0] + (m[0] - hm[0]) * t, hm[1] + (m[1] - hm[1]) * t, ZN + 4 * h * t * (1 - t)); }
+        track = 'M' + f(home[0]) + ',' + f(home[1]) + 'L' + f(q[0]) + ',' + f(q[1]);
+      }
+      const lx = q[0] + p.lab[0], ly = q[1] + p.lab[1], far = Math.hypot(p.lab[0], p.lab[1]) > 16;
+      return { p: p, x: q[0], y: q[1], d: d, track: track, lx: lx, ly: ly, anchor: p.lab[2],
+        leader: far ? 'M' + f(q[0]) + ',' + f(q[1]) + 'L' + f(p.lab[2] === 'start' ? lx - 4 : p.lab[2] === 'end' ? lx + 4 : lx) + ',' + f(p.lab[2] === 'middle' ? ly - 12 : ly - 4) : '' };
+    };
+
+    // Programs: 315 cells, 35 by 9. A cell stands up by how busy its program is.
+    const rnd = (i, j) => { const v = Math.sin(i * 127.1 + j * 311.7) * 43758.5453; return v - Math.floor(v); };
+    const cell = (c, r) => [c * 16 + 3, r * 31.1 + 7, c * 16 + 13, r * 31.1 + 25];
+    const owner = {};
+    this.PROGRAMS.forEach((p) => {
+      const b = p.block, cells = [];
+      for (let r = b[1]; r < b[1] + b[3]; r++) for (let c = b[0]; c < b[0] + b[2]; c++) cells.push([c, r]);
+      const rest = cells.filter((x) => !(x[0] === p.top[0] && x[1] === p.top[1]));
+      owner[p.top[0] + ',' + p.top[1]] = { prog: p, cpu: p.cpu[0], top: true };
+      const free = rest.slice();
+      rest.forEach((x, k) => { const at = (k * 5 + 2) % free.length, c = free.splice(at, 1)[0]; owner[c[0] + ',' + c[1]] = { prog: p, cpu: p.cpu[k + 1] || 0 }; });
+    });
+    this.OTHERS.forEach((p) => { owner[p.top[0] + ',' + p.top[1]] = { prog: p, cpu: p.cpu[0], top: true }; });
+    const pillar = (c, r, cpu) => {
+      const b = cell(c, r), h = Math.min(96, 11 * Math.sqrt(cpu)), z1 = ZP + h;
+      return { top: quad(b[0], b[1], b[2], b[3], z1), front: 'M' + s(b[0], b[1], ZP) + 'L' + s(b[2], b[1], ZP) + 'L' + s(b[2], b[1], z1) + 'L' + s(b[0], b[1], z1) + 'z',
+        side: 'M' + s(b[2], b[1], ZP) + 'L' + s(b[2], b[3], ZP) + 'L' + s(b[2], b[3], z1) + 'L' + s(b[2], b[1], z1) + 'z',
+        head: P((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, z1), foot: P((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, ZP), c: c, r: r };
+    };
+    let idle = '';
+    const flats = {}, stand = [];
+    for (let r = 8; r >= 0; r--) for (let c = 0; c < 35; c++) {
+      const o = owner[c + ',' + r], b = cell(c, r), cpu = o ? o.cpu : rnd(c, r) < 0.05 ? 1 + Math.round(rnd(r, c) * 2) : 0;
+      if (cpu >= 1 || (o && o.top)) stand.push({ c: c, r: r, cpu: cpu, prog: o ? o.prog : null, top: !!(o && o.top) });
+      else if (o) flats[o.prog.name] = (flats[o.prog.name] || '') + quad(b[0], b[1], b[2], b[3], ZP);
+      else idle += quad(b[0], b[1], b[2], b[3], ZP);
+    }
+    const blocks = {};
+    this.PROGRAMS.forEach((p) => { const a = cell(p.block[0], p.block[1]), b = cell(p.block[0] + p.block[2] - 1, p.block[1] + p.block[3] - 1); blocks[p.name] = quad(a[0] - 3, a[1] - 5, b[2] + 3, b[3] + 5, ZP); });
+
+    // Files: 82 columns of 20 cells. A scan fills them column by column.
+    const cols = [], strips = [], colX = [];
+    let col = 0;
+    this.FOLDERS.forEach((x, k) => {
+      const x0 = col * 6.54 + k * 6, x1 = (col + x.cols) * 6.54 + k * 6 - 2;
+      for (let c = 0; c < x.cols; c++, col++) { let d = ''; const cx = col * 6.54 + k * 6; for (let r = 0; r < 20; r++) d += quad(cx, r * 14 + 2, cx + 4.5, r * 14 + 12, 0); cols.push(d); colX.push(cx); }
+      strips.push({ x0: x0, x1: x1, hit: quad(x0 - 2, 0, x1 + 2, D, 0), front: P((x0 + x1) / 2, 0, 0), left: P(x0, 0, 0) });
+    });
+    const at = (k, fx, r) => { const st = strips[k], x = st.x0 + (st.x1 - st.x0) * fx; return { quad: quad(x - 1, r * 14 + 1, x + 5.5, r * 14 + 13, 0), pt: P(x + 2.2, r * 14 + 7, 0) }; };
+
+    const tx0 = W + 30, tx1 = W + 70, td = 60, tl = P(tx0, td + 14, 0);
+    const tray = { top: quad(tx0, 0, tx1, td, 0), edge: 'M' + s(tx0, 0, 0) + 'L' + s(tx1, 0, 0) + 'L' + s(tx1, td, 0) + 'L' + s(tx1, td, -5) + 'L' + s(tx1, 0, -5) + 'L' + s(tx0, 0, -5) + 'z', lx: f(tl[0]), ly: f(tl[1]),
+      cell: (i) => quad(tx0 + 6 + (i % 3) * 11, 8 + Math.floor(i / 3) * 16, tx0 + 14 + (i % 3) * 11, 20 + Math.floor(i / 3) * 16, 0), pt: (i) => P(tx0 + 10 + (i % 3) * 11, 14 + Math.floor(i / 3) * 16, 0) };
+    this._s = { rise: rise, tray: tray, flat: (c, r) => { const b = cell(c, r); return quad(b[0], b[1], b[2], b[3], ZP); }, sheets: [sheet(0), sheet(ZP), sheet(ZN)], postsBack: posts([[0, D], [W, D]]), postsFront: posts([[0, 0], [W, 0]]),
+      dots: dots, grat: grat, home: home, places: this.PLACES.concat(world ? this.FAR : []).map(place), minerPlace: place(this.MINER_PLACE),
+      idle: idle, flats: flats, stand: stand, pillar: pillar, blocks: blocks, cols: cols, strips: strips, at: at,
+      notch: [0, ZP, ZN].map((z) => OY - D * KY - z), sweep: (c) => quad(colX[c] - 1, 0, colX[c] + 5.5, D, 0),
+      beam: (c) => 'M' + s(colX[c] + 2, 0, 0) + 'L' + s(colX[c] + 2, D, 0) + 'L' + s(colX[c] + 2, D, 60) + 'L' + s(colX[c] + 2, 0, 60) + 'z' };
+    return this._s;
+  }
+
+  // 144 ten-minute buckets of connections per program, ending now.
+  day() {
+    if (this._d) return this._d;
+    const rnd = (i, j) => { const v = Math.sin(i * 127.1 + j * 311.7) * 43758.5453; return v - Math.floor(v); };
+    const share = { brave: 0.36, claude: 0.2, ChatGPT: 0.18, amp: 0.14, 'claude-desktop': 0.06 }, names = Object.keys(share), buckets = [];
+    let peak = 0;
+    for (let i = 0; i < 144; i++) {
+      const asleep = i >= 116 && i < 133;
+      const burst = i >= 133 ? [60, 84, 70, 96, 58, 78, 191, 62, 70, 50, 48][i - 133] : 0;
+      const sum = asleep ? 0 : burst || 5 + Math.round(rnd(i, 0) * 5) + (i === 70 ? 22 : 0);
+      peak = Math.max(peak, sum);
+      buckets.push({ sum: sum, parts: names.map((n, j) => Math.round(sum * share[n] * (0.6 + 0.8 * rnd(i, j + 1)))) });
+    }
+    const paths = {};
+    let all = '', top = '', recent = '';
+    buckets.forEach((b, i) => {
+      if (!b.sum) return;
+      const bar = (v) => 'M' + (i * 10 + 2) + ',96h6v-' + (3 + 89 * Math.sqrt(v / peak)).toFixed(1) + 'h-6z';
+      if (b.sum === peak) top = bar(b.sum); else all += bar(b.sum);
+      if (i >= 142) recent += bar(b.sum);
+      b.parts.forEach((v, j) => { if (v) paths[names[j]] = (paths[names[j]] || '') + bar(v); });
+    });
+    this._d = { paths: paths, all: all, top: top, recent: recent };
+    return this._d;
+  }
+
+  startScan() {
+    clearInterval(this.timer);
+    this.setState({ scan: 0 });
+    this.timer = setInterval(() => {
+      const v = (this.state.scan || 0) + 0.0125;
+      if (v >= 1) { clearInterval(this.timer); this.setState({ scan: null, scanned: true }); } else this.setState({ scan: v });
+    }, 90);
+  }
+
+  // What a program uses moves a little with every measurement.
+  live(base, k) {
+    if (base <= 0 || !(this.props.live ?? true)) return base;
+    return Math.max(1, Math.round(base * (1 + 0.18 * Math.sin(this.state.tick * (1.3 + (k % 7) * 0.37)))));
+  }
+
+  onKey = (e) => {
+    const a = this.acts, el = e.target || {}, tag = el.tagName || '';
+    if (!a || e.metaKey || e.ctrlKey || e.altKey || el.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const drawn = !!el.getAttribute && el.getAttribute('role') === 'button', onButton = tag === 'BUTTON' || tag === 'A' || drawn, k = e.key;
+    if (k === 'Escape') a.back();
+    else if (k === '/') { e.preventDefault(); a.search(); }
+    else if (k === ' ' && !onButton) { e.preventDefault(); a.scan(); }
+    else if ((k === 'Enter' || k === ' ') && drawn) { e.preventDefault(); el.dispatchEvent(new MouseEvent('click', { bubbles: true })); }
+    else if (k === 'Enter' && !onButton) a.enter();
+    else if (a.asking) return;
+    else if (a.map[k]) a.map[k]();
+    else if (k === 'r') a.review(); else if (k === '?') a.keys();
+    else if (k === '1') a.layer(2); else if (k === '2') a.layer(1); else if (k === '3') a.layer(0);
+  };
+
+  renderVals() {
+    const st = this.state, S = this.strata(), Dy = this.day(), num = (n) => n.toLocaleString('en-US'), f = (v) => v.toFixed(1), nop = () => {};
+    const B = 'var(--bad)', W = 'var(--warn)', K = 'var(--ok)', A = 'var(--accent)', M = 'var(--dim)', HI = 'var(--hi)', FG = 'var(--fg)';
+    const situation = this.props.situation ?? 'All clear', needs = situation === 'Needs you', first = situation === 'First run';
+    const plural = (n, one, many) => (n === 1 ? '1 ' + one : n + ' ' + many);
+
+    // Everything Foil changed, by id: "block:Miami", "pause:brave", "stop:xmrig" and so on.
+    const dn = st.done, has = (id) => !!dn[id], opt = (id) => (dn[id] ? dn[id].opt : 0);
+    const gone = (n) => has('stop:' + n) || has('uninstall:' + n) || has('remove:' + n);
+    const paused = (n) => has('pause:' + n) && !gone(n), cut = (n) => has('cut:' + n) && !gone(n), isolated = has('isolate');
+    const kept = (n) => (has('quarantine:' + n) || has('remove:' + n)) && !has('purge:' + n);
+    const running = needs && !gone('xmrig'), threat = needs && !has('quarantine:xmrig') && !has('remove:xmrig');
+    const noScanner = first && !has('install'), fwOff = first && !has('firewall'), unscanned = first && !st.scanned;
+    const open = (running ? 1 : 0) + (threat ? 1 : 0), setup = (noScanner ? 1 : 0) + (fwOff ? 1 : 0), scanning = st.scan !== null;
+
+    const sel = st.sel, is = (t, i) => !!sel && sel.t === t && sel.i === i;
+    const go = (s) => this.setState({ sel: s, search: null, ask: null });
+    const pick = (t, i) => () => go(is(t, i) ? null : { t: t, i: i });
+    const everyone = this.PROGRAMS.concat(this.OTHERS), byName = {};
+    everyone.forEach((p) => { byName[p.name] = p; }); byName.xmrig = this.MINER;
+    const all = everyone.filter((p) => !gone(p.name)), progs = this.PROGRAMS.filter((p) => !gone(p.name));
+    const hueOf = (p) => (p.name === 'xmrig' ? B : p.hue < 0 ? FG : 'var(--p' + p.hue + ')');
+    const fileOf = (n) => (n === 'xmrig' ? '~/Downloads/xmrig' : byName[n].file);
+    const PKG = { brave: ['brave-origin-bin', '412 MB'], 'claude-desktop': ['claude-desktop-bin', '318 MB'] };
+    const IP = { 'San Francisco': '198.51.100.14', 'Kansas City': '198.51.100.77', Montreal: '203.0.113.9', Newark: '203.0.113.61', Amsterdam: '192.0.2.18', London: '192.0.2.44', Paris: '192.0.2.97', Miami: '203.0.113.24', Shanghai: '198.51.100.201', Shenzhen: '198.51.100.230' };
+
+    // Places: what still talks there after everything Foil changed.
+    const places = S.places.concat(needs ? [S.minerPlace] : []).map((q) => {
+      const alive = q.p.progs.filter((x) => (x[0] === 'xmrig' ? running : !gone(x[0]))), blocked = has('block:' + q.p.name);
+      const now = blocked || isolated ? [] : alive.filter((x) => !cut(x[0]));
+      return { q: q, p: q.p, name: q.p.name, blocked: blocked, alive: alive, progs: now, n: now.reduce((a, x) => a + x[1], 0), lead: (now[0] || alive[0] || q.p.progs[0])[0] };
+    }).filter((x) => x.alive.length > 0 || x.blocked);
+    const cnt = (pl, name) => { const x = pl.progs.find((y) => y[0] === name); return x ? x[1] : 0; };
+    const talks = (name) => places.filter((pl) => cnt(pl, name) > 0);
+    const conns = (name) => places.reduce((a, pl) => a + cnt(pl, name), 0);
+    const total = places.reduce((a, pl) => a + pl.n, 0), reached = places.filter((pl) => pl.n > 0).length;
+    const talking = running && conns('xmrig') > 0;
+
+    // The miner, its file and its connection are one incident, whichever of the three was picked.
+    const inc = !!sel && (sel.t === 'incident' || (sel.t === 'prog' && sel.i === 'xmrig')) && (running || threat);
+    const focus = inc ? (running ? 'xmrig' : null) : sel && sel.t === 'prog' && sel.i !== 'xmrig' && byName[sel.i] && !gone(sel.i) ? sel.i : null;
+    const layer = sel && sel.t === 'layer' ? sel.i : null;
+    const toIncident = () => go(inc ? null : { t: 'incident' });
+    const pickProg = (name) => (name === 'xmrig' ? toIncident : pick('prog', name));
+
+    // Doing something: most actions first say what will happen; the reversible ones just happen.
+    const apply = (id, o) => {
+      const nd = { ...dn, [id]: { opt: o || 0 } };
+      if (o === 1 && (id.startsWith('quarantine:') || id.startsWith('remove:'))) nd['purge:' + id.slice(id.indexOf(':') + 1)] = { opt: 0 };
+      this.setState({ done: nd, log: id.startsWith('check:') ? st.log : st.log.filter((x) => x !== id).concat([id]), ask: null, search: null });
+    };
+    const undo = (id) => () => {
+      const nd = { ...dn }, name = id.slice(id.indexOf(':') + 1); delete nd[id];
+      if (id.startsWith('remove:')) nd['stop:' + name] = { opt: 0 };
+      this.setState({ done: nd, log: st.log.map((x) => (x === id && id.startsWith('remove:') ? 'stop:' + name : x)).filter((x) => x !== id), ask: null });
+    };
+    const ask = (id) => () => this.setState({ ask: id, opt: 0, search: null });
+    const toggle = (id) => () => (has(id) ? undo(id)() : apply(id, 0));
+    const spec = (id, stored) => {
+      const i = id.indexOf(':'), k = i < 0 ? id : id.slice(0, i), t = i < 0 ? '' : id.slice(i + 1), p = byName[t], o = stored === undefined ? st.opt : stored;
+      if (k === 'block') { const pl = places.find((x) => x.name === t), more = pl ? Math.max(0, pl.progs.length + Math.floor(pl.n / 6) - 1) : 0;
+        return { title: 'Block ' + t + '?', text: 'Nothing on this computer can reach the addresses there any more. Open connections to them are closed.', cmd: 'ufw deny out to ' + IP[t] + (more ? '  (and ' + more + ' more)' : ''), opts: ['Until restart', 'Keep'], yes: 'Block', pass: true, back: 'Remove the block', past: 'Blocked ' + t, layer: 'Network' }; }
+      if (k === 'cut') return { title: 'Cut ' + t + ' off?', text: t + ' keeps running, but cannot reach the network. Its ' + plural(conns(t), 'open connection is', 'open connections are') + ' closed.', cmd: 'nft add rule inet foil out socket cgroupv2 level 2 "app-' + t.replace(' ', '-') + '.scope" drop', opts: ['Until restart', 'Keep'], yes: 'Cut off', pass: true, back: 'Reconnect', past: 'Cut ' + t + ' off from the network', layer: 'Programs' };
+      if (k === 'pause') return { title: '', text: '', cmd: 'kill -STOP ' + p.pid, opts: [], yes: 'Pause', back: 'Resume', past: 'Paused ' + t, layer: 'Programs' };
+      if (k === 'stop') return { title: 'Stop ' + t + '?', text: (p.n === 1 ? 'Its process ends' : 'All ' + p.n + ' of its processes end') + ' now. Unsaved work in it is lost.', cmd: 'kill -TERM ' + p.pid + (p.n > 1 ? '  (and ' + (p.n - 1) + ' more)' : ''), opts: [], yes: 'Stop', bad: true, back: '', past: 'Stopped ' + t + ' · ' + p.pid, layer: 'Programs' };
+      if (k === 'uninstall') return { title: 'Uninstall ' + PKG[t][0] + '?', text: 'Stops ' + t + ' and removes the package, ' + PKG[t][1] + '. Your own files and settings stay. It can be installed again.', cmd: 'pacman -Rns ' + PKG[t][0], opts: [], yes: 'Uninstall', bad: true, soft: true, pass: true, back: '', past: 'Uninstalled ' + PKG[t][0], layer: 'Files' };
+      if (k === 'remove') return { title: (o ? 'Delete ' : 'Remove ') + t + '?', text: 'Stops ' + t + ' and ' + (o ? 'deletes its program file. This cannot be undone.' : 'moves its program file to quarantine, where it cannot run. Nothing is deleted.'), cmd: (o ? 'rm ' : 'mv ') + fileOf(t) + (o ? '' : ' ~/.local/share/foil/quarantine/'), opts: ['Quarantine', 'Delete for good'], yes: o ? 'Delete' : 'Remove', bad: true, back: o ? '' : 'Put back', past: (o ? 'Stopped and deleted ' : 'Stopped and quarantined ') + t, layer: 'Files' };
+      if (k === 'quarantine') return { title: (o ? 'Delete ' : 'Quarantine ') + fileOf(t) + '?', text: o ? 'The file is deleted. This cannot be undone.' : 'The file moves where it cannot run. Nothing is deleted.' + (running && t === 'xmrig' ? ' The program it started keeps running until you stop it.' : ''), cmd: (o ? 'rm ' : 'mv ') + fileOf(t) + (o ? '' : ' ~/.local/share/foil/quarantine/'), opts: ['Quarantine', 'Delete for good'], yes: o ? 'Delete' : 'Quarantine', bad: !!o, back: o ? '' : 'Put back', past: (o ? 'Deleted ' : 'Moved ' ) + fileOf(t) + (o ? '' : ' to quarantine'), layer: 'Files' };
+      if (k === 'purge') return { title: 'Delete ' + t + ' for good?', text: 'The file in quarantine is deleted. This cannot be undone.', cmd: 'rm ~/.local/share/foil/quarantine/' + fileOf(t).split('/').pop(), opts: [], yes: 'Delete', bad: true, back: '', past: 'Deleted ' + t + ' from quarantine', layer: 'Files' };
+      if (k === 'isolate') return { title: 'Cut this computer off?', text: 'No program can reach the network and no computer can reach this one, until you reconnect. Programs keep running.', cmd: 'ufw default deny outgoing && ufw default deny incoming', opts: ['Until restart', 'Keep'], yes: 'Cut off', pass: true, back: 'Reconnect', past: 'Cut this computer off from the network', layer: 'Network' };
+      if (k === 'firewall') return { title: 'Turn the firewall on?', text: 'Other computers can no longer connect to this one, unless you allowed it.', cmd: 'ufw --force enable', opts: [], yes: 'Turn on', pass: true, back: '', past: 'Turned the firewall on', layer: 'Network' };
+      if (k === 'install') return { title: 'Install the virus scanner?', text: 'Installs ClamAV, downloads its virus signatures and starts its fast scanner. The first scan starts right after.', cmd: 'pacman -S --needed clamav · freshclam · systemctl enable --now clamav-daemon', opts: [], yes: 'Install', pass: true, back: '', past: 'Installed the virus scanner and its signatures', layer: 'Files' };
+      return null;
+    };
+    const asked = st.ask ? spec(st.ask) : null;
+    const runAsk = () => { if (!asked) return; const id = st.ask; if (id === 'install') { apply(id, 0); this.startScan(); } else apply(id, st.opt); };
+    const scanNow = () => { if (noScanner) { ask('install')(); return; } this.setState({ sel: null, ask: null }); this.startScan(); };
+    const toggleScan = () => { if (noScanner) ask('install')(); else if (scanning) { clearInterval(this.timer); this.setState({ scan: null }); } else this.startScan(); };
+
+    // Every standing cell is measured again on each tick. A paused program stands still.
+    const geo = S.stand.filter((q) => !q.prog || !gone(q.prog.name)).map((q, k) => { const cpu = q.prog && !paused(q.prog.name) ? this.live(q.cpu, k) : q.cpu; return { q: q, cpu: cpu, g: S.pillar(q.c, q.r, cpu) }; });
+    const tops = {}, cpuNow = { xmrig: paused('xmrig') ? 0 : 96 + ((this.props.live ?? true) ? Math.round(2 * Math.sin(st.tick * 2.1)) : 0) };
+    geo.forEach((x) => { if (x.q.top) { tops[x.q.prog.name] = x.g; cpuNow[x.q.prog.name] = paused(x.q.prog.name) ? 0 : x.cpu; } });
+    const minerG = S.pillar(this.MINER.cell[0], this.MINER.cell[1], 96);
+
+    const tone = scanning ? A : open ? B : setup ? W : K;
+    const done = Math.round((st.scan || 0) * 22085);
+    const verdict = scanning ? 'Scanning' : open ? open + (open === 1 ? ' needs you' : ' need you') : setup ? setup + ' to set up' : 'All clear';
+    const verdictSub = scanning ? (unscanned ? 'First scan: ' : '') + num(done) + ' of 22,085 files'
+      : running ? '~/Downloads/xmrig is ' + (paused('xmrig') ? 'paused' : 'running') + (talking ? ' and talks to Miami.' : '. It reaches nobody.')
+      : threat ? 'A threat in ~/Downloads. It is not running.'
+      : noScanner ? 'Programs and network are watched. Files wait for the virus scanner.'
+      : unscanned ? 'No scan has finished yet.'
+      : fwOff ? 'Files are scanned. The firewall is still off.'
+      : isolated ? 'This computer is cut off from the network.'
+      : (st.scanned ? 'Scanned just now' : 'Scanned 17 h ago') + ', watching live.';
+
+    const checks = [
+      { name: 'Files', value: scanning ? 'scanning' : threat ? '1 threat' : unscanned ? 'not scanned' : '22,085 clean', tone: scanning ? A : threat ? B : unscanned ? M : K, loud: threat && !scanning },
+      { name: 'Programs', value: running ? '1 suspicious' : '315, none suspicious', tone: running ? B : K, loud: running },
+      { name: 'Ports', value: 'none open', tone: K },
+      { name: 'Firewall', value: fwOff ? 'off' : isolated ? 'on, cut off' : 'on', tone: fwOff ? W : K, loud: fwOff },
+      { name: 'Signatures', value: noScanner ? 'none yet' : first ? 'new' : '8 h old', tone: noScanner ? M : K },
+      { name: 'Scanner', value: noScanner ? 'not installed' : 'fast', tone: noScanner ? W : K, loud: noScanner },
+    ].map((c, i) => ({ ...c, ink: c.loud ? c.tone : M, pick: pick('check', i), on: is('check', i) ? 'var(--raise)' : 'transparent', aria: c.name + ': ' + c.value }));
+
+    const onIncident = (id) => () => this.setState({ sel: { t: 'incident' }, ask: id, opt: 0, search: null });
+    const needList = (running ? [{ title: 'xmrig · 21877', sub: paused('xmrig') ? 'Paused. Mining crypto currency' : 'Mining crypto currency', tone: B, act: 'Stop…', run: onIncident('stop:xmrig'), pick: toIncident }] : [])
+      .concat(threat ? [{ title: '~/Downloads/xmrig', sub: 'Threat found by the virus scanner', tone: B, act: 'Quarantine…', run: onIncident('quarantine:xmrig'), pick: toIncident }] : [])
+      .concat(noScanner ? [{ title: 'Virus scanner', sub: 'Not installed', tone: W, act: 'Install…', run: ask('install'), pick: pick('check', 5) }] : [])
+      .concat(fwOff ? [{ title: 'Firewall', sub: 'Off', tone: W, act: 'Turn on…', run: ask('firewall'), pick: pick('check', 3) }] : []);
+
+    // Network sheet. A blocked or cut connection stays on the map as a broken line.
+    const arcs = places.map((pl, i) => {
+      const q = pl.q, off = pl.n === 0, was = !!focus && pl.alive.some((x) => x[0] === focus), lead = was ? focus : pl.lead, on = is('place', pl.name), bad = lead === 'xmrig';
+      const dimmed = (focus && !was) || (sel && sel.t === 'place' && !on) || (inc && !running);
+      return { d: q.d, track: off ? '' : q.track, color: off ? M : hueOf(byName[lead]), w: off ? 1.1 : bad ? 2.2 : 1 + Math.sqrt(pl.n) * 0.42, glow: off ? 0 : bad ? 8 : 3 + Math.sqrt(pl.n) * 1.2, dash: off ? '2 5' : 'none', pulse: off ? 0 : 1,
+        op: dimmed ? 0.12 : off ? 0.55 : 1, x: f(q.x), y: f(q.y), r: on ? 5 : 3.4, fill: off ? 'var(--bg2)' : hueOf(byName[lead]), edge: off ? M : 'var(--bg2)',
+        cross: pl.blocked ? 'M' + f(q.x - 5) + ',' + f(q.y - 5) + 'l10,10m0,-10l-10,10' : '',
+        label: pl.name, n: pl.blocked ? 'blocked' : isolated ? '' : off ? 'off' : String(pl.n), tx: f(q.lx), ty: f(q.ly), anchor: q.anchor, leader: q.leader, weight: on ? 700 : 500, ink: off ? FG : bad ? B : HI,
+        dur: (2.8 + (i % 4) * 0.6).toFixed(1) + 's', delay: '-' + (i * 0.7).toFixed(1) + 's', pick: pick('place', pl.name), aria: pl.name + ', ' + pl.p.cc + ': ' + (pl.blocked ? 'blocked' : plural(pl.n, 'connection', 'connections')) };
+    });
+
+    // Programs sheet: cells, and the thread each talking program sends up to this computer's place on the map.
+    const quiet = inc && !running;
+    const dimP = (name) => ((focus && focus !== name) || quiet ? 0.22 : 1);
+    const pillars = geo.map((x) => { const p = x.q.prog, mine = !!p && p.name === focus, ice = !!p && paused(p.name);
+      return { top: x.g.top, front: x.g.front, side: x.g.side, color: !p ? FG : mine && p.hue < 0 ? HI : hueOf(p), lit: ice ? 0.3 : p && (p.block || mine) ? 1 : 0.5, ice: ice ? 0.8 : 0, op: focus || quiet ? (mine ? 1 : 0.2) : 1 }; })
+      .concat(running ? [{ top: minerG.top, front: minerG.front, side: minerG.side, color: B, lit: paused('xmrig') ? 0.3 : 1, ice: paused('xmrig') ? 0.8 : 0, op: focus && focus !== 'xmrig' ? 0.2 : 1 }] : []);
+    const fields = progs.map((p) => ({ d: S.flats[p.name] || '', hit: S.blocks[p.name], color: hueOf(p), op: (p.hue < 0 ? 0.3 : 0.55) * dimP(p.name) * (paused(p.name) ? 0.5 : 1), ring: focus === p.name ? 0.9 : 0, pick: pick('prog', p.name), aria: p.name + ': ' + plural(p.n, 'process', 'processes') + ', ' + (paused(p.name) ? 'paused' : cpuNow[p.name] + '% CPU') }));
+    const freed = this.PROGRAMS.filter((p) => gone(p.name)).map((p) => (S.flats[p.name] || '') + S.stand.filter((q) => q.prog === p).map((q) => S.flat(q.c, q.r)).join('')).join('');
+    const note = (n) => (paused(n) ? 'paused' : cpuNow[n] + '%') + (cut(n) ? ' · cut off' : '');
+    const heads = all.filter((p) => (p.block && (p.cpu[0] >= 10 || p.hue >= 0)) || focus === p.name).map((p) => ({ x: f(tops[p.name].head[0]), y: f(tops[p.name].head[1] - 8), text: p.name, cpu: note(p.name), op: dimP(p.name), ink: HI }))
+      .concat(running ? [{ x: f(minerG.head[0]), y: f(minerG.head[1] - 8), text: 'xmrig', cpu: paused('xmrig') ? 'paused' : cpuNow.xmrig + '%', op: dimP('xmrig'), ink: B }] : []);
+    const up = (h) => [h[0], h[1] - 24];
+    const senders = progs.filter((p) => p.hue >= 0).map((p) => ({ p: p, from: up(tops[p.name].head) })).concat(running ? [{ p: this.MINER, from: up(minerG.head) }] : []);
+    const fans = senders.filter((x) => conns(x.p.name) > 0).map((x) => ({ d: S.rise(x.from, S.home), color: hueOf(x.p), w: x.p.name === 'xmrig' ? 2.2 : 0.9 + Math.sqrt(conns(x.p.name)) * 0.3, op: dimP(x.p.name) }));
+    // A program that reaches nobody any more keeps a stub of its thread, capped.
+    const stubs = senders.filter((x) => conns(x.p.name) === 0).map((x) => ({ d: 'M' + f(x.from[0]) + ',' + f(x.from[1]) + 'v-26m-6,0h12', color: hueOf(x.p), op: dimP(x.p.name) }));
+
+    // Files sheet, and the tray beside it where quarantined files sit.
+    const lit = Math.round((st.scan || 0) * 82);
+    const roots = progs.filter((p) => p.folder != null).map((p) => ({ p: p, src: S.at(p.folder, 0.5, 4 + this.PROGRAMS.filter((x) => x.folder != null).indexOf(p) * 5), to: tops[p.name].foot }));
+    const seed = S.at(1, 0.45, 8);
+    const ties = roots.map((x) => ({ d: S.rise(x.src.pt, x.to), color: hueOf(x.p), w: 1.1, glow: 0, op: 0.75 * dimP(x.p.name) })).concat(running && threat ? [{ d: S.rise(seed.pt, minerG.foot), color: B, w: 2.2, glow: 7, op: dimP('xmrig') }] : []);
+    const seeds = roots.map((x) => ({ d: x.src.quad, color: hueOf(x.p), op: dimP(x.p.name) })).concat(threat ? [{ d: seed.quad, color: B, op: 1 }] : []);
+    const vault = ['xmrig'].concat(this.PROGRAMS.map((p) => p.name)).filter(kept);
+    const strips = this.FOLDERS.map((x, i) => {
+      const s0 = S.strips[i], small = i >= 2, lx = small ? 650 : s0.left[0] - (i === 1 ? 32 : 0), ly = small ? 643 + (4 - i) * 15 : 644;
+      return { hit: s0.hit, ring: is('folder', i) ? 0.9 : 0, label: x.short, n: num(x.n), x: f(lx), y: f(ly), ink: threat && i === 1 ? B : HI,
+        leader: small ? 'M' + f(s0.front[0]) + ',' + f(s0.front[1] + 2) + 'L' + f(s0.front[0]) + ',' + f(ly - 4) + 'L' + 645 + ',' + f(ly - 4) : '', pick: pick('folder', i), aria: x.name + ': ' + num(x.n) + ' files' };
+    });
+
+    // Side column, overview: the head of each layer's list.
+    const progRow = (p) => { const c = conns(p.name), bad = p.name === 'xmrig', cpu = cpuNow[p.name], ps = paused(p.name);
+      return { name: p.name, sub: ps ? 'paused' : cut(p.name) ? 'cut off' : p.n > 1 ? '×' + p.n : '', a: cpu + '%', b: num(p.mem) + ' MB', c: c ? String(c) : '·', color: hueOf(p), round: '0', ink: bad ? B : HI,
+        op: dimP(p.name), on: focus === p.name ? 'var(--raise)' : 'transparent', pick: pickProg(p.name), aria: p.name + ': ' + cpu + '% CPU, ' + p.mem + ' MB, ' + plural(c, 'connection', 'connections') }; };
+    const placeRow = (pl) => { const bad = pl.lead === 'xmrig' && pl.n > 0, who = pl.blocked ? 'blocked' : pl.n ? pl.progs.map((x) => x[0]).join(', ') : 'cut off';
+      return { name: pl.name, sub: pl.p.cc, a: who, b: '', c: pl.n ? String(pl.n) : '·', n: pl.n, bad: bad, color: pl.n ? hueOf(byName[pl.lead]) : M, round: '50%', ink: bad ? B : pl.n ? HI : FG,
+        op: focus && !cnt(pl, focus) ? 0.3 : 1, on: is('place', pl.name) ? 'var(--raise)' : 'transparent', pick: pick('place', pl.name), aria: pl.name + ', ' + pl.p.cc + ': ' + (pl.n ? plural(pl.n, 'connection', 'connections') + ' from ' + who : who) }; };
+    const table = (running ? [this.MINER] : []).concat(progs).map(progRow).slice(0, 6);
+    const placeAll = places.map(placeRow).sort((a, b) => (b.bad ? 1e6 : b.n) - (a.bad ? 1e6 : a.n));
+    const folders = this.FOLDERS.map((x, i) => ({ name: x.name, n: num(x.n), bar: Math.max(2, (x.n / 20568) * 100) + '%', ink: threat && i === 1 ? B : FG, state: threat && i === 1 ? '1 threat' : '', pick: pick('folder', i), on: is('folder', i) ? 'var(--raise)' : 'transparent' }));
+    const changes = st.log.filter(has).slice().reverse();
+    const log = changes.map((id) => ({ t: 'now', text: spec(id, opt(id)).past, res: 'done', ink: K }))
+      .concat(st.scanned ? [{ t: 'now', text: (first ? 'First scan' : 'Scan') + ' of 22,085 files', res: threat ? '1 threat' : 'clean', ink: threat ? B : K }] : [])
+      .concat(first ? [{ t: '18:31', text: 'Foil installed, watching programs and network', res: 'done', ink: K }]
+        : [{ t: '16:44', text: 'Checked 2 new files in ~/.local/share/applications', res: 'clean', ink: K }, { t: '09:04', text: 'Updated virus signatures', res: 'done', ink: K }, { t: '01:47', text: 'Daily scan of 22,085 files', res: 'clean', ink: K }])
+      .slice(0, 4);
+
+    // The thread of whatever is selected, read from the top layer down: where it talks, what runs, which file.
+    const row = (layerName, o) => ({ layer: layerName, round: layerName === 'Network' ? '50%' : layerName === 'Programs' ? '0' : '2px', color: M, ink: FG, weight: 400, sub: '', act: '', actInk: FG, run: nop, pick: nop, ...o });
+    const lace = (rows) => rows.map((r, i) => ({ ...r, hasAct: !!r.act, lineTop: i === 0 ? '20px' : '0', lineBot: i === rows.length - 1 ? 'calc(100% - 20px)' : '0' }));
+    const fileRow = (p) => row('Files', { text: p.file, color: p.folder != null ? hueOf(p) : M, act: has('check:' + p.name) ? '' : 'Check', run: () => apply('check:' + p.name, 0),
+      sub: has('check:' + p.name) ? 'Checked just now, clean' : p.folder == null ? 'Outside your folders, not scanned' : unscanned ? 'Not scanned yet' : 'Scanned, clean', pick: p.folder != null ? pick('folder', p.folder) : nop });
+    const act = (label, key, run, ink, wide) => ({ label: label, key: key, ink: ink || FG, edge: ink || 'var(--line)', run: run || nop, basis: wide ? '100%' : '128px' });
+    const flip = (id, key, label, ink, direct) => (has(id) ? act(spec(id, 0).back, key, undo(id)) : act(label, key, direct ? toggle(id) : ask(id), ink));
+    // The last 24 measurements of one cell, newest on the right.
+    const trace = (base, k) => { let dd = ''; const now = st.tick, liveOn = this.props.live ?? true, top = Math.max(4, base * 1.25);
+      for (let i = 0; i < 24; i++) { const t = now - 23 + i, v = liveOn ? base * (1 + 0.18 * Math.sin(t * (1.3 + (k % 7) * 0.37))) : base; dd += (i ? 'L' : 'M') + (i * 4).toFixed(0) + ',' + (22 - 20 * Math.min(1, v / top)).toFixed(1); }
+      return dd; };
+    const tile = (k, v, o) => ({ k: k, v: v, spark: '', bar: '0%', ink: HI, color: FG, ...o });
+    const useTiles = (p) => { const bad = p.name === 'xmrig', k = bad ? 3 : Math.max(0, S.stand.findIndex((q) => q.top && q.prog === p)), ps = paused(p.name);
+      return [tile('CPU', cpuNow[p.name] + '%', { spark: ps ? 'M0,22L92,22' : trace(bad ? 96 : p.cpu[0], k), color: bad ? B : hueOf(p), ink: bad ? B : HI }), tile('Memory', num(p.mem) + ' MB', { bar: Math.max(2, Math.min(100, p.mem / 12)) + '%', color: bad ? B : hueOf(p) }), tile('Processes', String(p.n))]; };
+    const second = act('Second opinion', 'a'), show = act('Show in files', 'o');
+    let d = null;
+    if (inc) {
+      const pl = places.find((x) => x.name === 'Miami'), ps = paused('xmrig');
+      d = { kind: 'Needs you · crypto miner' + (ps ? ' · paused' : ''), tone: B, title: 'xmrig', text: '',
+        chain: [
+          row('Network', talking ? { text: 'Miami, US', sub: '1 connection', color: B, ink: B, act: 'Block…', actInk: B, run: ask('block:Miami') }
+            : pl && pl.blocked ? { text: 'Miami, US', sub: 'Blocked by Foil', act: 'Remove', run: undo('block:Miami') } : { text: 'No connections', sub: running ? 'It reaches nobody' : 'Nothing is running' }),
+          row('Programs', running ? { text: 'xmrig · 21877', sub: ps ? 'Paused' : 'Mining crypto currency', color: B, ink: B, weight: 700, act: 'Stop…', actInk: B, run: ask('stop:xmrig') } : { text: 'Not running', sub: 'Stopped just now' }),
+          row('Files', threat ? { text: '~/Downloads/xmrig', sub: 'Multios.Coinminer.Miner', color: B, ink: B, weight: running ? 400 : 700, act: 'Quarantine…', actInk: B, run: ask('quarantine:xmrig') } : { text: '~/Downloads/xmrig', sub: kept('xmrig') ? 'In quarantine' : 'Deleted', pick: pick('vault', 0) }),
+        ], tiles: running ? useTiles(this.MINER) : [], lamp: B,
+        actions: (running && threat ? [act('Stop and quarantine…', 'Enter', ask('remove:xmrig'), B, true)] : []).concat(running ? [flip('pause:xmrig', 'p', 'Pause', null, true)] : []).concat([second, show]) };
+    } else if (focus) {
+      const p = byName[focus], to = talks(focus).slice().sort((a, b) => cnt(b, focus) - cnt(a, focus)), c = conns(focus), hue = p.hue < 0 ? FG : hueOf(p), sys = !p.block, ps = paused(focus), ct = cut(focus) || (isolated && p.hue >= 0);
+      d = { kind: sys ? 'System program · looks fine' : 'Running program · ' + (ps ? 'paused' : ct ? 'cut off' : 'looks fine'), tone: M, lamp: ps || ct ? M : K, title: p.name, text: sys ? 'Part of the system. Foil does not stop or remove it.' : '', tiles: useTiles(p),
+        chain: [
+          row('Network', c ? { text: to.map((pl) => pl.name).join(', '), sub: plural(c, 'connection', 'connections'), color: hue, pick: pick('place', to[0].name) } : { text: ct ? 'Cut off from the network' : 'Nobody outside this computer', sub: ct ? 'By Foil' : 'No connections' }),
+          row('Programs', { text: p.name + ' · ' + p.pid, sub: ps ? 'Paused by Foil' : 'No sign of malware', color: hue, ink: HI, weight: 700 }),
+          fileRow(p),
+        ],
+        actions: [second, show].concat(sys ? [] : [flip('pause:' + focus, 'p', 'Pause', null, true)]
+          .concat(p.hue >= 0 && !isolated ? [flip('cut:' + focus, 'x', 'Cut off…')] : [])
+          .concat([act('Stop…', 's', ask('stop:' + focus))])
+          .concat(PKG[focus] ? [act('Uninstall…', 'u', ask('uninstall:' + focus))] : p.file.startsWith('~') ? [act('Remove…', 'u', ask('remove:' + focus))] : [])) };
+    } else if (sel && sel.t === 'place' && places.some((pl) => pl.name === sel.i)) {
+      const pl = places.find((x) => x.name === sel.i), p = pl.p, list = pl.blocked || isolated ? pl.alive : pl.progs.length ? pl.progs : pl.alive, single = list.length === 1 ? byName[list[0][0]] : null, bad = pl.lead === 'xmrig' && pl.n > 0;
+      d = { kind: pl.blocked ? 'Place · blocked' : bad ? 'Place · a suspicious program talks here' : pl.n ? 'Place' : 'Place · cut off', tone: bad ? B : M, lamp: bad ? B : pl.n ? K : M, title: p.name + ', ' + p.cc, text: '',
+        tiles: [tile('Connections', String(pl.n), { color: pl.n ? hueOf(byName[pl.lead]) : M, bar: Math.min(100, pl.n * 5) + '%' }), tile('Programs', String(pl.progs.length)), tile('Address', IP[p.name], { ink: FG })],
+        chain: [row('Network', { text: p.name + ', ' + p.cc, sub: pl.blocked ? 'Blocked by Foil, ' + (opt('block:' + p.name) ? 'kept' : 'until restart') : plural(pl.n, 'connection', 'connections'), color: pl.n ? hueOf(byName[pl.lead]) : M, ink: bad ? B : HI, weight: 700 })]
+          .concat(list.map((x) => { const g = byName[x[0]]; return row('Programs', { text: g.name + ' · ' + g.pid, sub: pl.n ? plural(x[1], 'connection', 'connections') + ' here' : 'Talked here', color: hueOf(g), ink: g.name === 'xmrig' ? B : FG, pick: pickProg(g.name) }); }))
+          .concat(single ? [single.name === 'xmrig' ? row('Files', { text: '~/Downloads/xmrig', sub: threat ? 'Threat found by the virus scanner' : 'In quarantine', color: B, ink: threat ? B : FG, pick: toIncident }) : fileRow(single)] : []),
+        actions: (bad ? [act('Review this', 'r', toIncident, B, true)] : []).concat([flip('block:' + p.name, 'b', 'Block…'), second]) };
+    } else if (sel && sel.t === 'folder') {
+      const x = this.FOLDERS[sel.i], bad = threat && sel.i === 1, from = (running && threat && sel.i === 1 ? [this.MINER] : []).concat(progs.filter((p) => p.folder === sel.i));
+      const reach = places.filter((pl) => from.some((p) => cnt(pl, p.name))), cn = from.reduce((a, p) => a + conns(p.name), 0);
+      d = { kind: bad ? 'Folder · 1 threat' : unscanned ? 'Folder · not scanned yet' : 'Folder · clean', tone: bad ? B : M, lamp: bad ? B : unscanned ? M : K, title: x.name, text: '',
+        tiles: [tile('Files', num(x.n), { bar: Math.max(2, (x.n / 20568) * 100) + '%' }), tile('Last scan', unscanned ? 'never' : st.scanned ? 'just now' : '17 h ago'), tile('Running here', String(from.length))],
+        chain: [row('Network', cn ? { text: reach.map((pl) => pl.name).join(', '), sub: plural(cn, 'connection', 'connections') + ' from programs here', color: FG } : { text: 'Nothing here talks to the network' })]
+          .concat(from.length ? from.map((p) => row('Programs', { text: p.name + ' · ' + p.pid, sub: paused(p.name) ? 'Paused' : cpuNow[p.name] + '% CPU', color: hueOf(p), ink: p.name === 'xmrig' ? B : FG, pick: pickProg(p.name) })) : [row('Programs', { text: 'Nothing runs from here' })])
+          .concat([row('Files', { text: x.name, sub: bad ? 'xmrig matches a known virus signature' : unscanned ? 'Waits for the virus scanner' : 'Nothing found in the last scan', color: bad ? B : FG, ink: bad ? B : HI, weight: 700 })]),
+        actions: (bad ? [act('Review the threat', 'r', toIncident, B, true)] : [act('Scan this folder', 'Enter', scanNow)]).concat([show, act('Stop watching', '')]) };
+    } else if (sel && sel.t === 'vault') {
+      d = { kind: 'Quarantine', tone: M, lamp: M, title: vault.length ? plural(vault.length, 'file', 'files') + ' held' : 'Nothing held', text: vault.length ? 'Held where it cannot run. Put it back, or delete it for good.' : 'Files you quarantine are held here, where they cannot run. Nothing is deleted until you say so.', tiles: [],
+        chain: vault.map((n) => row('Files', { text: fileOf(n).split('/').pop(), sub: 'From ' + fileOf(n).slice(0, fileOf(n).lastIndexOf('/')), color: n === 'xmrig' ? B : FG, ink: HI, act: 'Put back', run: undo(has('remove:' + n) ? 'remove:' + n : 'quarantine:' + n) })),
+        actions: vault.length ? [act(vault.length === 1 ? 'Delete for good…' : 'Delete all…', 'd', ask('purge:' + vault[0]), B, true)] : [] };
+    } else if (sel && sel.t === 'changes') {
+      d = { kind: 'What Foil changed', tone: M, lamp: changes.length ? A : M, title: changes.length ? plural(changes.length, 'change', 'changes') : 'No changes', text: changes.length ? '' : 'Everything Foil blocks, stops, pauses or moves is listed here, with the way back.', tiles: [],
+        chain: changes.map((id) => { const s = spec(id, opt(id)), back = !!s.back;
+          return row(s.layer, { text: s.past, sub: back ? (s.opts.length && s.opts[0] === 'Until restart' ? (opt(id) ? 'Kept until you remove it' : 'Until restart') : 'Just now') : 'Cannot be undone', color: FG, ink: HI, act: back ? s.back : '', run: undo(id) }); }),
+        actions: [] };
+    } else if (sel && sel.t === 'check') {
+      const c = checks[sel.i];
+      const text = ['ClamAV scans five folders once a day, and new files as they arrive.', 'Every running program is checked for what malware on Linux does.', 'Ports that other computers can reach are flagged until you approve them.', 'ufw blocks incoming connections you did not allow.', 'Signatures older than 3 days are refreshed.', 'The fast scanner keeps signatures in memory, so scans start at once.'][sel.i];
+      const own = sel.i === 0 ? [act(noScanner ? 'Install the virus scanner…' : 'Scan now', noScanner ? 'Enter' : 'Space', scanNow, null, noScanner), act('Add folder', 'f')]
+        : sel.i === 3 && fwOff ? [act('Turn the firewall on…', 'Enter', ask('firewall'), W, true)]
+        : sel.i >= 4 && noScanner ? [act('Install the virus scanner…', 'Enter', ask('install'), W, true)] : [];
+      d = { kind: 'Check · ' + c.value, tone: c.loud ? c.tone : M, lamp: c.tone, title: c.name, text: text, chain: [], tiles: [], actions: own.concat([second]) };
+    }
+
+    // A whole layer as a list.
+    const lrow = (o) => ({ sub: '', a: '', b: '', c: '', color: 'transparent', round: '0', ink: HI, on: 'transparent', pick: nop, aria: o.name, ...o });
+    let L = null;
+    if (layer === 1) {
+      const sort = st.sort, base = (p) => (p.name === 'xmrig' ? 1e3 : p.cpu[0]);
+      let list = (running ? [this.MINER] : []).concat(all);
+      if (sort === 'memory') list = list.slice().sort((a, b) => b.mem - a.mem);
+      else if (sort === 'talking') list = list.filter((p) => conns(p.name)).sort((a, b) => conns(b.name) - conns(a.name));
+      else list = list.slice().sort((a, b) => base(b) - base(a));
+      const talkers = all.filter((p) => conns(p.name)).length + (talking ? 1 : 0);
+      L = { kind: 'Layer', title: 'Programs', text: '315 processes are running. ' + plural(talkers, 'program talks', 'programs talk') + ' to the network.', grid: '8px minmax(0, 1fr) 36px 62px 26px', cols: ['cpu', 'mem', 'net'],
+        chips: [['busy', 'Busiest'], ['memory', 'Most memory'], ['talking', 'Talking']].map((x) => ({ label: x[1], pressed: sort === x[0], ink: sort === x[0] ? A : FG, edge: sort === x[0] ? A : 'var(--line)', pick: () => this.setState({ sort: x[0] }) })),
+        rows: list.map(progRow), foot: sort === 'talking' ? '' : '97 more programs, all idle', act: null };
+    } else if (layer === 2) {
+      L = { kind: 'Layer', title: 'Network', text: isolated ? 'This computer is cut off. Nothing gets in or out.' : plural(total, 'connection', 'connections') + ' to ' + plural(reached, 'place', 'places') + '. Nothing is listening for others.', grid: '8px auto minmax(0, 1fr) 0 26px', cols: ['from', '', ''], chips: [], rows: placeAll,
+        foot: plural(places.filter((pl) => pl.blocked).length, 'place', 'places') + ' blocked', act: flip('isolate', '', 'Cut this computer off…') };
+    } else if (layer === 0) {
+      L = { kind: 'Layer', title: 'Files', text: unscanned ? '22,085 files in 5 folders wait for their first scan.' : '22,085 files in 5 folders, scanned once a day and as new files arrive.', grid: '8px minmax(0, 1fr) 70px 0 58px', cols: ['', '', 'files'], chips: [],
+        rows: this.FOLDERS.map((x, i) => lrow({ name: x.name, a: threat && i === 1 ? '1 threat' : unscanned ? 'waiting' : 'clean', c: num(x.n), color: threat && i === 1 ? B : M, round: '2px', ink: threat && i === 1 ? B : HI, pick: pick('folder', i), aria: x.name + ': ' + num(x.n) + ' files' })),
+        foot: '', act: act('Quarantine (' + vault.length + ')', '', pick('vault', 0)) };
+    } else if (sel && sel.t === 'keys') {
+      L = { kind: 'Help', title: 'Keys', text: 'Everything works without the mouse.', grid: '0 minmax(0, 1fr) 0 0 64px', cols: ['', '', ''], chips: [], act: null,
+        rows: [['Move between things', 'Tab'], ['Open, or confirm', 'Enter'], ['Back, or cancel', 'Esc'], ['Search all three layers', '/'], ['Network, programs, files', '1 2 3'], ['Scan now, or stop the scan', 'Space'], ['Review what needs you', 'r'], ['Pause or resume the program', 'p'], ['Stop the program', 's'], ['Cut it off from the network', 'x'], ['Uninstall or remove it', 'u'], ['Block the place', 'b'], ['Ask for a second opinion', 'a'], ['Show in file manager', 'o'], ['Add a folder to scan', 'f'], ['Settings', ',']].map((x) => lrow({ name: x[0], c: x[1], ink: FG })), foot: '' };
+    }
+
+    // Search reaches into all three layers at once.
+    const q = st.search, searching = q !== null;
+    let results = [];
+    if (searching) {
+      const idx = (running ? [{ tag: 'Programs', name: 'xmrig', sub: 'suspicious, from ~/Downloads', ink: B, to: { t: 'incident' } }] : [])
+        .concat(threat ? [{ tag: 'Files', name: '~/Downloads/xmrig', sub: 'threat', ink: B, to: { t: 'incident' } }] : [])
+        .concat(talking ? [{ tag: 'Network', name: 'Miami', sub: 'US · xmrig', ink: B, to: { t: 'place', i: 'Miami' } }] : [])
+        .concat(all.map((p) => ({ tag: 'Programs', name: p.name, sub: p.file, to: { t: 'prog', i: p.name } })))
+        .concat(places.filter((pl) => !(pl.name === 'Miami' && talking)).map((pl) => ({ tag: 'Network', name: pl.name, sub: pl.p.cc + ' · ' + (pl.blocked ? 'blocked' : pl.alive.map((y) => y[0]).join(', ')), to: { t: 'place', i: pl.name } })))
+        .concat(this.FOLDERS.map((x, i) => ({ tag: 'Files', name: x.name, sub: num(x.n) + ' files', to: { t: 'folder', i: i } })))
+        .concat(vault.map((n) => ({ tag: 'Files', name: fileOf(n).split('/').pop(), sub: 'in quarantine', to: { t: 'vault', i: 0 } })));
+      const s = q.trim().toLowerCase();
+      const rank = (x) => { const n = x.name.toLowerCase(); return n.startsWith(s) ? 0 : n.includes(s) ? 1 : x.sub.toLowerCase().includes(s) ? 2 : 9; };
+      results = (s ? idx.filter((x) => rank(x) < 9).sort((a, b) => rank(a) - rank(b)) : idx.filter((x) => x.ink).concat(idx.filter((x) => !x.ink).slice(0, 5))).slice(0, 8);
+    }
+    const hit = Math.min(st.hit, Math.max(0, results.length - 1));
+    const onSearchKey = (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); this.setState({ hit: Math.max(0, Math.min(results.length - 1, hit + (e.key === 'ArrowDown' ? 1 : -1))) }); }
+      else if (e.key === 'Enter' && results[hit]) go(results[hit].to);
+      else if (e.key === 'Escape') this.setState({ search: null });
+    };
+
+    // Keys follow what the page offers.
+    const map = {};
+    if (d) d.actions.concat(d.chain.filter((r) => r.act).map((r) => ({ key: { 'Block…': 'b', 'Stop…': 's', 'Quarantine…': 'q' }[r.act] || '', run: r.run }))).forEach((x) => { if (x.key && x.key.length === 1 && !map[x.key]) map[x.key] = x.run; });
+    this.acts = { asking: !!asked, map: map, back: () => (asked ? this.setState({ ask: null }) : go(null)), search: () => this.setState({ search: '', hit: 0, ask: null }), scan: toggleScan, review: () => { if (open) go({ t: 'incident' }); },
+      layer: (i) => pick('layer', i)(), keys: pick('keys', 0),
+      enter: () => { if (asked) runAsk(); else if (d && d.actions[0] && d.actions[0].key === 'Enter') d.actions[0].run(); } };
+
+    const mine = !first && focus && Dy.paths[focus];
+    const lop = [0, 1, 2].map((i) => (layer === null || layer === i ? 1 : 0.26)), thr = layer === null ? 1 : 0.3;
+    return {
+      boot: st.booted ? '' : 'boot', tone: tone, verdict: verdict, verdictSub: verdictSub, checks: checks, scanLabel: noScanner ? 'Set up scanning…' : scanning ? 'Stop scan' : 'Scan now', toggleScan: toggleScan,
+      attention: open > 0 && !scanning, reviewLabel: 'Review ' + open, review: this.acts.review, needList: needList, showNeeds: needList.length > 0,
+      showSearchBtn: !searching, searching: searching, openSearch: this.acts.search, query: q || '', onQuery: (e) => this.setState({ search: e.target.value, hit: 0 }), onSearchKey: onSearchKey,
+      results: results.map((x, i) => ({ tag: x.tag, name: x.name, sub: x.sub, ink: x.ink || HI, on: i === hit ? 'var(--raise)' : 'transparent', pick: () => go(x.to) })), noResults: searching && !results.length,
+      keysPick: this.acts.keys, changesPick: pick('changes', 0), changesLabel: changes.length ? plural(changes.length, 'change', 'changes') : 'All of it',
+      sheet0: S.sheets[0], sheet1: S.sheets[1], sheet2: S.sheets[2], postsBack: S.postsBack, postsFront: S.postsFront, lop0: lop[0], lop1: lop[1], lop2: lop[2], thr: thr,
+      pickL0: pick('layer', 0), pickL1: pick('layer', 1), pickL2: pick('layer', 2), ring0: layer === 0 ? 0.9 : 0, ring1: layer === 1 ? 0.9 : 0, ring2: layer === 2 ? 0.9 : 0,
+      c0: f(S.notch[0] - 1), c1: f(S.notch[1] - 1), c2: f(S.notch[2] - 1), k0: f(S.notch[0] + 4), k1: f(S.notch[1] + 4), k2: f(S.notch[2] + 4),
+      n0: f(S.notch[0] + 15), n0b: f(S.notch[0] + 32), n1: f(S.notch[1] + 15), n1b: f(S.notch[1] + 32), n2: f(S.notch[2] + 15), n2b: f(S.notch[2] + 32), n2c: f(S.notch[2] + 48),
+      filesNote: scanning ? Math.round((st.scan || 0) * 100) + '% scanned' : threat ? '1 threat' : unscanned ? 'not scanned yet' : '22,085 clean', filesInk: threat && !scanning ? B : M,
+      progNote: running ? '1 suspicious' : '315 running', progInk: running ? B : M, netNote: isolated ? 'cut off' : plural(total, 'connection', 'connections'), netNote2: isolated ? 'nothing in or out' : plural(reached, 'place', 'places'),
+      cellsDim: S.cols.slice(lit).join(''), cellsLit: S.cols.slice(0, lit).join(''), cellsOp: unscanned ? 0.13 : 0.32, sweep: scanning ? S.sweep(Math.min(81, lit)) : '', beam: scanning ? S.beam(Math.min(81, lit)) : '', seeds: seeds, ties: ties, strips: strips,
+      tray: S.tray, trayPick: pick('vault', 0), trayRing: is('vault', 0) ? 0.9 : 0, trayNote: String(vault.length), trayInk: vault.length ? HI : M, held: vault.map((n, i) => ({ d: S.tray.cell(i), color: n === 'xmrig' ? B : FG })), moved: kept('xmrig') ? S.rise(seed.pt, S.tray.pt(0)) : '',
+      idle: S.idle + freed, idleOp: focus || quiet ? 0.07 : 0.16, fields: fields, pillars: pillars, heads: heads, fans: fans, stubs: stubs,
+      dots: S.dots, grat: S.grat, hx: f(S.home[0]), hy: f(S.home[1]), shut: isolated ? 1 : 0, beat: isolated ? 0 : 1, arcs: arcs, drawn: arcs.filter((a) => a.d),
+      table: table, placeRows: placeAll.slice(0, 5), placesAll: 'All ' + places.length, folders: folders, log: log,
+      dayAll: first ? Dy.recent : Dy.all, dayTop: first ? '' : Dy.top, dayOp: mine ? 0.22 : 0.6, dayTopInk: mine ? FG : A, dayTopOp: mine ? 0.22 : 1, dayMine: mine || '', dayMineInk: mine ? hueOf(byName[focus]) : FG,
+      dayNote: first ? 'watching since 18:31' : mine ? focus + ' · busiest 16:47' : 'busiest 16:47 with 191 · 1 scan · 0 ports opened', showMarks: !first,
+      showOverview: !d && !L && !asked, showDetail: !!d && !asked, showList: !!L && !asked, showAsk: !!asked, back: this.acts.back,
+      askTitle: asked ? asked.title : '', askText: asked ? asked.text : '', askCmd: asked ? asked.cmd : '', askYes: asked ? asked.yes : '', askInk: asked && asked.bad ? B : A, runAsk: runAsk,
+      askOpts: asked ? asked.opts.map((x, i) => ({ label: x, pressed: st.opt === i, ink: st.opt === i ? A : FG, edge: st.opt === i ? A : 'var(--line)', pick: () => this.setState({ opt: i }) })) : [], hasOpts: !!asked && asked.opts.length > 0,
+      askNote: asked ? (asked.pass ? 'Asks for your password. ' : '') + (asked.back ? 'Undo with “' + asked.back + '”.' : asked.bad && !asked.soft ? 'There is no way back from this.' : '') : '',
+      dKind: d ? d.kind : '', dTone: d ? d.tone : M, dLamp: d ? d.lamp : M, dTitle: d ? d.title : '', dText: d ? d.text : '', hasText: !!d && !!d.text, dTiles: d ? d.tiles : [], hasTiles: !!d && d.tiles.length > 0,
+      dChain: d ? lace(d.chain) : [], hasChain: !!d && d.chain.length > 0, dActions: d ? d.actions.map((a) => ({ ...a, hasKey: !!a.key })) : [],
+      lKind: L ? L.kind : '', lTitle: L ? L.title : '', lText: L ? L.text : '', lGrid: L ? L.grid : '8px 1fr 0 0 0', lA: L ? L.cols[0] : '', lB: L ? L.cols[1] : '', lC: L ? L.cols[2] : '', lChips: L ? L.chips : [], lRows: L ? L.rows : [], lFoot: L ? L.foot : '',
+      hasLAct: !!L && !!L.act, lActLabel: L && L.act ? L.act.label : '', lActRun: L && L.act ? L.act.run : nop,
+    };
+  }
+}
+</script>
+</body>
+</html>

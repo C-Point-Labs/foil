@@ -102,7 +102,7 @@ pub struct OpenPort {
     pub exe: Option<String>,
     /// The local address it listens on: "0.0.0.0" or "::" for every one.
     pub bound: String,
-    /// The user it runs as: "mtolhuijs", "root".
+    /// The user it runs as: "ada", "root".
     pub user: String,
 }
 
@@ -682,7 +682,7 @@ pub fn revision() -> u64 {
     crate::live::get().revision() + crate::setup::revision()
 }
 
-/// The fixed model behind the design mock-up (`design/atlas-mockup.dc.html`).
+/// The fixed model behind the design mock-up (`design/strata/Strata.dc.html`).
 pub fn demo() -> Model {
     // Documentation addresses only (RFC 5737, RFC 3849).
     let exe = |program: &str| match program {

@@ -1,0 +1,39 @@
+# Running programs
+
+The middle sheet of the window is every running program: a block per program, a pillar as tall as its processor use, a thread up to the places it talks to and a thread down to the folder its program file is in. **Programs** beside it (or `2`) opens a page with every running program: those with a sign first, then the busiest, each with its processor use (since it started) and memory. Foil reads them from `/proc`, as you and without privileges, only while that page or a program's page is open (every few seconds then); nothing reads them in the background, and the verdict only names a suspicious program from the last time you looked. Search finds any program by name or program file. ClamAV knows files; these are the signs of what malware does once it runs:
+
+| Sign | Weight | Left out on purpose |
+|---|---|---|
+| Runs from a program file that was deleted and not replaced | strong from a temporary folder or a hidden file, notable otherwise | a program updated while it runs (a file is at its path again) |
+| Runs from memory only (`/memfd:`) | strong | Docker's `runc` |
+| Runs from `/tmp` or `/var/tmp` | notable; strong from `/dev/shm` or a hidden folder in `/tmp` | AppImages (`/tmp/.mount_…`), `go run`, `cargo install` |
+| Its command line poses as a kernel thread (`[kworker/0:1]`) | strong | the kernel's own threads |
+| Named like a system program (`sshd`, `systemd`, `crond`…) but runs another file | strong | the packaged program itself |
+| Mines crypto currency: a known miner's name, or a mining pool (`stratum+tcp://`) in its arguments | strong | |
+| A shell or interpreter whose input or output is a connection to another computer (a reverse shell) | strong | connections to this computer |
+| Its command line opens a raw connection (`> /dev/tcp/HOST/PORT`, `nc -e`, `socat exec:`) or decodes hidden code into a shell | strong while it is connected to another computer, notable otherwise (a script passed around as text reads the same) | programs that only mention these (`grep`) |
+| Its command line downloads a script into a shell (`curl … \| sh`) | notable | |
+| A library forced in with `LD_PRELOAD` from an unusual place | strong from a temporary folder, a hidden or a missing file; notable otherwise | the system's library folders, `/opt`, Steam's overlay |
+| Another program is attached to it as a debugger is | notable | gdb, lldb, strace, ltrace, rr, valgrind, perf |
+| A program file in `/usr` that no installed package put there (from pacman's own list) | notable | `/usr/local` |
+| Has kept most of a processor core busy for 15 minutes or more | notable | programs from packages |
+
+A strong sign makes a program **suspicious** (action needed); two notable signs make it **doubtful** (worth a look); one notable sign is shown on the **Running programs** page but never counts. A program that sees other folders than Foil (a container, a Flatpak) is not judged by its paths. `/etc/ld.so.preload`, which forces libraries into every program on the computer, counts as action needed whenever it names one.
+
+Of other users' programs (system services, usually root) Foil sees only the name and the command line, so only the signs in those apply; the page says how many that are. A rootkit in the kernel hides programs from `/proc` itself, and Foil does not see those.
+
+A program's page lists what Foil saw (its program file, command line, user, use, parents and connections) and each sign in plain words, with:
+
+- **Pause** (`z`): your own programs only. The program stands still: it uses no processor and sends and answers nothing, but keeps its memory, its open files and its connections, so nothing in it is lost. **Resume** lets it run on from where it was. It is the careful first step when you are not sure yet.
+- **Stop** (`s`): your own programs only, exactly that process (by its id and start time, so a new program that took its id is never hit), after saying what happens. Foil cannot undo it.
+- **Quarantine its program file**: for a program file in your home folder. Foil moves it to the quarantine, where it cannot run; the program running from it keeps running until you stop it, and cannot be started again. **Put it back** undoes it.
+- **Uninstall**: for a program a package installed. Foil asks the package manager which package the file belongs to, shows the exact command (`sudo pacman -Rns <package>`) and opens your terminal with it. The package manager lists there what it would remove and asks before it does, and your password is asked in that terminal, not by Foil. Foil removes nothing itself.
+- **Check its program file**: a ClamAV scan of the file, while it is still there.
+- **This is expected**: Foil stops counting this program (by its program file, or its name when Foil cannot see the file); **Flag again** undoes it. Kept in `~/.config/foil/expected-programs.json`.
+- **Ask** for a second opinion: the agent explains what the program is and what Foil found; it does not decide. The **Running programs** page also asks about all flagged programs together, or about every program at once (one line per program file: name, file, user, count, use and signs, no command lines).
+
+From a terminal, `foil --processes` lists what counts, `--all` also the unusual and expected ones, `--json` everything as data; it exits 1 when a program looks suspicious.
+
+---
+
+[← Back to the README](../README.md)

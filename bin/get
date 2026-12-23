@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Install Foil straight from GitHub, or update it:
+#
+#   curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
+#
+# It gets what building Foil needs (GTK 4, libadwaita, Rust and git, with
+# pacman, and only what is missing), puts Foil's source in ~/.local/src/foil
+# and runs bin/install there, which builds Foil and installs it into your
+# home folder. Run the same line again to update.
+#
+# Everything after "bash -s --" goes to bin/install: --geoip, --no-helper,
+# --no-menu, --no-bar, --no-watch, and --uninstall to remove Foil again
+# (the source folder goes with it).
+#
+#   FOIL_SRC   where the source goes (default ~/.local/src/foil)
+#   FOIL_REPO  where it comes from (default the repository on GitHub)
+#   FOIL_REF   the branch or tag to install (default main)
+set -euo pipefail
+
+# All of it in one function, called on the last line: a download that broke
+# off half way runs nothing.
+main() {
+  local repo=${FOIL_REPO:-https://github.com/C-Point-Labs/foil.git}
+  local ref=${FOIL_REF:-main}
+  local src=${FOIL_SRC:-$HOME/.local/src/foil}
+
+  if ((EUID == 0)); then
+    echo "Run this as yourself, not as root or with sudo: Foil installs into your home folder and asks for your password itself when it needs it." >&2
+    exit 1
+  fi
+
+  local arg uninstall=0
+  for arg in "$@"; do
+    [[ $arg == --uninstall ]] && uninstall=1
+  done
+
+  if ((uninstall)); then
+    if [[ -x $src/bin/install ]]; then
+      # With the terminal as input, so its questions can be answered.
+      if (exec </dev/tty) 2>/dev/null; then
+        "$src/bin/install" --uninstall </dev/tty
+      else
+        "$src/bin/install" --uninstall
+      fi
+      remove_source "$src"
+    else
+      echo "Foil's source is not in $src, so there is nothing here to uninstall it with. Run bin/install --uninstall in the folder you installed it from." >&2
+      exit 1
+    fi
+    return
+  fi
+
+  # What building needs. Rust only when there is no cargo yet (rustup's
+  # counts too), so a toolchain of your own is left alone.
+  local -a missing=()
+  command -v git >/dev/null || missing+=(git)
+  command -v cargo >/dev/null || missing+=(rust)
+  command -v cc >/dev/null || missing+=(gcc)
+  command -v pkg-config >/dev/null || missing+=(pkgconf)
+  if command -v pkg-config >/dev/null; then
+    pkg-config --exists gtk4 2>/dev/null || missing+=(gtk4)
+    pkg-config --exists libadwaita-1 2>/dev/null || missing+=(libadwaita)
+  else
+    missing+=(gtk4 libadwaita)
+  fi
+  if ((${#missing[@]})); then
+    if command -v pacman >/dev/null; then
+      echo "Foil needs ${missing[*]} to build. Installing with pacman (asks for your password):"
+      sudo pacman -S --needed "${missing[@]}"
+    else
+      echo "Foil needs ${missing[*]} to build, and this computer has no pacman to get them with. Foil is made for Omarchy (Arch Linux); elsewhere, install GTK 4.14+, libadwaita 1.5+, Rust 1.89+ and git yourself and run this again." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -d $src/.git ]]; then
+    echo "Updating Foil's source in $src"
+    git -C "$src" fetch --quiet origin "$ref"
+    # Only ever forward: changes of your own in that folder stop the update
+    # instead of being thrown away.
+    if ! git -C "$src" merge --quiet --ff-only FETCH_HEAD; then
+      echo "The source in $src has changes of its own, so it was not updated. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
+      exit 1
+    fi
+  elif [[ -e $src ]]; then
+    echo "$src exists and is not Foil's source. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
+    exit 1
+  else
+    echo "Getting Foil's source into $src"
+    mkdir -p "$(dirname "$src")"
+    git clone --quiet --depth 1 --branch "$ref" "$repo" "$src"
+  fi
+
+  echo "Building Foil (a first build takes a few minutes)"
+  "$src/bin/install" "$@"
+}
+
+# The source folder, when it is the one this script made: a git checkout
+# with nothing in it that git does not know.
+remove_source() {
+  local src=$1
+  if [[ -d $src/.git && -z $(git -C "$src" status --porcelain 2>/dev/null) ]]; then
+    rm -rf -- "$src"
+    echo "Removed Foil's source ($src)."
+  else
+    echo "Kept $src: it holds changes of your own."
+  fi
+}
+
+main "$@"

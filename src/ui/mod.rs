@@ -2448,7 +2448,7 @@ impl App {
                 note.set_wrap(true);
                 w.unplaced.append(&note);
                 // One click puts them on the map; the download runs in the
-                // background and the globe fills when it is done.
+                // background and the map fills when it is done.
                 let map_cmd = match (&map_task, &map_offer) {
                     (crate::setup::Task::Running { doing, .. }, _) => {
                         let l = gtk::Label::new(Some(doing));
@@ -3333,11 +3333,10 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         }
     });
 
-    // Size classes. The inspector is a column (400 px, 440 from 2000) only
-    // when each drawing beside it still gets about 680 px: its minimum
-    // diameter with label columns wide enough for a place name. Below
-    // 1760 it slides over the drawings; below 1200 the globe and the disc
-    // stack, rather than squeeze; at 520 and below it takes the full width.
+    // Size classes. The inspector is a column (400 px, 440 from 2000)
+    // beside the stage while the stage keeps room for its sheets and their
+    // names; below 1100 it slides over the stage, and at 520 and below it
+    // takes the full width.
     let bp = |cond: &str| {
         let b = adw::Breakpoint::new(adw::BreakpointCondition::parse(cond).expect("condition"));
         window.add_breakpoint(b.clone());

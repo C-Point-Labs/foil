@@ -92,9 +92,14 @@ impl Geo {
         let s = (room / stack).min(w / (SHEET_MIN + SIDE)).max(0.3);
         let sheet = (w / s - SIDE).clamp(SHEET_MIN, SHEET_MAX);
         let spare = (room - stack * s).max(0.0);
+        // Left of the sheets stand their names, which do not shrink with the
+        // drawing: a small drawing moves over to leave them their room.
+        let centred = (w - (sheet + SIDE) * s) / 2.0 + 40.0 * s;
+        let named = 132.0 - (D * KY * s - 60.0) * KX / KY;
+        let most = w - (sheet + D * KX) * s - 4.0;
         Geo {
             s,
-            ox: (w - (sheet + SIDE) * s) / 2.0 + 40.0 * s,
+            ox: centred.max(named.min(most)),
             oy: spare / 2.0 + 6.0 + stack * s,
             w: sheet,
             gap,
@@ -528,27 +533,37 @@ fn caption(
     lit: bool,
 ) -> (f64, f64, f64, f64) {
     let pc = out.pc.clone();
-    let x = (g.ox - 32.0 * g.s).max(4.0);
-    let mut y = g.p(0.0, D, z).1 + 2.0;
-    let top = y;
     let name = pen::text(&pc, title, NAME, true);
     let (nw, nh) = pen::size(&name);
-    out.text(&name, x, y, t.strong);
     let hint = pen::text(&pc, key, 0.72, false);
     let (kw, kh) = pen::size(&hint);
+    let lines: Vec<_> = notes
+        .iter()
+        .map(|(text, ink)| (pen::text(&pc, text, NOTE, false), *ink))
+        .collect();
+    let mut wide = nw + 17.0 + kw;
+    let mut tall = nh + 2.0;
+    for (l, _) in &lines {
+        let (lw, lh) = pen::size(l);
+        wide = wide.max(lw);
+        tall += lh + 1.0;
+    }
+    // Left of the sheet's slanting edge, clear of it down to its last line.
+    let top = g.p(0.0, D, z).1 + 2.0;
+    let edge = g.ox + (D * KY * g.s - 2.0 - tall) * KX / KY;
+    let x = (g.ox - 32.0 * g.s).min(edge - wide - 10.0).max(4.0);
+    let mut y = top;
+    out.text(&name, x, y, t.strong);
     let (bx, by, bw, bh) = (x + nw + 8.0, y + (nh - kh) / 2.0 - 1.0, kw + 9.0, kh + 2.0);
     cr.rectangle(bx.round() + 0.5, by.round() + 0.5, bw.round(), bh.round());
     pen::set_a(cr, t.muted, 0.6);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     out.text(&hint, bx + 5.0, by + 1.0, t.muted);
-    let mut wide = nw + 8.0 + bw;
     y += nh + 2.0;
-    for (text, ink) in notes {
-        let l = pen::text(&pc, text, NOTE, false);
-        let (lw, lh) = pen::size(&l);
-        out.text(&l, x, y, *ink);
-        wide = wide.max(lw);
+    for (l, ink) in &lines {
+        let (_, lh) = pen::size(l);
+        out.text(l, x, y, *ink);
         y += lh + 1.0;
     }
     let b = (x - 6.0, top - 5.0, wide + 12.0, y - top + 9.0);
@@ -875,8 +890,13 @@ impl Painter for Strata {
         let held = pen::text(&pc, "quarantine", NOTE, false);
         let n = pen::text(&pc, &m.quarantine.len().to_string(), NOTE, false);
         let (hw, hh) = pen::size(&held);
+        let (cw, _) = pen::size(&n);
         let at = g.p(tx0, td, z0);
-        let (lx, ly) = (at.0 + 4.0, at.1 - hh - 4.0);
+        // Inside the drawing, also where the tray reaches its edge.
+        let (lx, ly) = (
+            (at.0 + 4.0).min(w - hw - cw - 13.0).max(4.0),
+            at.1 - hh - 4.0,
+        );
         let some = !m.quarantine.is_empty();
         out.text(&held, lx, ly, if some { t.strong } else { t.muted });
         out.text(&n, lx + hw + 7.0, ly, t.muted);
@@ -1054,12 +1074,15 @@ impl Painter for Strata {
                 (head.0 - 4.0, y),
                 (head.0 - full + 4.0, y),
                 (head.0 - full / 2.0, y - nh - 1.0),
+                (head.0 + 12.0, head.1 + 2.0),
+                (head.0 + 12.0, head.1 + nh + 4.0),
+                (head.0 - full - 12.0, head.1 + 2.0),
             ];
             let free = spots
                 .iter()
-                .map(|at| (at.0, at.1, full, nh))
+                .map(|at| (at.0.clamp(4.0, (w - full - 4.0).max(4.0)), at.1, full, nh))
                 .find(|b| !taken.iter().any(|r| overlaps(*r, *b)));
-            let Some(b) = free.or(forced.then_some((spots[0].0, y, full, nh))) else {
+            let Some(b) = free.or(forced.then_some((head.0 + 12.0, head.1 + 2.0, full, nh))) else {
                 continue;
             };
             taken.push(b);

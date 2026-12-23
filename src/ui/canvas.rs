@@ -86,7 +86,8 @@ pub trait Painter {
     }
     /// Draw, and return the hit regions in priority order.
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out);
-    /// Drag on empty space (globe rotation). Returns true when handled.
+    /// Drag on empty space, for a drawing that can be turned or moved.
+    /// Returns true when handled.
     fn drag(&self, _dx: f64, _dy: f64) -> bool {
         false
     }
@@ -257,7 +258,7 @@ impl Canvas {
         c.add_controller(motion);
 
         // One drag gesture does both: a short press is a click, a longer
-        // drag on empty space is handed to the painter (globe rotation).
+        // drag on empty space is handed to the painter.
         let drag = gtk::GestureDrag::new();
         let last = Rc::new(std::cell::Cell::new((0.0, 0.0, false)));
         let l = last.clone();
