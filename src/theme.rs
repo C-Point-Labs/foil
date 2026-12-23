@@ -668,6 +668,23 @@ button.foil-b {
 button.foil-b:hover { border-color: @foil_mid; background-color: @foil_hover; }
 button.foil-b.pri { border-color: @foil_accent; color: @foil_accent; }
 button.foil-b.pri:hover { background-color: @foil_accent; color: @foil_on_accent; }
+button.foil-b.foil-scan {
+  min-height: 30px; padding: 0 12px; font-weight: 600; letter-spacing: 0.04em;
+  background-color: alpha(@foil_accent, 0.10);
+  box-shadow: inset 0 0 0 1px alpha(@foil_accent, 0.0), 0 0 0 alpha(@foil_accent, 0.0);
+  transition: background-color 160ms, color 160ms, box-shadow 220ms;
+}
+button.foil-b.foil-scan:hover {
+  background-color: @foil_accent; color: @foil_on_accent;
+  box-shadow: 0 0 16px alpha(@foil_accent, 0.45);
+}
+button.foil-b.foil-scan:active { box-shadow: 0 0 6px alpha(@foil_accent, 0.6); }
+button.foil-b.foil-scan.scanning {
+  background-color: alpha(@foil_accent, 0.16);
+  box-shadow: 0 0 12px alpha(@foil_accent, 0.25);
+}
+button.foil-b.foil-scan.scanning:hover { background-color: @foil_accent; }
+.foil-fact-long { margin: 5px 0; }
 button.foil-b.quiet { border-color: transparent; padding-left: 0; color: @foil_muted; }
 button.foil-b.quiet:hover { background: none; color: @foil_strong; }
 button.foil-b.foil-square { min-width: 28px; padding: 0; }
@@ -721,7 +738,10 @@ button.foil-pick.off { opacity: 0.55; }
   background-color: @window_bg_color; color: @foil_fg;
   border: 1px solid @foil_border; border-radius: 6px;
 }
+.foil-sheet.foil-side { border-width: 0 0 0 1px; border-radius: 0; }
 .foil-sheet-head { padding: 16px 24px 12px 24px; border-bottom: 1px solid @foil_hair; }
+.foil-sheet-nav { padding: 6px 16px; border-bottom: 1px solid @foil_hair; }
+.foil-sheet-nav > flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 .foil-sheet-body { padding: 0 24px 20px 24px; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
 .foil-set { padding: 10px 0; border-bottom: 1px solid @foil_hair; }

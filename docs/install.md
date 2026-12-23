@@ -24,6 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 ## Updating
 
+From the window: the gear, **Foil**, **Update Foil…**. It opens a terminal with the command below, so the build shows its progress there.
+
 ```sh
 foil --update
 ```
@@ -36,6 +38,8 @@ The installed Foil carries the install script, so this needs nothing but Foil it
 - it restarts the background watch on the new Foil and leaves your settings, history and quarantine alone.
 
 ## Removing
+
+From the window: the gear, **Foil**, **Remove Foil…**. The page says everything that goes, then opens a terminal with the command below; the window closes.
 
 ```sh
 foil --uninstall

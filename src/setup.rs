@@ -238,8 +238,9 @@ fn map() -> Result<Option<String>, String> {
         s.stop_map.clone()
     };
     REVISION.fetch_add(1, Ordering::Relaxed);
+    let began = Instant::now();
     let last = Mutex::new(Instant::now() - Duration::from_secs(1));
-    crate::geo::download(
+    let result = crate::geo::download(
         &|p| {
             let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
             if l.elapsed() >= Duration::from_millis(250) {
@@ -248,7 +249,14 @@ fn map() -> Result<Option<String>, String> {
             }
         },
         &stop,
-    )?;
+    );
+    // A try that fails at once would put the same words back before the
+    // eye saw anything happen: "Finding the newest one…" stays a moment,
+    // so every click visibly did something.
+    if result.is_err() && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(900).saturating_sub(began.elapsed()));
+    }
+    result?;
     Ok(Some(Job::Map.done().into()))
 }
 

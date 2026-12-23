@@ -1284,7 +1284,8 @@ pub fn forget() {
     FORGET.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The window shows the programs: only then does `shown` read them.
+/// The window is on screen, with the programs on its stage: only then
+/// does `shown` read them.
 static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The window started or stopped showing the running programs.

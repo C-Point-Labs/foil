@@ -209,8 +209,8 @@ fn section(title: &str) -> gtk::Label {
     l
 }
 
-/// "About Foil": the sheet gives way to the About dialog.
-fn about_row(app: Weak<App>) -> gtk::Button {
+/// A row that leads somewhere else: the panel gives way to it.
+fn link_row(title: &str, line: &str, go: impl Fn() + 'static) -> gtk::Button {
     let row = gtk::Button::new();
     row.add_css_class("foil-row");
     row.add_css_class("foil-act");
@@ -218,21 +218,10 @@ fn about_row(app: Weak<App>) -> gtk::Button {
     row.set_focus_on_click(false);
     row.set_cursor_from_name(Some("pointer"));
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    inner.append(&text("About Foil", &["foil-strong"]));
-    inner.append(&text(
-        &format!(
-            "Version {}, and the data and programs Foil uses.",
-            env!("CARGO_PKG_VERSION")
-        ),
-        &["foil-muted", "foil-small"],
-    ));
+    inner.append(&text(title, &["foil-strong"]));
+    inner.append(&text(line, &["foil-muted", "foil-small"]));
     row.set_child(Some(&inner));
-    row.connect_clicked(move |_| {
-        if let Some(app) = app.upgrade() {
-            app.close_prefs();
-            app.about();
-        }
-    });
+    row.connect_clicked(move |_| go());
     row
 }
 
@@ -381,21 +370,22 @@ impl Prefs {
         let send = Rc::new(send);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.add_css_class("foil-dim");
         root.set_visible(false);
         root.set_hexpand(true);
         root.set_vexpand(true);
 
         let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // A panel down the window's right side, not a dialog over its
+        // middle: the stage stays in view, so opacity and motion show what
+        // they do as they change.
         sheet.add_css_class("foil-sheet");
-        sheet.set_halign(gtk::Align::Center);
-        sheet.set_valign(gtk::Align::Center);
+        sheet.add_css_class("foil-side");
+        sheet.set_halign(gtk::Align::Fill);
+        sheet.set_valign(gtk::Align::Fill);
         sheet.set_hexpand(true);
         sheet.set_vexpand(true);
         sheet.set_accessible_role(gtk::AccessibleRole::Dialog);
         sheet.update_property(&[gtk::accessible::Property::Label("Settings")]);
-        sheet.set_margin_top(32);
-        sheet.set_margin_bottom(32);
 
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         head.add_css_class("foil-sheet-head");
@@ -417,8 +407,14 @@ impl Prefs {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("foil-sheet-body");
 
+        // Every section's heading, for the links that jump to it.
+        let mut sections: Vec<(&str, gtk::Label)> = Vec::new();
         // Appearance.
-        body.append(&section("Appearance"));
+        sections.push(("Appearance", {
+            let l = section("Appearance");
+            body.append(&l);
+            l
+        }));
         let opacity = gtk::Scale::with_range(
             gtk::Orientation::Horizontal,
             OPACITY_MIN as f64,
@@ -473,7 +469,11 @@ impl Prefs {
         ));
 
         // Network.
-        body.append(&section("Network"));
+        sections.push(("Network", {
+            let l = section("Network");
+            body.append(&l);
+            l
+        }));
         let refresh = {
             let send = send.clone();
             let names: Vec<String> = REFRESH_CHOICES.iter().map(|s| format!("{s} s")).collect();
@@ -502,7 +502,11 @@ impl Prefs {
         ));
 
         // History.
-        body.append(&section("History"));
+        sections.push(("History", {
+            let l = section("History");
+            body.append(&l);
+            l
+        }));
         let keep_history = gtk::Switch::new();
         keep_history.update_property(&[gtk::accessible::Property::Label("Keep history")]);
         {
@@ -525,7 +529,11 @@ impl Prefs {
         ));
 
         // Second opinion.
-        body.append(&section("Second opinion"));
+        sections.push(("Second opinion", {
+            let l = section("Second opinion");
+            body.append(&l);
+            l
+        }));
         let promise = text(
             "Foil only sends the facts you see, never file contents.",
             &["foil-strong", "foil-promise"],
@@ -601,7 +609,11 @@ impl Prefs {
         ));
 
         // Notifications.
-        body.append(&section("Notifications"));
+        sections.push(("Notifications", {
+            let l = section("Notifications");
+            body.append(&l);
+            l
+        }));
         let notifications = gtk::Switch::new();
         notifications.update_property(&[gtk::accessible::Property::Label("Notifications")]);
         {
@@ -617,7 +629,11 @@ impl Prefs {
         ));
 
         // The background watch.
-        body.append(&section("Background"));
+        sections.push(("Background", {
+            let l = section("Background");
+            body.append(&l);
+            l
+        }));
         let watch = gtk::Switch::new();
         watch.update_property(&[gtk::accessible::Property::Label(
             "Keep watch in the background",
@@ -664,7 +680,11 @@ impl Prefs {
         ));
 
         // Scan.
-        body.append(&section("Scan"));
+        sections.push(("Scan", {
+            let l = section("Scan");
+            body.append(&l);
+            l
+        }));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset folders to Foil's defaults",
@@ -694,7 +714,11 @@ impl Prefs {
                 (Action::ResetExpected, back)
             },
         ));
-        body.append(&section("All settings"));
+        sections.push(("All settings", {
+            let l = section("All settings");
+            body.append(&l);
+            l
+        }));
         body.append(&action_row(
             Rc::downgrade(app),
             "Reset all settings",
@@ -712,24 +736,86 @@ impl Prefs {
             },
         ));
 
-        // About, last.
-        body.append(&section("About"));
-        body.append(&about_row(Rc::downgrade(app)));
+        // Foil itself, last: which one this is, getting the newest, and
+        // taking it off this computer.
+        sections.push(("Foil", {
+            let l = section("Foil");
+            body.append(&l);
+            l
+        }));
+        let weak = Rc::downgrade(app);
+        body.append(&link_row(
+            "Update Foil…",
+            &format!(
+                "This is {}. Opens a terminal that gets the newest from GitHub and builds it; nothing is built when this is the newest.",
+                crate::version()
+            ),
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.close_prefs();
+                    app.run(inspector::Cmd::UpdateFoil);
+                }
+            },
+        ));
+        let weak = Rc::downgrade(app);
+        body.append(&link_row(
+            "Remove Foil…",
+            "Takes all of Foil off this computer: the app, its firewall helper, the background watch, the shield in the bar and the file manager's entry. Says first what goes, and asks what to keep.",
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.close_prefs();
+                    app.run(inspector::Cmd::RemoveFoil);
+                }
+            },
+        ));
+        let weak = Rc::downgrade(app);
+        body.append(&link_row(
+            "About Foil",
+            "The licence, and the data and programs Foil uses.",
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.close_prefs();
+                    app.about();
+                }
+            },
+        ));
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        scroll.set_propagate_natural_height(true);
+        scroll.set_vexpand(true);
         scroll.set_child(Some(&body));
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
-        // At most 560 px wide, and narrower with the window (down to 320).
+        // The sections by name, under the title: a click brings one up.
+        let nav = gtk::FlowBox::new();
+        nav.add_css_class("foil-sheet-nav");
+        nav.set_selection_mode(gtk::SelectionMode::None);
+        nav.set_max_children_per_line(12);
+        nav.set_column_spacing(0);
+        nav.set_row_spacing(0);
+        for (name, heading) in &sections {
+            let b = inspector::button(name, None);
+            b.add_css_class("quiet");
+            let (scroll, heading) = (scroll.clone(), heading.clone());
+            b.connect_clicked(move |_| {
+                if let Some(child) = scroll.child()
+                    && let Some(p) =
+                        heading.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
+                {
+                    scroll.vadjustment().set_value(p.y() as f64 - 12.0);
+                }
+            });
+            nav.insert(&b, -1);
+        }
+        sheet.insert_child_after(&nav, Some(&said));
+        // As wide as the side panel it takes the place of, and narrower with
+        // the window.
         let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(560);
-        clamp.set_tightening_threshold(400);
+        clamp.set_maximum_size(480);
+        clamp.set_tightening_threshold(360);
         clamp.set_child(Some(&sheet));
-        clamp.set_margin_start(12);
-        clamp.set_margin_end(12);
-        clamp.set_valign(gtk::Align::Center);
+        clamp.set_halign(gtk::Align::End);
+        clamp.set_valign(gtk::Align::Fill);
         clamp.set_vexpand(true);
         root.append(&clamp);
 
@@ -942,12 +1028,6 @@ impl Prefs {
     pub fn say(&self, text: &str) {
         self.said.set_label(text);
         self.said.set_visible(true);
-    }
-
-    /// The sheet's height: the window's, less a margin.
-    pub fn fit(&self, window_h: i32) {
-        self.scroll
-            .set_max_content_height((window_h - 64 - 80).max(200));
     }
 }
 

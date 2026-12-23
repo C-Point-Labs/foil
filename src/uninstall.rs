@@ -119,6 +119,81 @@ pub fn open(package: &str) -> Result<(), String> {
     }
 }
 
+/// What Foil does to itself from its window, in the user's terminal: there
+/// the build shows its progress, the password is asked, and the questions
+/// about what to keep are answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Own {
+    Update,
+    Remove,
+}
+
+impl Own {
+    fn word(self) -> &'static str {
+        match self {
+            Own::Update => "--update",
+            Own::Remove => "--uninstall",
+        }
+    }
+
+    /// The command as the page that asks shows it.
+    pub fn command(self) -> String {
+        format!("foil {}", self.word())
+    }
+
+    /// Arguments for `xdg-terminal-exec`: a titled window that stays open
+    /// when the command ends, so what it did stays readable.
+    pub fn terminal_args(self, foil: &std::path::Path) -> Vec<String> {
+        vec![
+            match self {
+                Own::Update => "--title=Foil: update".to_string(),
+                Own::Remove => "--title=Foil: remove".to_string(),
+            },
+            "--hold".into(),
+            "--".into(),
+            foil.display().to_string(),
+            self.word().into(),
+        ]
+    }
+
+    /// Open the user's terminal with this Foil updating or removing itself.
+    pub fn open(self) -> Result<(), String> {
+        let foil = std::env::current_exe()
+            .ok()
+            .filter(|p| p.is_file())
+            .ok_or("Foil could not find its own program file.")?;
+        let terminal = crate::scan::which("xdg-terminal-exec").ok_or_else(|| {
+            format!(
+                "No terminal could be found. Run {} in a terminal yourself.",
+                self.command()
+            )
+        })?;
+        let could_not = || {
+            format!(
+                "Foil could not open a terminal. Run {} in one yourself.",
+                self.command()
+            )
+        };
+        let mut child = Command::new(terminal)
+            .args(self.terminal_args(&foil))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| could_not())?;
+        std::thread::sleep(Duration::from_millis(300));
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => Err(could_not()),
+            _ => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +235,22 @@ mod tests {
             "{e}"
         );
         assert!(owner("relative/path").is_err());
+    }
+
+    #[test]
+    fn foil_updates_and_removes_itself_by_its_own_file() {
+        let foil = std::path::Path::new("/home/a/.local/bin/foil");
+        assert_eq!(
+            Own::Update.terminal_args(foil),
+            [
+                "--title=Foil: update",
+                "--hold",
+                "--",
+                "/home/a/.local/bin/foil",
+                "--update"
+            ]
+        );
+        assert_eq!(Own::Remove.terminal_args(foil)[4], "--uninstall");
+        assert_eq!(Own::Remove.command(), "foil --uninstall");
     }
 }

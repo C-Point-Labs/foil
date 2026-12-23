@@ -89,6 +89,10 @@ pub enum Cmd {
     /// Find the package this program file came from, show what removing
     /// it does, then ask.
     Uninstall(String),
+    /// Get the newest Foil, in a terminal.
+    UpdateFoil,
+    /// Show what removing Foil does, then ask.
+    RemoveFoil,
     /// Show the file in the file manager, selected in its folder.
     Reveal(String),
     /// Open or close the overview's "Quarantine (n)" list.
@@ -127,6 +131,8 @@ pub enum Ask {
     DeleteAll,
     /// Remove this package, in a terminal, with the package manager.
     Uninstall { package: String },
+    /// Remove Foil itself, in a terminal.
+    RemoveFoil,
 }
 
 /// Where quarantined files go, as the data layer puts them (`scan`).
@@ -134,6 +140,24 @@ pub fn quarantine_dir() -> String {
     match std::env::var_os("FOIL_QUARANTINE_DIR") {
         Some(d) => d.to_string_lossy().into_owned(),
         None => "~/.local/share/foil/quarantine".into(),
+    }
+}
+
+/// What removing Foil does, all of it, before the terminal opens.
+pub fn remove_foil_confirm() -> Confirm {
+    Confirm {
+        question: "Remove Foil from this computer?".into(),
+        consequences: vec![
+            "Foil opens a terminal that takes away, in this order: its firewall helper with every block Foil added (this asks for your password), the background watch, the shield in the bar, Scan With Foil in the file manager, and Foil itself.".into(),
+            "It then asks about each thing Foil kept: your settings, the history, the quarantine and the city database. Each is kept unless you say otherwise.".into(),
+            "This window closes. The terminal ends by saying whether Foil is really gone.".into(),
+            "Foil cannot undo this; installing it again brings it back, with whatever you kept.".into(),
+        ],
+        commands: vec![crate::uninstall::Own::Remove.command()],
+        confirm: "Open the terminal".into(),
+        password: false,
+        // Nothing is removed by this yes: the terminal asks again.
+        irreversible: false,
     }
 }
 
@@ -1358,8 +1382,7 @@ fn process_row(s: &Program) -> Row {
 pub const PROGRAMS_SHOWN: usize = 150;
 
 /// Every running program: those with a sign first, then the busiest, each
-/// opening its page. Foil reads them only while this page or a program's
-/// page is open.
+/// opening its page. Foil reads them while its window is on screen.
 fn programs_page(m: &Model) -> Detail {
     let p = &m.processes;
     if p.time == 0 {
@@ -1391,7 +1414,7 @@ fn programs_page(m: &Model) -> Detail {
         facts.push(copyable("Forced into every program", lib.clone()));
     }
     let text = match counted {
-        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks only while this page is open.".to_string(),
+        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks while its window is on screen.".to_string(),
         1 => "One looks suspicious: it is first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it.".into(),
         n => format!("{n} look suspicious: they are first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it."),
     };
@@ -1459,17 +1482,15 @@ fn programs_page(m: &Model) -> Detail {
 fn process_page(m: &Model, key: &str) -> Option<Detail> {
     let s = m.processes.find(key)?;
     let (kind, _, tone) = standing_words(s);
-    let mut facts = vec![
-        copyable("Program", s.name.clone()),
-        copyable("PID", s.pid.to_string()),
-    ];
+    // Its name and number are the page's title: not said twice.
+    let mut facts = Vec::new();
     if let Some(exe) = &s.exe {
         facts.push(copyable("Program file", exe.clone()));
     }
     if !s.args.is_empty() {
         facts.push(copyable("Command line", s.command_line()));
     }
-    facts.push(copyable("Runs as", s.user.clone()));
+    facts.push(fact("Runs as", s.user.clone()));
     if s.started > 0 {
         facts.push(fact("Running for", short(m.now.saturating_sub(s.started))));
     }
@@ -1477,12 +1498,23 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
     if !s.parents.is_empty() {
         facts.push(fact("Started by", s.parents.join(" ← ")));
     }
-    for r in s.remotes.iter().take(5) {
-        facts.push(copyable("Connected to", r.clone()));
+    // Every address it talks to in one fact, a line each.
+    if !s.remotes.is_empty() {
+        let shown: Vec<&str> = s.remotes.iter().take(5).map(String::as_str).collect();
+        let more = s.remotes.len() - shown.len();
+        let mut value = shown.join("\n");
+        if more > 0 {
+            value.push_str(&format!("\nand {more} more"));
+        }
+        facts.push(Fact {
+            key: "Connected to".into(),
+            value,
+            copy: Some(s.remotes.join("\n")),
+        });
     }
     let text = match s.signs.as_slice() {
-        [] if s.exe.is_some() => "Foil found no sign of malware in how it runs. To be surer, check its program file with the virus scanner, or ask what it is.".into(),
-        [] => "Foil found no sign of malware in how it runs. It runs as another user, so Foil sees only its name and command line.".into(),
+        [] if s.exe.is_some() => "No sign of malware in how it runs.".into(),
+        [] => "No sign of malware in how it runs. It runs as another user, so Foil sees only its name and command line.".into(),
         [one] => one.why(),
         many => format!(
             "Foil found {} signs of malware in it, each below. {}",
@@ -1519,7 +1551,7 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
     let mut actions = Vec::new();
     if s.paused {
         facts.insert(
-            2,
+            0,
             fact("State", "Paused: it stands still until you resume it"),
         );
     }
@@ -1612,13 +1644,17 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
         tone,
         title: format!("{} · {}", s.name, s.pid),
         text,
-        note: Some(if s.expected {
-            "If you flag it again, Foil counts this program in the verdict again.".into()
+        // What stopping costs is said where it is asked, not on every page.
+        note: if s.expected {
+            Some("If you flag it again, Foil counts this program in the verdict again.".into())
         } else if s.standing.is_some() {
-            "“This is expected” only stops Foil flagging this program: it keeps running. Stopping it cannot be undone.".into()
+            Some(
+                "“This is expected” only stops Foil flagging this program: it keeps running."
+                    .into(),
+            )
         } else {
-            "Stopping it cannot be undone: unsaved work in it is lost.".into()
-        }),
+            None
+        },
         parent: Some(("programs".into(), Target::Programs)),
         facts,
         told,
@@ -2800,24 +2836,59 @@ fn selectable(l: &gtk::Label) {
 fn fact_list(facts: &[Fact]) -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let any_copy = facts.iter().any(|f| f.copy.is_some());
+    let home = crate::headless::home();
+    let home = home.to_string_lossy();
     for f in facts {
+        // A path under the home folder reads as people write it; Copy
+        // still gives the whole of it.
+        let shown = if home.len() > 1 {
+            f.value.replace(&format!("{home}/"), "~/")
+        } else {
+            f.value.clone()
+        };
+        let copy = f.copy.as_ref().map(|c| {
+            let c = c.clone();
+            copy_button(&f.key, move || c.clone())
+        });
+        // A long value (a path, a command line, several addresses) gets
+        // the full width under its name, read from the left. Beside the
+        // name it would break into a ragged column.
+        if long_value(&shown) {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            row.add_css_class("foil-fact");
+            row.add_css_class("foil-fact-long");
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            head.append(&para(&f.key, &["foil-muted", "foil-small"]));
+            if let Some(c) = &copy {
+                head.append(c);
+            }
+            row.append(&head);
+            let val = para(&shown, &["foil-small", "foil-tnum"]);
+            val.set_xalign(0.0);
+            // At most four lines; the rest is a hover or a Copy away.
+            val.set_lines(4);
+            val.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            val.set_tooltip_text(Some(&f.value));
+            selectable(&val);
+            row.append(&val);
+            list.append(&row);
+            continue;
+        }
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.add_css_class("foil-fact");
         let pair = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        pair.set_homogeneous(true);
         pair.set_hexpand(true);
-        pair.append(&para(&f.key, &["foil-muted", "foil-small"]));
-        let val = para(&f.value, &["foil-small", "foil-tnum"]);
+        let key = label(&f.key, &["foil-muted", "foil-small"]);
+        key.set_xalign(0.0);
+        pair.append(&key);
+        let val = para(&shown, &["foil-small", "foil-tnum"]);
         val.set_xalign(1.0);
         val.set_justify(gtk::Justification::Right);
         selectable(&val);
         pair.append(&val);
         row.append(&pair);
-        match &f.copy {
-            Some(c) => {
-                let c = c.clone();
-                row.append(&copy_button(&f.key, move || c.clone()));
-            }
+        match copy {
+            Some(c) => row.append(&c),
             None if any_copy => {
                 // The same room as a Copy glyph, so values stay in line.
                 let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -2829,6 +2900,11 @@ fn fact_list(facts: &[Fact]) -> gtk::Box {
         list.append(&row);
     }
     list
+}
+
+/// Whether a fact's value is too long to sit beside its name.
+fn long_value(value: &str) -> bool {
+    value.contains('\n') || value.chars().count() > 30
 }
 
 /// Sentences under one heading, each with its quiet line above and its
@@ -3647,6 +3723,16 @@ impl Inspector {
         l1.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         let l2 = label(&r.sub, &["foil-muted", "foil-small"]);
         l2.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // A row with something to do says why in full (why a download did
+        // not work), on up to three lines, never cut off mid-sentence.
+        if r.button.is_some() {
+            l2.set_wrap(true);
+            l2.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l2.set_lines(3);
+            l2.set_max_width_chars(1);
+            l2.set_hexpand(true);
+            l2.set_tooltip_text(Some(&r.sub));
+        }
         v.append(&l1);
         if !r.sub.is_empty() {
             v.append(&l2);
@@ -4114,7 +4200,10 @@ impl Inspector {
 /// (installing, signatures, services), the command a terminal opens with,
 /// or a change to the firewall.
 fn code_head(code: &[String]) -> &'static str {
-    if code.iter().any(|c| c.starts_with("/usr/bin/sudo ")) {
+    if code
+        .iter()
+        .any(|c| c.starts_with("/usr/bin/sudo ") || c.starts_with("foil --"))
+    {
         return "The exact command, in your terminal";
     }
     let software = [

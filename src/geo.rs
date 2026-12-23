@@ -347,26 +347,82 @@ fn allowed(url: &str) -> bool {
 }
 
 /// The `.mmdb.gz` link under `prefix` and the SHA-1 of the unpacked file
-/// from DB-IP's download page.
+/// from DB-IP's download page. The page lists more files than this one (a
+/// CSV, in whichever order): every link is looked at, and the checksum is
+/// the last one named before the link, as each file's card has it.
 pub fn parse_download_page(page: &str, prefix: &str) -> Option<(String, String)> {
-    let start = page.find(&format!("{prefix}dbip-city-lite-"))?;
-    let rest = &page[start + prefix.len()..];
-    let name = rest.get(..30)?; // dbip-city-lite-YYYY-MM.mmdb.gz
-    let b = name.as_bytes();
-    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    if !(digits(15..19) && b[19] == b'-' && digits(20..22) && &name[22..] == ".mmdb.gz") {
-        return None;
+    let stem = format!("{prefix}dbip-city-lite-");
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let mut from = 0;
+    while let Some(i) = page[from..].find(&stem) {
+        let start = from + i;
+        from = start + stem.len();
+        // dbip-city-lite-YYYY-MM.mmdb.gz
+        let Some(name) = page.get(start + prefix.len()..start + prefix.len() + 30) else {
+            continue;
+        };
+        let b = name.as_bytes();
+        let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+        if !(digits(15..19) && b[19] == b'-' && digits(20..22) && &name[22..] == ".mmdb.gz") {
+            continue;
+        }
+        let before = &page[..start];
+        let Some(named) = before.rfind("SHA1SUM") else {
+            continue;
+        };
+        // The first run of exactly forty hex digits after that name.
+        let bytes = before.as_bytes();
+        let mut k = named;
+        while k < bytes.len() {
+            if hex(bytes[k]) {
+                let end = (k..bytes.len())
+                    .find(|&j| !hex(bytes[j]))
+                    .unwrap_or(bytes.len());
+                if end - k == 40 {
+                    return Some((format!("{prefix}{name}"), before[k..end].to_string()));
+                }
+                k = end;
+            } else {
+                k += 1;
+            }
+        }
     }
-    let url = format!("{prefix}{name}");
-    let flat: String = page.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-    let mmdb = &flat[flat.find("<dd>MMDB</dd>")?..];
-    let after = mmdb[mmdb.find("SHA1SUM</dt>")? + "SHA1SUM</dt>".len()..].trim_start();
-    let after = after.strip_prefix("<dd")?;
-    let value = &after[after.find('>')? + 1..];
-    let sha1 = value.get(..40)?;
-    sha1.bytes()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        .then(|| (url, sha1.to_string()))
+    None
+}
+
+/// The year and month `secs` after 1970 falls in (UTC).
+fn year_month(secs: u64) -> (i64, u32) {
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month as u32)
+}
+
+/// Where DB-IP keeps this month's file and last month's, by the name it has
+/// given them for years: for when its page cannot be read.
+fn monthly_files(prefix: &str, now: u64) -> [String; 2] {
+    let (y, m) = year_month(now);
+    let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+    [
+        format!("{prefix}dbip-city-lite-{y:04}-{m:02}.mmdb.gz"),
+        format!("{prefix}dbip-city-lite-{py:04}-{pm:02}.mmdb.gz"),
+    ]
+}
+
+/// A city database Foil can read: what a download with no published
+/// checksum to hold it against is checked by.
+fn readable_database(path: &Path) -> bool {
+    maxminddb::Reader::open_readfile(path).is_ok_and(|r| {
+        r.metadata()
+            .database_type
+            .to_ascii_lowercase()
+            .contains("city")
+    })
 }
 
 /// Counts what is read and stops when cancelled.
@@ -429,15 +485,23 @@ fn download_to(
         .timeout_read(Duration::from_secs(60))
         .user_agent(concat!("foil/", env!("CARGO_PKG_VERSION")))
         .build();
-    let page = agent
+    // DB-IP's page names the file and its checksum. When the page cannot
+    // be read (it changes now and then), the file is still where it has
+    // always been: this month's, or last month's early in a month.
+    let named = agent
         .get(page_url)
         .call()
-        .map_err(unreachable)?
-        .into_string()
-        .map_err(|e| format!("Could not read db-ip.com's download page: {e}"))?;
-    let (url, sha1) = parse_download_page(&page, prefix)
-        .ok_or("Could not find the current database on db-ip.com; nothing changed.".to_string())?;
-    if !allowed(&url) {
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .and_then(|page| parse_download_page(&page, prefix));
+    let candidates: Vec<(String, Option<String>)> = match named {
+        Some((url, sha1)) => vec![(url, Some(sha1))],
+        None => monthly_files(prefix, crate::scan::now())
+            .into_iter()
+            .map(|u| (u, None))
+            .collect(),
+    };
+    if candidates.iter().any(|(u, _)| !allowed(u)) {
         return Err("Foil only downloads over https.".into());
     }
     if cancel.load(Ordering::Relaxed) {
@@ -461,7 +525,27 @@ fn download_to(
         .open(&tmp)
         .map_err(|e| format!("Could not write in {}: {e}", dir.display()))?;
     let mut cleanup = Cleanup(Some(tmp.clone()));
-    let response = agent.get(&url).call().map_err(unreachable)?;
+    let mut found = None;
+    let mut last = None;
+    for (url, sha1) in candidates {
+        match agent.get(&url).call() {
+            Ok(r) => {
+                found = Some((r, sha1));
+                break;
+            }
+            // Not there (yet): the next one.
+            Err(ureq::Error::Status(404, _)) => {
+                last = Some("DB-IP has no city database where Foil looks for it. Try again later; Foil works without it.".to_string())
+            }
+            Err(e) => {
+                last = Some(unreachable(e));
+                break;
+            }
+        }
+    }
+    let Some((response, sha1)) = found else {
+        return Err(last.unwrap_or_else(|| "Could not reach db-ip.com.".into()));
+    };
     let total = response
         .header("Content-Length")
         .and_then(|v| v.parse().ok());
@@ -488,10 +572,16 @@ fn download_to(
         received: unpack.get_ref().received,
         total,
     });
-    if sha1_file(&tmp).as_deref() != Some(sha1.as_str()) {
-        return Err(
-            "The downloaded database does not match DB-IP's checksum; nothing changed.".into(),
-        );
+    let sound = match &sha1 {
+        Some(sha1) => sha1_file(&tmp).as_deref() == Some(sha1.as_str()),
+        None => readable_database(&tmp),
+    };
+    if !sound {
+        return Err(if sha1.is_some() {
+            "The downloaded database does not match DB-IP's checksum; nothing changed.".into()
+        } else {
+            "What DB-IP sent is not a city database Foil can read; nothing changed.".into()
+        });
     }
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
         .and_then(|()| std::fs::rename(&tmp, dest))
@@ -795,6 +885,62 @@ mod tests {
     }
 
     #[test]
+    fn the_database_is_found_whatever_the_page_lists_first() {
+        let p = "https://download.db-ip.com/free/";
+        // As the page is since late 2026: the CSV's card before the MMDB's.
+        let page = format!(
+            "<dd>CSV</dd><dt>SHA1SUM</dt>\n<dd class=\"small\">{csv}</dd></dl>\n\
+             <a href='{p}dbip-city-lite-2026-12.csv.gz' class='btn'>CSV</a>\n\
+             <dd>MMDB</dd><dt>MD5SUM</dt><dd class=\"small\">183283800cfbcb2f374b8a511161c295</dd>\n\
+             <dt>SHA1SUM</dt>\n<dd class=\"small\">{mmdb}</dd></dl>\n\
+             <a href='{p}dbip-city-lite-2026-12.mmdb.gz' class='btn'>MMDB</a>",
+            csv = "34c215775b442c5e292d0fcf30444ba6aa3b9046",
+            mmdb = "a7403d07372b8165fa2012ad9fb8ef6aea0b4a1e",
+        );
+        assert_eq!(
+            parse_download_page(&page, p),
+            Some((
+                format!("{p}dbip-city-lite-2026-12.mmdb.gz"),
+                "a7403d07372b8165fa2012ad9fb8ef6aea0b4a1e".into()
+            ))
+        );
+        // No MMDB link, or no checksum before it: nothing is made up.
+        assert_eq!(
+            parse_download_page(&page.replace(".mmdb.gz", ".zip.gz"), p),
+            None
+        );
+        assert_eq!(
+            parse_download_page(&page.replace("SHA1SUM", "SHA256"), p),
+            None
+        );
+    }
+
+    #[test]
+    fn the_monthly_file_is_where_it_always_was() {
+        let p = "https://download.db-ip.com/free/";
+        // 23 December 2026, and 3 January 2027.
+        assert_eq!(year_month(1_798_056_000), (2026, 12));
+        assert_eq!(
+            monthly_files(p, 1_798_056_000),
+            [
+                format!("{p}dbip-city-lite-2026-12.mmdb.gz"),
+                format!("{p}dbip-city-lite-2026-11.mmdb.gz")
+            ]
+        );
+        assert_eq!(
+            monthly_files(p, 1_799_000_000)[1],
+            format!("{p}dbip-city-lite-2026-12.mmdb.gz")
+        );
+        assert_eq!(year_month(0), (1970, 1));
+        assert_eq!(year_month(951_782_400), (2000, 2));
+        // Not a database: refused, whatever it is called.
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x.mmdb");
+        std::fs::write(&f, b"not a database").unwrap();
+        assert!(!readable_database(&f));
+    }
+
+    #[test]
     fn downloads_checks_and_puts_the_database_in_place() {
         let db = b"pretend this is an mmdb".repeat(50_000);
         let gz = gzip(&db);
@@ -872,7 +1018,11 @@ mod tests {
             &|_| {},
             &AtomicBool::new(false),
         );
-        assert!(gone.unwrap_err().contains("Could not download"));
+        // No page, and no file where the monthly one would be: a sentence,
+        // and the old database stays.
+        assert!(gone.is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
+        assert!(leftovers(tmp.path()).is_empty());
     }
 
     #[test]

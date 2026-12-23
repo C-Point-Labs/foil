@@ -349,7 +349,7 @@ fn programs(_m: &Model) -> Told {
             Tone::Muted,
             "When you open Running programs, Foil lists every running program and looks for what malware on Linux does and desktop programs do not: running from a file that was deleted or from memory only, from a temporary folder, posing as a kernel thread or a system program, mining crypto currency, a shell controlled from another computer, libraries forced into it, a program file in the system folders that no package installed.",
             vec![
-                "Only while that page or a program's page is open; nothing looks at programs in the background.".into(),
+                "Every few seconds while Foil's window is on screen; nothing looks at programs while it is closed.".into(),
                 "Of other users' programs (system services) it sees only the name and the command line. Foil decides from these signs alone; an agent you ask only explains.".into(),
             ],
         )],
@@ -511,8 +511,8 @@ pub fn rows(m: &Model) -> Vec<Row> {
 }
 
 /// The running programs, always on the overview: opens the page that lists
-/// every one. Foil reads them only while that page is open, so the row says
-/// what the last look found.
+/// every one. Foil reads them while its window is on screen, so the row
+/// says what the last look found.
 fn programs_row(m: &Model) -> Row {
     let p = &m.processes;
     let counted = p.counted().count();

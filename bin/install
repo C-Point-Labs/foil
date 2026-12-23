@@ -175,16 +175,25 @@ if ((!in_source)); then
 fi
 
 if ((build)); then
+  # Cargo's own progress on a terminal, so a build of minutes is never a
+  # blank screen; quiet when nobody is watching (a script, a log).
+  quiet=(--quiet)
+  [[ -t 2 ]] && quiet=()
+  step() { printf '\n\033[1m%s\033[0m\n' "$1"; }
+  started=$SECONDS
   # The helper first: Foil carries its SHA-256 and only ever sets up a copy
   # of the helper with exactly that digest.
-  (cd helper && cargo build --release --locked --quiet)
+  step "1/3  Building the firewall helper"
+  (cd helper && cargo build --release --locked "${quiet[@]}")
   FOIL_HELPER_SHA256=$(sha256sum helper/target/release/foil-helper | cut -d' ' -f1)
   export FOIL_HELPER_SHA256
   # The commit this Foil is built from, for `foil --version` and so that an
   # update knows when there is nothing new.
   FOIL_COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
   export FOIL_COMMIT
-  cargo build --release --locked --quiet
+  step "2/3  Building Foil (a first build takes a few minutes; later ones are quick)"
+  cargo build --release --locked "${quiet[@]}"
+  step "3/3  Installing (built in $((SECONDS - started)) s)"
   # In place in one move: a Foil that is running keeps its own file, and a
   # build that failed above has changed nothing.
   install -Dm755 target/release/foil "$bin_dir/foil.new"

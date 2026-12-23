@@ -309,6 +309,7 @@ impl Live {
                 crate::procs::set_expected(&identity, expected).map(|()| None)
             }
             // Its id, so the window can offer to put it back.
+            Action::Own(what) => what.open().map(|()| None),
             Action::Uninstall { package } => crate::uninstall::open(&package).map(|()| None),
             // A finding of the last scan, or (from a running program's page)
             // a program file of the user's own.

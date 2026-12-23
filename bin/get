@@ -119,7 +119,6 @@ main() {
     return
   fi
 
-  echo "Building Foil (a first build takes a few minutes)"
   "$src/bin/install" "${pass[@]}"
   echo "Now installed: $("$HOME/.local/bin/foil" --version 2>/dev/null || echo "see above")"
 }

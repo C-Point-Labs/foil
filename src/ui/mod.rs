@@ -197,6 +197,8 @@ struct Widgets {
     review_label: gtk::Label,
     scan_label: gtk::Label,
     scan_btn: gtk::Button,
+    /// The scope drawn in the scan button.
+    scan_scope: gtk::DrawingArea,
     /// A thin bar along the Scan button's foot while a scan runs.
     scan_bar: gtk::ProgressBar,
     /// Under the stage: the folder and file being scanned, one line.
@@ -924,7 +926,6 @@ impl App {
         let Some(w) = w.as_ref() else { return };
         w.keys.set_visible(false);
         w.prefs.sync(&self.model.borrow());
-        w.prefs.fit(w.window.height());
         w.page.set_can_focus(false);
         w.prefs.open();
     }
@@ -1317,22 +1318,13 @@ impl App {
         }
     }
 
-    /// The window shows running programs now, so they are worth reading.
+    /// The window shows running programs whenever it is on screen: they are
+    /// the middle sheet of the stage. Hidden or suspended, nothing reads them.
     fn showing_programs(&self) -> bool {
-        let shown = self
-            .w
+        self.w
             .borrow()
             .as_ref()
-            .is_some_and(|w| w.window.is_visible() && !w.window.is_suspended());
-        shown
-            && matches!(
-                &*self.sel.borrow(),
-                Some(
-                    Target::Programs
-                        | Target::Process(_)
-                        | Target::Check(crate::status::Kind::SuspiciousPrograms)
-                )
-            )
+            .is_some_and(|w| w.window.is_visible() && !w.window.is_suspended())
     }
 
     /// Re-read the live model off the main thread. One read at a time; a
@@ -1622,6 +1614,28 @@ impl App {
             Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
                 self.ask_own(inspector::Ask::Quarantine { path });
             }
+            Cmd::UpdateFoil => {
+                if self.demo {
+                    self.tell(
+                        "A terminal would open with foil --update.".to_string(),
+                        Tone::Plain,
+                        None,
+                    );
+                    return;
+                }
+                self.act_then(
+                    Action::Own(crate::uninstall::Own::Update),
+                    Some(Box::new(|app: &App, r| match r {
+                        Ok(_) => app.tell(
+                            "A terminal is open with the update. When it says Foil is installed, close this window and open Foil again to use the new one.".to_string(),
+                            Tone::Plain,
+                            None,
+                        ),
+                        Err(e) => app.tell(e, Tone::Warn, None),
+                    })),
+                );
+            }
+            Cmd::RemoveFoil => self.ask_own(inspector::Ask::RemoveFoil),
             Cmd::Uninstall(path) => {
                 // The demo has no package database to ask.
                 let package = if self.demo {
@@ -1803,6 +1817,7 @@ impl App {
                         .any(|p| p.path() == Some(path.as_str())),
                 )),
                 inspector::Ask::Quit => Ok(inspector::quit_confirm()),
+                inspector::Ask::RemoveFoil => Ok(inspector::remove_foil_confirm()),
                 inspector::Ask::Uninstall { package } => Ok(inspector::uninstall_confirm(package)),
                 inspector::Ask::Restore { id } => {
                     held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
@@ -1862,6 +1877,36 @@ impl App {
             }
             inspector::Ask::Restore { id } => {
                 self.restore(id);
+                return;
+            }
+            inspector::Ask::RemoveFoil => {
+                if self.demo {
+                    self.asked.replace(None);
+                    self.tell(
+                        "A terminal would open with foil --uninstall.".to_string(),
+                        Tone::Plain,
+                        None,
+                    );
+                    return;
+                }
+                self.act_then(
+                    Action::Own(crate::uninstall::Own::Remove),
+                    Some(Box::new(|app: &App, r| {
+                        app.asked.replace(None);
+                        match r {
+                            // The terminal has it from here: this window
+                            // would only be a Foil that is being removed.
+                            Ok(_) => {
+                                app.scan_stopped.set(true);
+                                app.act(Action::StopScan);
+                                if let Some(w) = app.w.borrow().as_ref() {
+                                    w.window.close();
+                                }
+                            }
+                            Err(e) => app.tell(e, Tone::Warn, None),
+                        }
+                    })),
+                );
                 return;
             }
             inspector::Ask::Uninstall { package } => {
@@ -2384,6 +2429,28 @@ impl App {
         w.review_label.set_label(&format!("Review {n} ›"));
         let running = matches!(m.scan, ScanState::Running { .. });
         w.scan_label.set_label(&text::scan_button(&m));
+        // The scope's beam turns while a scan runs (it stands still when
+        // motion is off), and stops by itself when the scan does.
+        if running != w.scan_btn.has_css_class("scanning") {
+            if running {
+                w.scan_btn.add_css_class("scanning");
+                if animations() {
+                    let (btn, scope) = (w.scan_btn.downgrade(), w.scan_scope.clone());
+                    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+                        scope.queue_draw();
+                        match btn.upgrade() {
+                            Some(b) if b.has_css_class("scanning") && b.is_mapped() => {
+                                glib::ControlFlow::Continue
+                            }
+                            _ => glib::ControlFlow::Break,
+                        }
+                    });
+                }
+            } else {
+                w.scan_btn.remove_css_class("scanning");
+            }
+            w.scan_scope.queue_draw();
+        }
         w.scan_btn.set_tooltip_text(Some(&text::scan_tip(&m)));
         let fraction = m.scan_progress.fraction().or(match &m.scan {
             ScanState::Running { fraction, .. } => fraction.map(f64::from),
@@ -3064,9 +3131,66 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let scan_btn = gtk::Button::new();
     scan_btn.add_css_class("foil-b");
     scan_btn.add_css_class("pri");
+    scan_btn.add_css_class("foil-scan");
     scan_btn.set_focus_on_click(false);
     scan_btn.set_valign(gtk::Align::Center);
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // A small scope before the words: at rest a ring with its marks, and
+    // while a scan runs a beam that goes round, so the button itself shows
+    // the scan is alive.
+    let scope = gtk::DrawingArea::new();
+    scope.set_content_width(16);
+    scope.set_content_height(16);
+    scope.set_valign(gtk::Align::Center);
+    scope.set_can_target(false);
+    {
+        let btn = scan_btn.downgrade();
+        scope.set_draw_func(move |a, cr, w, h| {
+            let c = a.color();
+            let (r, g, b, al) = (
+                c.red() as f64,
+                c.green() as f64,
+                c.blue() as f64,
+                c.alpha() as f64,
+            );
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let rad = cx.min(cy) - 1.0;
+            let tau = std::f64::consts::TAU;
+            cr.set_line_width(1.2);
+            cr.set_source_rgba(r, g, b, al);
+            cr.arc(cx, cy, rad, 0.0, tau);
+            let _ = cr.stroke();
+            let scanning = btn.upgrade().is_some_and(|b| b.has_css_class("scanning"));
+            if scanning {
+                // Once round in 1.6 s, with a fading trail behind the beam.
+                let t = (glib::monotonic_time() % 1_600_000) as f64 / 1_600_000.0;
+                let at = t * tau;
+                for i in 0..10 {
+                    let back = i as f64 * 0.11;
+                    cr.set_source_rgba(r, g, b, al * 0.5 * (1.0 - i as f64 / 10.0));
+                    cr.move_to(cx, cy);
+                    cr.arc(cx, cy, rad - 0.6, at - back - 0.12, at - back);
+                    cr.close_path();
+                    let _ = cr.fill();
+                }
+                cr.set_source_rgba(r, g, b, al);
+                cr.move_to(cx, cy);
+                cr.line_to(cx + (rad - 0.6) * at.cos(), cy + (rad - 0.6) * at.sin());
+                let _ = cr.stroke();
+            } else {
+                // Four marks and a centre: a scope at rest.
+                for k in 0..4 {
+                    let a = k as f64 * tau / 4.0;
+                    cr.move_to(cx + (rad - 3.0) * a.cos(), cy + (rad - 3.0) * a.sin());
+                    cr.line_to(cx + (rad + 1.0) * a.cos(), cy + (rad + 1.0) * a.sin());
+                }
+                let _ = cr.stroke();
+                cr.arc(cx, cy, 1.4, 0.0, tau);
+                let _ = cr.fill();
+            }
+        });
+    }
+    inner.append(&scope);
     let scan_label = gtk::Label::new(Some("Scan now"));
     // As wide as "Stop · 99%" always, so the top bar never shifts.
     scan_label.set_width_chars(10);
@@ -3283,6 +3407,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         review_label,
         scan_label,
         scan_btn: scan_btn.clone(),
+        scan_scope: scope.clone(),
         scan_bar,
         scan_where,
         scan_slow,

@@ -114,7 +114,7 @@ fn main() -> std::process::ExitCode {
 }
 
 /// "foil 0.1.0 (commit)": the commit when `bin/install` built this Foil.
-fn version() -> String {
+pub fn version() -> String {
     match option_env!("FOIL_COMMIT").filter(|c| !c.is_empty()) {
         Some(c) => format!("foil {} ({c})", env!("CARGO_PKG_VERSION")),
         None => format!("foil {}", env!("CARGO_PKG_VERSION")),

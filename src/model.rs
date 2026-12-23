@@ -518,6 +518,8 @@ pub enum Action {
         identity: String,
         expected: bool,
     },
+    /// Open a terminal with this Foil updating or removing itself.
+    Own(crate::uninstall::Own),
     /// Open a terminal with the package manager's own command to remove
     /// this package (`uninstall`).
     Uninstall {
