@@ -4,6 +4,7 @@ This widget belongs to Foil, the security window for your desktop. It shows in t
 
 - three bright sheets: everything checks out, and Foil's background watch runs;
 - one sheet bright, the others faded: that sheet needs a look (the network on top, the running programs in the middle, the files at the bottom); it is in the bar's urgent colour when action is needed;
+- three bright sheets and a dot beside them: all three need a look;
 - sheets under a magnifier: Foil is checking something right now;
 - the whole mark dim: the background watch is off or stopped, or Foil has not looked at this computer yet.
 

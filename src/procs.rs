@@ -1294,8 +1294,9 @@ pub fn set_looking(on: bool) {
 }
 
 /// The programs for the window: read afresh (at most every few seconds)
-/// while it shows them, otherwise what the last look found, so Foil never
-/// reads them in the background.
+/// while it shows them, otherwise what the last look found, so a hidden
+/// window reads nothing. The background watch reads them itself, once a
+/// minute, for the status file (`beacon`).
 pub fn shown() -> Report {
     if LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
         return latest();

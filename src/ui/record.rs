@@ -349,7 +349,7 @@ fn programs(_m: &Model) -> Told {
             Tone::Muted,
             "When you open Running programs, Foil lists every running program and looks for what malware on Linux does and desktop programs do not: running from a file that was deleted or from memory only, from a temporary folder, posing as a kernel thread or a system program, mining crypto currency, a shell controlled from another computer, libraries forced into it, a program file in the system folders that no package installed.",
             vec![
-                "Every few seconds while Foil's window is on screen; nothing looks at programs while it is closed.".into(),
+                "Every few seconds while Foil's window is on screen, and once a minute by the background watch, for the mark in the bar.".into(),
                 "Of other users' programs (system services) it sees only the name and the command line. Foil decides from these signs alone; an agent you ask only explains.".into(),
             ],
         )],

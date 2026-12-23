@@ -117,6 +117,10 @@ pub fn verdict(snap: &Snapshot, report: Option<&ScanReport>) -> Verdict {
     );
     let mut checks = v.checks;
     checks.push(status::watch_check(crate::watch::state()));
+    // The running programs, read now (or a few seconds ago): the watch
+    // writes this every minute, so the bar's mark knows of a suspicious
+    // program while the window is closed.
+    checks.extend(status::programs_check(&crate::procs::latest()));
     Verdict::of(checks)
 }
 

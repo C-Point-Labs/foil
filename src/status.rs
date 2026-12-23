@@ -474,7 +474,7 @@ pub fn watch_check(state: crate::watch::State) -> Check {
 /// What the last look at the running programs found, as a check: worth a
 /// look (two notable signs) or action needed (a strong sign, or a library
 /// forced into every program); `None` when nothing counts, or Foil was not
-/// asked to look. Foil looks only when asked, so it never claims all is
+/// asked to look. Foil claims nothing about programs it did not read, so it never claims all is
 /// well. `about` holds the keys of the programs it counts.
 pub fn programs_check(r: &crate::procs::Report) -> Option<Check> {
     use crate::procs::Standing;

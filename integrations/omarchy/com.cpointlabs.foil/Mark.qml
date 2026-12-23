@@ -4,8 +4,9 @@ import QtQuick.Shapes
 // Foil's mark for the bar: its three sheets above each other, the network on
 // top, the running programs in the middle, the files at the bottom. A sheet
 // that needs a look stays at full strength while the others fade, and is in
-// the urgent color when it needs more than a look. Drawn, not a font's
-// glyph, so each sheet can say something of its own.
+// the urgent color when it needs more than a look. When all three need a
+// look there is none to single out, and a dot beside the stack says so.
+// Drawn, not a font's glyph, so each sheet can say something of its own.
 Item {
   id: root
 
@@ -22,6 +23,17 @@ Item {
   // Drawn on a grid of twelve.
   readonly property real unit: size / 12
   readonly property bool calm: levels.every(level => level !== "warn" && level !== "bad")
+
+  // Every sheet needs a look.
+  Rectangle {
+    visible: root.levels.every(level => level === "warn" || level === "bad")
+    x: 9.9 * root.unit
+    y: 0
+    width: 2.1 * root.unit
+    height: width
+    radius: width / 2
+    color: root.levels.indexOf("bad") >= 0 ? root.urgent : root.color
+  }
 
   Repeater {
     model: 3

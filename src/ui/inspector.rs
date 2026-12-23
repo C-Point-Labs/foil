@@ -1411,7 +1411,7 @@ fn programs_page(m: &Model) -> Detail {
         facts.push(copyable("Forced into every program", lib.clone()));
     }
     let text = match counted {
-        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks while its window is on screen.".to_string(),
+        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks while its window is on screen, and once a minute while the background watch runs.".to_string(),
         1 => "One looks suspicious: it is first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it.".into(),
         n => format!("{n} look suspicious: they are first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it."),
     };
