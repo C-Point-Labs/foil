@@ -8,7 +8,7 @@ Foil needs GTK 4.14+ and libadwaita 1.5+ (both in Omarchy / Arch) and Rust 1.89+
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
 ```
 
-[`bin/get`](../bin/get) installs what building needs and is missing (git, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it only ever moves the source forward, and stops when that folder holds changes of your own.
+[`bin/get`](../bin/get) installs what building needs and is missing (git, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it brings the source to the newest, and stops when that folder holds changes of your own.
 
 What follows `bash -s --` goes to `bin/install`:
 
@@ -33,7 +33,7 @@ foil --update
 The installed Foil carries the install script, so this needs nothing but Foil itself. It fetches the newest source into `~/.local/src/foil`, and:
 
 - when the Foil you have is built from exactly that source, it says so and builds nothing (`foil --version` names the commit; `--force` builds again all the same);
-- it only ever moves the source forward, and stops when that folder holds changes of your own;
+- it brings the source to the newest, and stops when that folder holds changes of your own;
 - it builds first and puts the new Foil in place in one move afterwards, so a build that fails leaves the Foil you have as it was;
 - it restarts the background watch on the new Foil and leaves your settings, history and quarantine alone.
 

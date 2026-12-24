@@ -17,7 +17,8 @@
 # foil --update and foil --uninstall.
 #
 #   FOIL_SRC   where the source goes (default ~/.local/src/foil)
-#   FOIL_REPO  where it comes from (default the repository on GitHub)
+#   FOIL_REPO  where it comes from (default the repository on GitHub; for a
+#              source that is already here, where that one came from)
 #   FOIL_REF   the branch or tag to install (default main)
 set -euo pipefail
 
@@ -103,13 +104,28 @@ main() {
 
   if [[ -d $src/.git ]]; then
     echo "Updating Foil's source in $src"
-    git -C "$src" fetch --quiet origin "$ref"
-    # Only ever forward: changes of your own in that folder stop the update
-    # instead of being thrown away.
-    if ! git -C "$src" merge --quiet --ff-only FETCH_HEAD; then
+    # Whether the commit that is here was fetched, or holds work of your own.
+    # Looked at before fetching, which can change what counts as fetched.
+    local own
+    own=$(git -C "$src" rev-list --max-count=1 HEAD --not --remotes --glob='refs/foil/*')
+    [[ -n $own ]] || git -C "$src" update-ref refs/foil/fetched HEAD
+    git -C "$src" fetch --quiet "${FOIL_REPO:-origin}" "$ref"
+    # Changes of your own in that folder stop the update instead of being
+    # thrown away. Without any, it follows GitHub also when the history
+    # there was written anew; --keep still stops for a file you changed.
+    local moved=0
+    if git -C "$src" merge-base --is-ancestor HEAD FETCH_HEAD ||
+      git -C "$src" merge-base --is-ancestor FETCH_HEAD HEAD; then
+      git -C "$src" merge --quiet --ff-only FETCH_HEAD && moved=1
+    elif [[ -z $own ]]; then
+      echo "The newest source does not continue from the one that is here, so it takes its place."
+      git -C "$src" reset --quiet --keep FETCH_HEAD && moved=1
+    fi
+    if ((!moved)); then
       echo "The source in $src has changes of its own, so it was not updated. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
       exit 1
     fi
+    [[ -n $own ]] || git -C "$src" update-ref refs/foil/fetched HEAD
   elif [[ -e $src ]]; then
     echo "$src exists and is not Foil's source. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
     exit 1
@@ -117,6 +133,8 @@ main() {
     echo "Getting Foil's source into $src"
     mkdir -p "$(dirname "$src")"
     git clone --quiet --depth 1 --branch "$ref" "$repo" "$src"
+    # What was fetched, so that removing Foil can tell it from your own work.
+    git -C "$src" update-ref refs/foil/fetched HEAD
   fi
 
   # Nothing new, and the Foil that is installed is built from exactly this:
