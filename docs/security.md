@@ -9,7 +9,7 @@
 - Scans use `clamdscan --fdpass`, so the daemon only sees files you can read.
 - Quarantine moves a file to `~/.local/share/foil/quarantine` (directory `0700`), read-only and non-executable. Symlinks are refused.
 - The network view reads `/proc/net`. Processes of other users (system services) show as "system", because Foil does not ask for privileges to inspect them.
-- Programs are run with argument lists, never through a shell.
+- Programs are run with argument lists, not through a shell, with two exceptions, both fixed text that Foil carries itself: `foil --update` and `foil --uninstall` run Foil's own install scripts (`bin/get` and `bin/install`) with `bash -c`, and **Restart Foil** after an update uses a one-line `/bin/sh` script that waits for the old Foil to close. Nothing Foil reads from this computer, such as a file name, becomes part of a script.
 - Pausing, resuming and stopping a program are signals sent as you, to exactly one process of your own, checked by its id and start time right before; never to Foil itself or to what the desktop stands on.
 - Uninstalling goes through no helper of Foil's: Foil asks pacman which package owns a file, accepts only a plain package name as the answer, and opens your terminal with `sudo pacman -Rns -- <package>`. What is removed is decided there, between you and the package manager.
 - A file goes to quarantine by your own choice only when it is a regular file that you own, never a link; the system's files and other users' are refused.
@@ -31,7 +31,7 @@
 | `~/.local/state/foil/last-scan.json` | The last scan's result: its folders, and per finding the file path, signature, SHA-256 and size. |
 | `~/.local/state/foil/scan-cache` | Per file found clean: its path, size, modification time and inode, and the signature version. Never file contents. |
 | `~/.local/share/foil/quarantine/index.json` | Per quarantined file: where it was (exactly), SHA-256, signature, size, permissions and when it moved. |
-| `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, when you added it. |
+| `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, once it is downloaded. |
 | `~/.local/state/foil/claude-cwd` | The empty folder an agent runs in, with the last question for a terminal agent. |
 | `~/.local/state/foil/activity.jsonl` | What Foil did: the last 300 scans, quarantine moves, ports that opened and first connections of a program (its name, one address it reached, the port and the place), with the paths and threats they name (at most 12 each). Off with **Keep history**; **Clear history** clears it. |
 | `~/.local/state/foil/status.json` | The verdict in one small file for the bar's mark: what needs attention, whether the watch runs, the latest thing Foil did. |
@@ -46,7 +46,22 @@ A settings, folder or expected-ports file that cannot be read is kept beside it 
 
 What Foil puts outside those, all in your home folder, and what removes it again (`foil --integrate remove`): `~/.local/share/folio/plugins/foil/`, `~/.local/share/nautilus-python/extensions/foil.py` or `~/.local/share/nautilus/scripts/Scan With Foil`, `~/.config/omarchy/plugins/com.cpointlabs.foil/` and `~/.config/systemd/user/foil-watch.service`.
 
-What Foil does **not** do: stop, pause or remove a program by itself (it tells you and waits), see programs a kernel rootkit hides, stop a file from being opened before it is checked (the background watch checks a file a moment after it arrives, it does not stand in the way; ClamAV's own `clamonacc` does that if you want it), recognise a file ClamAV does not know, watch folders outside your list as they change, block one program while leaving others alone, general firewall management beyond its own blocks, or rootkit detection. **What Foil checks** in the window says the same.
+## What goes over the network
+
+| What | With | When |
+|---|---|---|
+| The details of what you ask about | The agent you chose | Only when you ask for a second opinion. [Exactly what is sent](second-opinion.md). |
+| The city database for the map | db-ip.com | When Foil is installed or updated and the database is not there (`--no-map` leaves it out), and when you press **Download** or **Update**. |
+| Virus signatures | clamav.net | Regularly and by themselves: ClamAV's own updater (`clamav-freshclam`) does this, and setting up the scanner from Foil switches it on. Also when you press **Update…** in Foil. |
+| ClamAV and ufw | Your system's package servers | When you let Foil install them. |
+| Which Foil is the newest, its source, and the Rust libraries it is built from | GitHub and crates.io | When you install Foil, press **Check for updates** or **Update**, or run `foil --update`. |
+| Whether you are signed in with Anthropic | Up to Anthropic's `ant` program | Only when you have `ant` and no Claude API key: Foil then asks that program now and then while its window is open. |
+
+Only the first of these holds anything about your files, programs or connections. A server you download from does see your internet address, as with any download.
+
+## What Foil does not do
+
+What Foil does **not** do: stop, pause or remove a program by itself (it tells you and waits; only **Quarantine threats on arrival**, off until you switch it on, moves a flagged file without asking), see programs a kernel rootkit hides, stop a file from being opened before it is checked (the background watch checks a file a moment after it arrives, it does not stand in the way; ClamAV's own `clamonacc` does that if you want it), recognise a file ClamAV does not know, watch folders outside your list as they change, block one program while leaving others alone, general firewall management beyond its own blocks, or rootkit detection. **What Foil checks** in the window says the same.
 
 ---
 
