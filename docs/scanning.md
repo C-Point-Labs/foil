@@ -1,6 +1,6 @@
 # Scanning and quarantine
 
-The bottom sheet of the window is your files: a strip per folder of the scan list, as wide as the folder is large. A scan sweeps across it, a threat lights up where it was found, and the tray beside it is the quarantine.
+The bottom sheet of the window is your files: a strip per folder of the scan list, as wide as the folder is large, with their names below in the same order and colours. A scan sweeps across it, a threat lights up where it was found, and the tray beside it is the quarantine.
 
 Click a folder for its page. Under its facts it lists what is **Running from here** (one row per program, with its processes, processor use and memory; flagged programs first, then those with the most connections) and what those programs are **Connected to**, by place. Every row opens its own page, and **Esc** goes back. Foil cannot see the program files of other users' programs, so those are not listed.
 

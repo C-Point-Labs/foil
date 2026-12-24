@@ -499,6 +499,52 @@ fn strips(folders: &[Folder], cols: usize) -> Vec<usize> {
     v
 }
 
+/// The most lines the folders' names take under the files.
+const LEGEND_ROWS: usize = 2;
+
+/// Where things this wide stand, one after the other and on to the next
+/// line when `room` is up: the line and how far along it.
+fn flow(wide: &[f64], room: f64, gap: f64) -> Vec<(usize, f64)> {
+    let (mut row, mut x) = (0, 0.0);
+    wide.iter()
+        .map(|w| {
+            if x > 0.0 && x + w > room {
+                (row, x) = (row + 1, 0.0);
+            }
+            let at = (row, x);
+            x += w + gap;
+            at
+        })
+        .collect()
+}
+
+/// The folders whose names fit under the files, in the order of their
+/// strips, and where each stands. When some are left out, one more place at
+/// the end, `more` wide, says how many. The smallest go first, one with a
+/// threat last: `keep` has whether there is one, and the number of files.
+fn legend(
+    wide: &[f64],
+    keep: &[(bool, u64)],
+    more: f64,
+    room: f64,
+    gap: f64,
+) -> (Vec<usize>, Vec<(usize, f64)>) {
+    let mut shown: Vec<usize> = (0..wide.len()).collect();
+    loop {
+        let mut w: Vec<f64> = shown.iter().map(|&i| wide[i]).collect();
+        if shown.len() < wide.len() {
+            w.push(more);
+        }
+        let at = flow(&w, room, gap);
+        if shown.len() <= 1 || at.last().is_none_or(|p| p.0 < LEGEND_ROWS) {
+            return (shown, at);
+        }
+        if let Some(k) = (0..shown.len()).min_by_key(|&k| keep[shown[k]]) {
+            shown.remove(k);
+        }
+    }
+}
+
 /// The top folder a file is in.
 fn folder_of(path: &str, folders: &[Folder]) -> Option<usize> {
     folders.iter().position(|f| {
@@ -892,7 +938,23 @@ impl Painter for Strata {
             file_notes.push((format!("{system_line}   "), t.muted));
         }
         let line = pen::size(&pen::text(&pc, "0", NOTE, false)).1;
-        let g = {
+        // The folders' names under the files: a key to the colours of the
+        // sheet's front edge, on lines of their own. How many lines that
+        // takes is known before the sheets are placed, so nothing else can
+        // stand there however many folders there are.
+        let names: Vec<_> = m
+            .folders
+            .iter()
+            .map(|f| {
+                let count = crate::ui::text::thousands(f.files);
+                (
+                    pen::text(&pc, &f.label, NOTE, false),
+                    pen::text(&pc, &count, NOTE, false),
+                )
+            })
+            .collect();
+        let (mark, name_gap, step) = ((line * 0.5).round(), line * 1.3, line * 1.25);
+        let (g, (named, places)) = {
             // In steps, so a count that gains a digit does not move the
             // sheets; and never more than a quarter of the drawing, which
             // only a path being scanned would ask for.
@@ -903,7 +965,31 @@ impl Painter for Strata {
                 .map(|(x, _)| pen::size(&pen::text(&pc, x, NOTE, false)).0)
                 .fold(line * 6.5, f64::max);
             let left = ((widest + 10.0) / 24.0).ceil() * 24.0;
-            Geo::fit(w, h, left.min(w * 0.24), 2.4 * line)
+            let fit = |rows: usize| {
+                let under = rows as f64 * step + 0.6 * line;
+                Geo::fit(w, h, left.min(w * 0.24), under)
+            };
+            // How many lines to keep free is settled with room for counts of
+            // six digits, so that counting does not move the sheets.
+            let count_room = pen::size(&pen::text(&pc, "000,000", NOTE, false)).0;
+            let more = pen::size(&pen::text(&pc, "+00 more", NOTE, false)).0;
+            let keep: Vec<_> = m.folders.iter().map(|f| (has_threat(f), f.files)).collect();
+            let lay = |g: &Geo, count_room: f64| {
+                let room = w - 10.0 - g.p(0.0, 0.0, 0.0).0;
+                let wide: Vec<f64> = names
+                    .iter()
+                    .map(|(name, count)| {
+                        let kw = pen::size(count).0.max(count_room);
+                        pen::cap(name, room - mark - 13.0 - kw);
+                        mark + 13.0 + pen::size(name).0 + kw
+                    })
+                    .collect();
+                legend(&wide, &keep, more, room, name_gap)
+            };
+            let g = fit(1);
+            let one = lay(&g, count_room).1.last().is_none_or(|p| p.0 == 0);
+            let g = if one { g } else { fit(LEGEND_ROWS) };
+            (g, lay(&g, 0.0))
         };
 
         // Thousands of small tiles: the quick way to smooth an edge takes half
@@ -1045,9 +1131,18 @@ impl Painter for Strata {
 
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
-        let mut small: Vec<(usize, f64)> = Vec::new();
         // Where names stand under the sheet's front.
         let mut rows: Vec<(f64, f64, f64, f64)> = Vec::new();
+        // How strong a folder's colour is, on the sheet's edge and by its name.
+        let lip = |i: usize, ft: &Target| -> f64 {
+            if sel_folder == Some(i) || app.is_hover(ft) {
+                0.92
+            } else if sel_folder.is_some() {
+                0.5
+            } else {
+                0.66
+            }
+        };
         let mut c0 = 0;
         for (i, f) in m.folders.iter().enumerate() {
             let c1 = c0 + widths[i];
@@ -1110,15 +1205,8 @@ impl Painter for Strata {
                     g.p(lx0, 0.0, z0 - THICK),
                 ],
             );
-            let lip = if mine || app.is_hover(&ft) {
-                0.62
-            } else if sel_folder.is_some() {
-                0.2
-            } else {
-                0.36
-            };
             // In the folder's own colour, as its row in the list has it.
-            pen::set_a(cr, app.folder_colour(i, 2), f64::min(lip + 0.3, 1.0));
+            pen::set_a(cr, app.folder_colour(i, 2), lip(i, &ft));
             let _ = cr.fill();
             if mine || app.is_focus(&ft) {
                 poly(cr, &q);
@@ -1128,7 +1216,6 @@ impl Painter for Strata {
             }
             folder_hits.push((ft.clone(), Shape::Quad(q)));
             // Its threats: one cell each, where the eye finds them.
-            let bad = has_threat(f);
             let own = threats
                 .iter()
                 .filter(|x| folder_of(&x.path, &m.folders) == Some(i))
@@ -1152,22 +1239,6 @@ impl Painter for Strata {
                 pen::set(cr, t.bad);
                 let _ = cr.fill();
             }
-            // Its name under its strip, or beside the sheet when the strip
-            // is narrower than the name.
-            let name = pen::text(&pc, &f.label, NOTE, false);
-            let count = pen::text(&pc, &crate::ui::text::thousands(f.files), NOTE, false);
-            let (nw, _) = pen::size(&name);
-            let (kw, _) = pen::size(&count);
-            let front = g.p(x0, 0.0, z0);
-            if g.p(x1, 0.0, z0).0 - front.0 >= nw + kw + 16.0 {
-                let y = front.1 + THICK * g.s + 5.0;
-                out.text(&name, front.0, y, if bad { t.bad_text } else { t.strong });
-                out.text(&count, front.0 + nw + 7.0, y, t.muted);
-                folder_hits.push((ft, Shape::Rect(front.0, y, nw + kw + 7.0, 16.0)));
-                rows.push((front.0, y, nw + kw + 7.0, 16.0));
-            } else {
-                small.push((i, (x0 + x1) / 2.0));
-            }
             c0 = c1;
         }
         if m.folders.is_empty() {
@@ -1176,70 +1247,38 @@ impl Painter for Strata {
             let mid = g.p(g.w / 2.0, D / 2.0, z0);
             out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
         }
-        // The narrow strips' names: each under its own strip, on the first
-        // row where it has room, on a short leader. Never across the sheet.
-        // Their names go to the left, where the front is lower, the leftmost
-        // strip first: so no leader has to pass another's name. Where there
-        // is no room on the left they go to the right, the other way round.
-        let width_of = |i: usize| {
-            let f = &m.folders[i];
-            let name = pen::text(&pc, &f.label, NOTE, false);
-            let count = pen::text(&pc, &crate::ui::text::thousands(f.files), NOTE, false);
-            (pen::size(&name).0, pen::size(&count).0, name, count)
+        // Their names, in the order of the strips, each behind a mark in the
+        // strip's colour.
+        let corner = g.p(0.0, 0.0, z0);
+        let place = |(row, x): (usize, f64)| {
+            let top = corner.1 + THICK * g.s + 0.5 * line;
+            (corner.0 + x, (top + row as f64 * step).round())
         };
-        let to_left = |&(i, mid): &(usize, f64)| {
-            let (nw, kw, _, _) = width_of(i);
-            g.p(mid, 0.0, z0).0 - 6.0 - (nw + kw + 7.0) >= g.p(0.0, 0.0, z0).0
-        };
-        let (lefts, mut rights): (Vec<_>, Vec<_>) = small.into_iter().partition(to_left);
-        rights.reverse();
-        let sides = lefts
-            .into_iter()
-            .map(|x| (x, false))
-            .chain(rights.into_iter().map(|x| (x, true)));
-        for ((i, mid), right) in sides {
+        for (&i, &at) in named.iter().zip(&places) {
             let f = &m.folders[i];
             let ft = Target::Folder(f.path.clone());
-            let (nw, kw, name, count) = width_of(i);
-            let nh = pen::size(&name).1;
-            let full = nw + kw + 7.0;
-            let from = g.p(mid, 0.0, z0);
-            let x = from.0.round() + 0.5;
-            let lx = if right { x + 6.0 } else { x - 6.0 - full };
-            // Under the sheet's front all along the name, then down a step
-            // at a time until the name and its leader are clear.
-            let front = |x: f64| {
-                let (a, b) = (g.p(0.0, 0.0, z0), g.p(g.w, 0.0, z0));
-                a.1 + (b.1 - a.1) * ((x - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)
-            };
-            let under = THICK * g.s + 5.0;
-            let start = front(lx).max(from.1) + under;
-            let clear = |ly: &f64| {
-                let name = (lx - 5.0, *ly, full + 10.0, nh);
-                let leader = (x - 2.0, from.1 + under, 4.0, *ly - from.1 - under);
-                !rows
-                    .iter()
-                    .any(|r| overlaps(*r, name) || overlaps(*r, leader))
-            };
-            let last = (h - nh).max(start);
-            let ly = (0..40)
-                .map(|k| start + k as f64 * 3.0)
-                .find(clear)
-                .unwrap_or(last)
-                .min(last);
-            rows.push((lx, ly, full, nh));
-            rows.push((x - 2.0, from.1 + under, 4.0, ly - from.1 - under));
-            let level = (ly + nh / 2.0).round() + 0.5;
-            cr.move_to(x, from.1 + THICK * g.s + 2.0);
-            cr.line_to(x, level);
-            cr.line_to(if right { lx - 2.0 } else { lx + full + 2.0 }, level);
-            pen::set_a(cr, t.muted, 0.7);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
-            let bad = has_threat(f);
-            out.text(&name, lx, ly, if bad { t.bad_text } else { t.strong });
-            out.text(&count, lx + nw + 7.0, ly, t.muted);
-            folder_hits.push((ft, Shape::Rect(lx, ly, full, nh)));
+            let (name, count) = &names[i];
+            let ((nw, nh), (kw, _)) = (pen::size(name), pen::size(count));
+            let (x, y) = place(at);
+            cr.rectangle(x.round(), (y + (nh - mark) / 2.0).round(), mark, mark);
+            pen::set_a(cr, app.folder_colour(i, 2), lip(i, &ft));
+            let _ = cr.fill();
+            let nx = x + mark + 6.0;
+            let ink = if has_threat(f) { t.bad_text } else { t.strong };
+            out.text(name, nx, y, ink);
+            out.text(count, nx + nw + 7.0, y, t.muted);
+            let b = (x, y, mark + 13.0 + nw + kw, nh);
+            folder_hits.push((ft, Shape::Rect(b.0 - 4.0, b.1, b.2 + 8.0, b.3)));
+            rows.push(b);
+        }
+        // The ones left out: how many, and a click away from the list.
+        if let Some(&at) = places.get(named.len()) {
+            let l = format!("+{} more", m.folders.len() - named.len());
+            let l = pen::text(&pc, &l, NOTE, false);
+            let ((lw, lh), (x, y)) = (pen::size(&l), place(at));
+            out.text(&l, x, y, t.muted);
+            out.link(Shape::Rect(x - 4.0, y, lw + 8.0, lh), Cmd::OpenFolders);
+            rows.push((x, y, lw, lh));
         }
         // The scan: a line across the sheet where it is, and its light.
         if scanning {
@@ -2066,6 +2105,39 @@ mod tests {
         assert!(w.iter().all(|&n| n >= 1));
         assert!(w[0] > w[1] && w[1] > w[2]);
         assert!(strips(&[], 82).is_empty());
+    }
+
+    #[test]
+    fn folder_names_never_stand_on_each_other() {
+        let wide = [150.0, 170.0, 160.0, 90.0, 290.0, 140.0, 210.0];
+        let keep = [
+            (false, 1_425),
+            (false, 20_568),
+            (true, 4),
+            (false, 27),
+            (false, 61),
+            (false, 106_755),
+            (false, 9),
+        ];
+        for room in [120.0, 300.0, 480.0, 700.0, 1100.0, 2000.0] {
+            let (shown, at) = legend(&wide, &keep, 70.0, room, 20.0);
+            assert!(shown.is_sorted());
+            let left_out = shown.len() < wide.len();
+            assert_eq!(at.len(), shown.len() + usize::from(left_out));
+            // The one with a threat is always named.
+            assert!(shown.contains(&2), "{room}: {shown:?}");
+            assert!(at.iter().all(|p| p.0 < LEGEND_ROWS), "{room}: {at:?}");
+            for k in 1..at.len() {
+                let (a, b) = (at[k - 1], at[k]);
+                assert!(b.0 > a.0 || b.1 >= a.1 + wide[shown[k - 1]] + 20.0);
+            }
+        }
+        // All of them on one line when there is room, the smallest left out
+        // first when there is not.
+        assert_eq!(legend(&wide, &keep, 70.0, 2000.0, 20.0).0.len(), 7);
+        let (shown, _) = legend(&wide, &keep, 70.0, 640.0, 20.0);
+        assert!(!shown.contains(&6) && shown.contains(&5));
+        assert!(legend(&[], &[], 70.0, 500.0, 20.0).1.is_empty());
     }
 
     #[test]
