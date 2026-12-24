@@ -5076,12 +5076,26 @@ mod key_tests {
     }
 
     #[test]
-    fn the_readme_lists_every_key_the_window_knows() {
-        let readme = include_str!("../../docs/keys.md");
-        for b in KEYS {
-            let row = format!("| {} |", b.shown.replace("  ", ", "));
-            assert!(readme.contains(&row), "docs/keys.md misses {row}");
-        }
+    fn the_docs_list_every_key_as_the_window_does() {
+        let row = |b: &Binding| {
+            let mut what = b.what.chars();
+            let first = what.next().map(|c| c.to_uppercase().to_string());
+            format!(
+                "| {} | {}{} |",
+                b.shown.replace("  ", ", "),
+                first.unwrap_or_default(),
+                what.as_str()
+            )
+        };
+        // The table's rows, below its head: the same keys, in the same
+        // order, each with the same words.
+        let docs: Vec<&str> = include_str!("../../docs/keys.md")
+            .lines()
+            .filter(|l| l.starts_with("| "))
+            .skip(1)
+            .collect();
+        let window: Vec<String> = KEYS.iter().map(row).collect();
+        assert_eq!(docs, window, "docs/keys.md and KEYS differ");
     }
 
     #[test]
