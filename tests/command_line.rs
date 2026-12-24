@@ -70,3 +70,45 @@ fn a_closed_pipe_changes_nothing() {
         }
     });
 }
+
+/// One exit code for a command line that is wrong, and nothing is done.
+/// `--update` and `--uninstall` are tested beside `misuse` itself: were
+/// they to fail here, they would run.
+#[test]
+fn a_wrong_command_line_is_refused_with_one_exit_code() {
+    for args in [
+        &["--bogus"][..],
+        &["--status", "--bogus"],
+        &["--processes", "--bogus"],
+        &["--activity", "3", "extra"],
+        &["--activity", "none"],
+        &["--version", "extra"],
+        &["--scan", "--bogus"],
+        &["--scan-list", "x"],
+        &["--menu"],
+        &["--watch", "bogus"],
+        &["--integrate", "--bogus"],
+        &["--firewall", "x"],
+        &["--block"],
+        &["--block", "--keep"],
+        &["--block", "nonsense"],
+        &["--unblock"],
+    ] {
+        let o = foil(&home(), args).output().unwrap();
+        assert_eq!(o.status.code(), Some(3), "{args:?}: {o:?}");
+        assert!(o.stdout.is_empty(), "{args:?}: {o:?}");
+        assert!(stderr(&o).starts_with("foil: "), "{args:?}: {o:?}");
+    }
+}
+
+#[test]
+fn a_name_that_is_not_valid_text_can_be_scanned() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = home();
+    let file = home.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::write(&file, "x").unwrap();
+    let o = foil(&home, &["--scan"]).arg(&file).output().unwrap();
+    // With or without a scanner here, it is the file that is looked for.
+    assert!(matches!(o.status.code(), Some(0 | 2)), "{o:?}");
+    assert!(!stderr(&o).contains("no longer exists"), "{o:?}");
+}

@@ -930,7 +930,7 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             return ExitCode::SUCCESS;
         }
         Some((verb, _)) if verb == "--firewall" => Err("--firewall takes nothing more.".into()),
-        Some((verb, rest)) if verb == "--block" && !rest.is_empty() => {
+        Some((verb, rest)) if verb == "--block" && !rest.is_empty() && rest != ["--keep"] => {
             let keep = rest[0] == "--keep";
             parse(&rest[usize::from(keep)..]).map(|targets| Request::Block { keep, targets })
         }
@@ -940,7 +940,14 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         }
         _ => Err("Name what to block or unblock: an address, or a port like 8080/tcp.".into()),
     };
-    let done = request.and_then(|r| {
+    let r = match request {
+        Ok(r) => r,
+        Err(wrong) => {
+            crate::err!("foil: {wrong}");
+            return ExitCode::from(crate::WRONG_USE);
+        }
+    };
+    let run = || {
         let p = preview(&r)?;
         for line in p
             .commands
@@ -959,8 +966,8 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             );
         }
         apply(&r)
-    });
-    match done {
+    };
+    match run() {
         Ok(notes) => {
             for n in notes {
                 crate::out!("{n}");

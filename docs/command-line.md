@@ -12,6 +12,7 @@ foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; ex
 foil --scan-list         # scan the folders in Foil's list in the background; the answer is a notification
 foil --menu PATH...      # scan as the file manager's "Scan With Foil" does: the answer is a notification
 foil --watch on|off|status      # the background watch
+foil --watch             # run the background watch here until it is stopped, as its service does
 foil --watch pause|resume        # pause its checks until you resume them; what came in meanwhile is checked then
 foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]   # Foil's place in the desktop
 foil --geoip             # download or refresh the city database for the map
@@ -23,6 +24,8 @@ foil --update [--force]  # get the newest Foil from GitHub, build and install it
 foil --uninstall [--purge | --keep-data]   # remove Foil, its place in the desktop and its helper; asks about what Foil kept
 foil --version           # which Foil this is: the date of its build, and its commit
 ```
+
+A word Foil does not know stops the command with exit 3; exit 2 means it could not be done.
 
 ---
 

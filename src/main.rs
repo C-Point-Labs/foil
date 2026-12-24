@@ -65,6 +65,8 @@ Usage:
   foil --watch on|off|status
                        The background watch: checks files as they arrive, games Steam
                        installs or updates, and your folders once a day
+  foil --watch         Run the background watch here until it is stopped, as its
+                       service does
   foil --watch pause|resume
                        Pause those checks (for a game, say) until you resume them; what
                        came in meanwhile is checked then
@@ -90,18 +92,91 @@ Usage:
                        helper. Asks about your settings, history and quarantine;
                        --purge deletes them, --keep-data keeps them
   foil --version
+
+Exit codes: 0 for a good answer, 1 for a bad one (as above), 2 when it could not
+be done, 3 when a word on the command line is not one Foil knows.
 ";
 
+/// The exit code for a command line Foil does not understand.
+pub const WRONG_USE: u8 = 3;
+
+/// What is wrong with a command line, if anything: a word that would
+/// otherwise be passed over in silence, or handed on to a script that takes
+/// it for something else. Commands not named here look at their own words.
+/// `there` says whether a file is.
+fn misuse(args: &[String], there: &dyn Fn(&str) -> bool) -> Option<String> {
+    let (verb, rest) = args.split_first()?;
+    let takes: &[&str] = match verb.as_str() {
+        "--status" => &["--json"],
+        "--processes" => &["--all", "--json"],
+        "--update" => &["--force"],
+        "--uninstall" if rest.len() > 1 => {
+            return Some("--uninstall takes --purge or --keep-data, one of them".into());
+        }
+        "--uninstall" => &["--purge", "--keep-data"],
+        "--self-check" | "--geoip" | "--version" | "--update-check" | "--update-steps" | "-h"
+        | "--help" => &[],
+        "--activity" | "--watch" => {
+            let extra = rest.get(1)?;
+            return Some(format!("{verb} takes one word, not also {extra}"));
+        }
+        // Paths, and after "--" nothing else.
+        "--scan" | "--menu" => {
+            let odd = rest.iter().take_while(|a| *a != "--").find(|a| {
+                a.starts_with('-') && !(verb == "--scan" && *a == "--full") && !there(a)
+            })?;
+            return Some(format!(
+                "{verb} does not know {odd} (a file of that name: ./{odd})"
+            ));
+        }
+        "--show" => {
+            let odd = rest.iter().find(|a| a.starts_with('-') && *a != "--here")?;
+            return Some(format!("--show takes a page, not {odd}"));
+        }
+        _ => return None,
+    };
+    let odd = rest.iter().find(|a| !takes.contains(&a.as_str()))?;
+    Some(match takes {
+        [] => format!("{verb} takes nothing more, not {odd}"),
+        _ => format!("{verb} takes {}, not {odd}", takes.join(" or ")),
+    })
+}
+
+/// The words after `--scan` or `--menu`, without the "--" that ends the
+/// options; what comes after it is a file, whatever it is called.
+fn path_args(raw: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let at = raw.iter().position(|a| a == "--").unwrap_or(raw.len());
+    let mut out = raw[..at].to_vec();
+    for a in raw.iter().skip(at + 1) {
+        out.push(if a.as_encoded_bytes().starts_with(b"-") {
+            std::path::Path::new(".").join(a).into_os_string()
+        } else {
+            a.clone()
+        });
+    }
+    out
+}
+
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // A file name need not be valid text: the names go on as they are, and
+    // the words Foil itself reads as text.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(wrong) = misuse(&args, &|p| std::fs::symlink_metadata(p).is_ok()) {
+        crate::err!("foil: {wrong}");
+        return std::process::ExitCode::from(WRONG_USE);
+    }
     match args.first().map(String::as_str) {
         None => window(None),
         Some("--show") => show_cli(&args[1..]),
         Some("--status") => beacon::cli(&args[1..]),
         Some("--activity") => activity_cli(&args[1..]),
         Some("--self-check") => self_check(),
-        Some("--scan") => scan_cli(&args[1..]),
-        Some("--menu") => files::menu_cli(&args[1..]),
+        Some("--scan") => scan_cli(&path_args(&raw[1..])),
+        Some("--menu") => files::menu_cli(&path_args(&raw[1..])),
         Some("--scan-list") => files::list_cli(&args[1..]),
         // What Folio runs as Foil's plugin; see `files`.
         Some("--folio") => files::folio_cli(&args[1..]),
@@ -154,7 +229,7 @@ fn main() -> std::process::ExitCode {
         }
         Some(other) => {
             crate::err!("foil: unknown option {other}. foil --help lists what there is.");
-            std::process::ExitCode::from(3)
+            std::process::ExitCode::from(WRONG_USE)
         }
     }
 }
@@ -237,7 +312,7 @@ fn show_cli(args: &[String]) -> std::process::ExitCode {
     let page = pages.next().cloned().unwrap_or_default();
     if let Some(extra) = pages.next() {
         crate::err!("foil: --show takes one page, not also {extra}");
-        return std::process::ExitCode::from(3);
+        return std::process::ExitCode::from(WRONG_USE);
     }
     if here {
         window(Some(page))
@@ -257,7 +332,7 @@ fn activity_cli(args: &[String]) -> std::process::ExitCode {
         Some(Ok(n)) if n > 0 => n,
         Some(_) => {
             crate::err!("foil: --activity takes how many entries to show, 1 or more");
-            return std::process::ExitCode::from(3);
+            return std::process::ExitCode::from(WRONG_USE);
         }
     };
     let entries = activity::recent(&activity::path(), n);
@@ -384,10 +459,14 @@ fn geoip_cli() -> std::process::ExitCode {
     }
 }
 
-fn scan_cli(args: &[String]) -> std::process::ExitCode {
+fn scan_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     use std::io::IsTerminal;
     // The same action as the window's "Scan now" / "Scan everything again".
-    let action = model::Action::scan_from_args(args);
+    let words: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let action = model::Action::scan_from_args(&words);
     let Some((paths, full)) = action.scan_request() else {
         unreachable!("always a scan")
     };
@@ -400,7 +479,10 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
         }
         targets
     } else {
-        paths.iter().map(std::path::PathBuf::from).collect()
+        args.iter()
+            .filter(|a| *a != "--full")
+            .map(std::path::PathBuf::from)
+            .collect()
     };
     // One line that updates itself, only on a terminal.
     let tty = std::io::stdout().is_terminal();
@@ -470,5 +552,72 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
         scan::Outcome::Clean => std::process::ExitCode::SUCCESS,
         scan::Outcome::Infected => std::process::ExitCode::from(1),
         scan::Outcome::Incomplete | scan::Outcome::Failed => std::process::ExitCode::from(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrong(line: &str) -> bool {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        misuse(&args, &|p| p == "-there").is_some()
+    }
+
+    #[test]
+    fn a_word_foil_does_not_know_is_never_passed_over() {
+        for line in [
+            "--status --bogus",
+            "--processes --bogus",
+            "--activity 3 extra",
+            "--version extra",
+            "--help me",
+            "--self-check x",
+            "--geoip x",
+            "--watch status extra",
+            "--scan --ful",
+            "--scan /d --bogus",
+            "--menu --full",
+            "--show --bogus",
+            "--update --uninstall",
+            "--update --geoip",
+            "--update --force --purge",
+            "--uninstall --bogus",
+            "--uninstall --no-build",
+            "--uninstall --purge --keep-data",
+        ] {
+            assert!(wrong(line), "{line}");
+        }
+        for line in [
+            "",
+            "--status --json",
+            "--processes --all --json",
+            "--activity 3",
+            "--watch",
+            "--watch status",
+            "--scan",
+            "--scan --full /d",
+            "--scan -there",
+            "--scan -- --bogus",
+            "--menu /d/a /d/b",
+            "--show folder:/d --here",
+            "--update --force",
+            "--uninstall",
+            "--uninstall --purge",
+            "--uninstall --keep-data",
+        ] {
+            assert!(!wrong(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn after_two_dashes_everything_is_a_file() {
+        let os = |words: &[&str]| -> Vec<std::ffi::OsString> {
+            words.iter().map(|w| w.into()).collect()
+        };
+        assert_eq!(
+            path_args(&os(&["--full", "a", "--", "--full", "/b", "--"])),
+            os(&["--full", "a", "./--full", "/b", "./--"])
+        );
     }
 }
