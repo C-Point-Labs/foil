@@ -374,7 +374,7 @@ fn open_foil_when_needed(done: &headless::Done) -> Option<Missing> {
 /// Exit 0 when clean, 1 on a threat, 2 when it could not scan.
 pub fn menu_cli(paths: &[String]) -> ExitCode {
     if paths.is_empty() {
-        eprintln!("foil: --menu takes the files and folders to scan");
+        crate::err!("foil: --menu takes the files and folders to scan");
         return ExitCode::from(3);
     }
     let chosen = paths.to_vec();
@@ -392,13 +392,13 @@ pub fn list_cli(args: &[String]) -> ExitCode {
             return if desk::start_apart(&["--scan-list".into(), "--here".into()]) {
                 ExitCode::SUCCESS
             } else {
-                eprintln!("foil: could not start the scan");
+                crate::err!("foil: could not start the scan");
                 ExitCode::from(2)
             };
         }
         [here] if here == "--here" => {}
         _ => {
-            eprintln!("foil: --scan-list takes nothing else; foil --scan PATH… scans a folder");
+            crate::err!("foil: --scan-list takes nothing else; foil --scan PATH… scans a folder");
             return ExitCode::from(3);
         }
     }
@@ -480,7 +480,7 @@ fn scan_and_tell(name: &str, scan: impl FnOnce() -> headless::Done + Send + 'sta
         }
         None => w.note(&done.entry.subject(&home)),
     };
-    println!("{title}. {body}");
+    crate::out!("{title}. {body}");
     desk::tell(shown, &title, &body, urgency);
     match done.entry.end {
         End::Clean if !w.bad() => ExitCode::SUCCESS,
@@ -528,11 +528,11 @@ pub fn folio_cli(args: &[String]) -> ExitCode {
             None => json!([]),
         },
         _ => {
-            eprintln!("foil: --folio takes scan, places or details");
+            crate::err!("foil: --folio takes scan, places or details");
             return ExitCode::from(3);
         }
     };
-    println!("{out}");
+    headless::say_json_line(&out);
     ExitCode::SUCCESS
 }
 

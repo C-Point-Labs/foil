@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(list.files[0].0, t.join("link/sub/a"));
         let closed = t.join("real/sub");
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Root opens everything.
         if std::fs::read_dir(&closed).is_err() {
             for (target, at) in [

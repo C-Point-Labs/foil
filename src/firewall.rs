@@ -925,7 +925,7 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     let request = match args.split_first() {
         Some((verb, [])) if verb == "--firewall" => {
             for line in facts(&crate::net::snapshot()) {
-                println!("{line}");
+                crate::out!("{line}");
             }
             return ExitCode::SUCCESS;
         }
@@ -948,13 +948,13 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             .map(|c| format!("will run: {c}"))
             .chain(p.notes.clone())
         {
-            println!("{line}");
+            crate::out!("{line}");
         }
         if p.commands.is_empty() {
             return Ok(vec![]);
         }
         if p.set_up {
-            println!(
+            crate::out!(
                 "First use: Foil sets up its firewall helper first, so your password is asked twice."
             );
         }
@@ -963,13 +963,13 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     match done {
         Ok(notes) => {
             for n in notes {
-                println!("{n}");
+                crate::out!("{n}");
             }
-            println!("Done.");
+            crate::out!("Done.");
             ExitCode::SUCCESS
         }
         Err(sentence) => {
-            eprintln!("foil: {sentence}");
+            crate::err!("foil: {sentence}");
             ExitCode::from(2)
         }
     }

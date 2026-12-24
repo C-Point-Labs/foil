@@ -24,6 +24,18 @@ pub fn say(lines: &[String]) {
     raw(&text);
 }
 
+/// `say` for one line, written as with `println!`.
+#[macro_export]
+macro_rules! out {
+    ($($t:tt)*) => { $crate::headless::say(&[format!($($t)*)]) };
+}
+
+/// `complain`, written as with `eprintln!`.
+#[macro_export]
+macro_rules! err {
+    ($($t:tt)*) => { $crate::headless::complain(&format!($($t)*)) };
+}
+
 /// `say` for one line of trouble, on stderr.
 pub fn complain(line: &str) {
     use std::io::Write;
@@ -54,11 +66,19 @@ pub fn visible(s: &str) -> String {
 /// DEL, the C1 controls (one of them starts an escape sequence) and
 /// characters that turn text around through as they are.
 pub fn say_json(value: &impl serde::Serialize) {
-    raw(&json(value));
+    raw(&safe_json(
+        &serde_json::to_string_pretty(value).unwrap_or_default(),
+    ));
 }
 
-fn json(value: &impl serde::Serialize) -> String {
-    let text = serde_json::to_string_pretty(value).unwrap_or_default();
+/// `say_json` on one line, for a program that reads it by the line.
+pub fn say_json_line(value: &impl serde::Serialize) {
+    raw(&safe_json(
+        &serde_json::to_string(value).unwrap_or_default(),
+    ));
+}
+
+fn safe_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for c in text.chars() {
         // Only inside strings: around them JSON has nothing but ASCII.
@@ -209,7 +229,7 @@ mod tests {
     fn json_escapes_them_too_and_still_says_the_same() {
         let evil = "a\r\u{1b}[2K\u{9b}1A\u{7f}\u{202e}é日😀\n";
         let value = serde_json::json!({ "name": evil, "n": [1, 2] });
-        let text = json(&value);
+        let text = safe_json(&serde_json::to_string_pretty(&value).unwrap());
         assert!(
             !text
                 .chars()

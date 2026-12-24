@@ -1,5 +1,10 @@
 //! Foil: security at a glance for Omarchy.
 
+// A reader that stops reading (`| head`, `| grep -q`) must not end Foil with
+// a panic, and names from outside must not steer the terminal: everything
+// printed goes through `headless`.
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
+
 mod activity;
 mod ai;
 mod beacon;
@@ -107,7 +112,7 @@ fn main() -> std::process::ExitCode {
         Some("--processes") => procs::cli(&args[1..]),
         Some("--firewall" | "--block" | "--unblock") => firewall::cli(&args),
         Some("--version") => {
-            println!("{}", version());
+            crate::out!("{}", version());
             std::process::ExitCode::SUCCESS
         }
         Some("--update") => script(include_str!("../bin/get"), &args[1..]),
@@ -117,38 +122,38 @@ fn main() -> std::process::ExitCode {
         // The question the window asks GitHub, without a window.
         Some("--update-check") => match update::check() {
             Ok(None) => {
-                println!("newest");
+                crate::out!("newest");
                 std::process::ExitCode::SUCCESS
             }
             Ok(Some(commit)) => {
-                println!("newer: {commit}");
+                crate::out!("newer: {commit}");
                 std::process::ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("{e}");
+                crate::err!("{e}");
                 std::process::ExitCode::FAILURE
             }
         },
-        Some("--update-steps") => match update::run(&|step| println!("step: {step}")) {
+        Some("--update-steps") => match update::run(&|step| crate::out!("step: {step}")) {
             Ok(update::Outcome::Newest) => {
-                println!("newest");
+                crate::out!("newest");
                 std::process::ExitCode::SUCCESS
             }
             Ok(update::Outcome::Installed { version, exe }) => {
-                println!("installed: {version} at {}", exe.display());
+                crate::out!("installed: {version} at {}", exe.display());
                 std::process::ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("{e}");
+                crate::err!("{e}");
                 std::process::ExitCode::FAILURE
             }
         },
         Some("-h" | "--help") => {
-            print!("{HELP}");
+            headless::raw(HELP);
             std::process::ExitCode::SUCCESS
         }
         Some(other) => {
-            eprint!("foil: unknown option {other}\n\n{HELP}");
+            crate::err!("foil: unknown option {other}. foil --help lists what there is.");
             std::process::ExitCode::from(3)
         }
     }
@@ -195,7 +200,7 @@ fn script(text: &str, args: &[String]) -> std::process::ExitCode {
         })
         .and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = made {
-        eprintln!("foil: could not prepare the script: {e}");
+        crate::err!("foil: could not prepare the script: {e}");
         return std::process::ExitCode::FAILURE;
     }
     // Bash reads the whole of a script this small before it runs it, so
@@ -208,7 +213,7 @@ fn script(text: &str, args: &[String]) -> std::process::ExitCode {
         .args(args)
         .exec();
     let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("foil: could not run the script: {err}");
+    crate::err!("foil: could not run the script: {err}");
     std::process::ExitCode::FAILURE
 }
 
@@ -231,7 +236,7 @@ fn show_cli(args: &[String]) -> std::process::ExitCode {
     let mut pages = args.iter().filter(|a| *a != "--here");
     let page = pages.next().cloned().unwrap_or_default();
     if let Some(extra) = pages.next() {
-        eprintln!("foil: --show takes one page, not also {extra}");
+        crate::err!("foil: --show takes one page, not also {extra}");
         return std::process::ExitCode::from(3);
     }
     if here {
@@ -239,7 +244,7 @@ fn show_cli(args: &[String]) -> std::process::ExitCode {
     } else if desk::open_window(&page) {
         std::process::ExitCode::SUCCESS
     } else {
-        eprintln!("foil: could not open the window");
+        crate::err!("foil: could not open the window");
         std::process::ExitCode::from(2)
     }
 }
@@ -251,7 +256,7 @@ fn activity_cli(args: &[String]) -> std::process::ExitCode {
         None => 20,
         Some(Ok(n)) if n > 0 => n,
         Some(_) => {
-            eprintln!("foil: --activity takes how many entries to show, 1 or more");
+            crate::err!("foil: --activity takes how many entries to show, 1 or more");
             return std::process::ExitCode::from(3);
         }
     };
@@ -295,11 +300,11 @@ fn self_check() -> std::process::ExitCode {
     let mut verdict = beacon::verdict(&snap, report.as_ref());
     // The map is optional: offered, never counted.
     verdict.checks.extend(status::map_check(&geo::db_state()));
-    println!("verdict:  {} ({:?})", verdict.headline, verdict.level);
+    crate::out!("verdict:  {} ({:?})", verdict.headline, verdict.level);
     for line in status::report(&verdict) {
-        println!("{line}");
+        crate::out!("{line}");
     }
-    println!(
+    crate::out!(
         "theme:    {} (accent {}, {})",
         theme_dir
             .map(|d| d.display().to_string())
@@ -307,7 +312,7 @@ fn self_check() -> std::process::ExitCode {
         palette.accent,
         if palette.dark { "dark" } else { "light" }
     );
-    println!(
+    crate::out!(
         "scanner:  {}",
         match engine {
             Some(scan::Engine::Daemon) => "ClamAV, the fast scanner",
@@ -315,7 +320,7 @@ fn self_check() -> std::process::ExitCode {
             None => "none",
         }
     );
-    println!(
+    crate::out!(
         "network:  {} listening, {} open to the network, {} established",
         snap.listening().count(),
         snap.exposed().count(),
@@ -326,19 +331,19 @@ fn self_check() -> std::process::ExitCode {
         .map(|s| (s.local_port, s.process_label()))
         .collect();
     for (port, by) in held {
-        println!("  open:   {port} {by}");
+        crate::out!("  open:   {port} {by}");
     }
     for line in live::facts() {
-        println!("{line}");
+        crate::out!("{line}");
     }
     for line in watch::facts().into_iter().chain(integrate::facts()) {
-        println!("{line}");
+        crate::out!("{line}");
     }
     for line in firewall::facts(&snap) {
-        println!("{line}");
+        crate::out!("{line}");
     }
     for line in ai::describe_agents() {
-        println!("{line}");
+        crate::out!("{line}");
     }
     if verdict.level == status::Level::Ok {
         std::process::ExitCode::SUCCESS
@@ -349,8 +354,7 @@ fn self_check() -> std::process::ExitCode {
 
 /// `foil --geoip`: the same download the window offers.
 fn geoip_cli() -> std::process::ExitCode {
-    use std::io::Write;
-    println!("Downloading the DB-IP city database from db-ip.com");
+    crate::out!("Downloading the DB-IP city database from db-ip.com");
     let last = std::sync::Mutex::new(u64::MAX);
     let result = geo::download(
         &|p| {
@@ -359,23 +363,22 @@ fn geoip_cli() -> std::process::ExitCode {
             if *l != mb {
                 *l = mb;
                 match p.fraction() {
-                    Some(f) => print!("\r  {mb} MB ({:.0}%)", f * 100.0),
-                    None => print!("\r  {mb} MB"),
+                    Some(f) => headless::raw(&format!("\r  {mb} MB ({:.0}%)", f * 100.0)),
+                    None => headless::raw(&format!("\r  {mb} MB")),
                 }
-                let _ = std::io::stdout().flush();
             }
         },
         &std::sync::atomic::AtomicBool::new(false),
     );
-    println!();
+    headless::raw("\n");
     match result {
         Ok(path) => {
-            println!("Installed {} (checksum verified).", path.display());
-            println!("IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0.");
+            crate::out!("Installed {} (checksum verified).", path.display());
+            crate::out!("IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0.");
             std::process::ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("foil: {e}");
+            crate::err!("foil: {e}");
             std::process::ExitCode::from(2)
         }
     }
@@ -393,7 +396,7 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
         // The same folders as "Scan now" in the window.
         let (targets, problem) = headless::listed();
         if let Some(p) = problem {
-            headless::complain(&format!("foil: {p}"));
+            crate::err!("foil: {p}");
         }
         targets
     } else {
@@ -422,25 +425,25 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
     beacon::refresh();
     let report = done.report;
     if let Some(e) = done.save_error {
-        headless::complain(&format!("foil: could not save the result: {e}"));
+        crate::err!("foil: could not save the result: {e}");
     }
     for f in &report.findings {
-        headless::say(&[format!("FOUND  {}  {}", f.signature, f.path)]);
+        crate::out!("FOUND  {}  {}", f.signature, f.path);
     }
     // By name, so nobody has to guess what was not looked at.
     let w = &report.warnings;
     for p in w.unreadable.iter().chain(&w.oversized) {
-        headless::say(&[format!("NOT SCANNED  {p}")]);
+        crate::out!("NOT SCANNED  {p}");
     }
     let unnamed = w.left_out() - (w.unreadable.len() + w.oversized.len()) as u64;
     if unnamed > 0 {
-        headless::say(&[format!("NOT SCANNED  {} more", scan::files(unnamed))]);
+        crate::out!("NOT SCANNED  {} more", scan::files(unnamed));
     }
     for e in &report.errors {
-        headless::complain(&format!("error  {e}"));
+        crate::err!("error  {e}");
     }
     for w in report.warnings.sentences() {
-        headless::complain(&format!("note   {w}"));
+        crate::err!("note   {w}");
     }
     let total: u64 = report.folders.iter().map(|f| f.files).sum();
     headless::say(&[format!(

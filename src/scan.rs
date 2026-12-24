@@ -3033,7 +3033,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let locked = t.join("d1/a\nb: OK");
         std::fs::write(&locked, EICAR).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&locked).is_err() {
             let r = scan_for_real(&[t.join("d1")], &cache);
             assert_eq!(r.outcome, Outcome::Incomplete, "{r:?}");
