@@ -51,7 +51,7 @@ This too needs nothing but Foil itself: no source folder, no download. In this o
 2. Foil's place in the desktop: the file manager's menu entry, the mark in the bar, the background watch.
 3. Foil itself, its launcher entry, icon and status file.
 4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
-5. The source in `~/.local/src/foil`, unless it holds changes of your own.
+5. The source in `~/.local/src/foil`, unless it may hold work of your own (changes, commits or stashes).
 
 It ends with **Foil is removed.**, or says what is still there. When Foil itself is already gone but something of it is left, the install line with `--uninstall` fetches the same script and finishes the job.
 
