@@ -448,7 +448,7 @@ fn geoip_cli() -> std::process::ExitCode {
     headless::raw("\n");
     match result {
         Ok(path) => {
-            crate::out!("Installed {} (checksum verified).", path.display());
+            crate::out!("Installed {}.", path.display());
             crate::out!("IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0.");
             std::process::ExitCode::SUCCESS
         }

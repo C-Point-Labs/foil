@@ -497,10 +497,21 @@ fn kept() -> Told {
             item(
                 "Sent",
                 Tone::Muted,
-                "Nothing, unless you ask. Files are scanned here.",
+                "Nothing about your files, programs or connections, unless you ask for a second opinion. Files are scanned here.",
                 vec![
-                    "When you ask: the city database for the map is downloaded from db-ip.com, and a second opinion sends the question you see to the agent you chose.".into(),
-                    "ClamAV's own updater downloads new signatures from clamav.net.".into(),
+                    "A second opinion sends the details of what you ask about to the agent you chose, never file contents. An agent that opens in a terminal can read your files itself.".into(),
+                ],
+            ),
+            item(
+                "Downloaded",
+                Tone::Muted,
+                "The city database, virus signatures, software you let Foil install, and Foil itself.",
+                vec![
+                    "The city database for the map comes from db-ip.com: when Foil is installed or updated without one, unless you left it out, and when you ask.".into(),
+                    "ClamAV's own updater gets new virus signatures from clamav.net by itself, once it is switched on. Setting up the scanner here does that.".into(),
+                    "ClamAV and the ufw firewall come from your system's package servers, when you let Foil install them.".into(),
+                    "Check for updates asks GitHub which Foil is the newest. An update gets its source there, and the Rust libraries it is built from at crates.io.".into(),
+                    "With Anthropic's ant program and no Claude API key, Foil asks that program now and then whether you are signed in. What it sends for that is up to ant.".into(),
                 ],
             ),
             item(

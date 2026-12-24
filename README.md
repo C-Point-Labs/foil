@@ -6,7 +6,7 @@
 
 **See what your computer is doing. Then do something about it.**
 
-A security dashboard for [Omarchy](https://omarchy.org): your network, your running programs<br>
+Security at a glance for [Omarchy](https://omarchy.org): your network, your running programs<br>
 and your files, as three sheets in one window.
 
 [![CI](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml/badge.svg)](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml)
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 That is all. It builds Foil from source (a few minutes the first time, and it shows what it is doing). Then Foil is in the app launcher (Super+Space), its mark is in the bar and the background watch runs.
 
-- **Password**: asked once, for the small helper that changes the firewall. Decline it and Foil asks again the first time you block something.
+- **Password**: asked for the packages that building needs, when some are missing, and for Foil's helper: the small program that changes the firewall and installs the virus scanner and the firewall when you ask for them. Decline the helper and Foil asks again the first time it needs it.
 - **Update**: in Foil, the gear, then **Check for updates**. Foil builds the new version in the background and restarts itself. Or `foil --update`.
 - **Remove**: in Foil, the gear, then **Remove…**. It says everything that goes and asks what to keep. Or `foil --uninstall`.
 
@@ -45,7 +45,7 @@ Above them, one sentence says whether this computer is all right. Below, the las
 
 <table>
 <tr>
-<td width="50%"><img src="docs/img/scan.webp" alt="A scan sweeping across the files sheet, with the folder being scanned and the time left"></td>
+<td width="50%"><img src="docs/img/scan.webp" alt="A scan sweeping across the files sheet, with the folder being scanned and how far it is"></td>
 <td width="50%"><img src="docs/img/process-page.webp" alt="A suspicious program picked: its pillar in red, the thread to its program file, and its page with what Foil found"></td>
 </tr>
 <tr>
@@ -70,15 +70,16 @@ Above them, one sentence says whether this computer is all right. Below, the las
 | An **open port** | Close it to other computers, or mark it as expected |
 | A **running program** | Pause it, stop it, scan its file, quarantine its file, uninstall its package |
 | A **file** | Quarantine it, put it back, or delete it for good |
-| **Anything** | Ask an AI agent for a second opinion (only what you see is sent, never file contents) |
+| **Anything** | Ask an AI agent for a second opinion. Foil sends the details of what you ask about, never file contents; an agent that opens in a terminal can read your files itself |
 
 Foil asks before every change, says what will happen in plain words, and shows the exact command. Most changes can be undone with `u`. Everything works from the keyboard: `?` shows [the keys](docs/keys.md).
 
 ## Privacy
 
-- **Foil runs as you.** The one exception is a small helper that changes the firewall; it asks for your password every time and accepts nine fixed requests.
-- **Nothing leaves this computer** unless you ask for a second opinion or press **Check for updates**. Locations are looked up in a local database.
-- **Foil never acts by itself.** It does not stop, block or remove anything without your yes.
+- **Foil runs as you.** The one exception is a small helper that changes the firewall and sets up ClamAV and ufw. It asks for your password every time and accepts nine fixed requests.
+- **Nothing about your files, programs or connections leaves this computer** unless you ask for a second opinion. Locations are looked up in a local database.
+- **Some things are downloaded.** The city database comes from db-ip.com when Foil is installed (`--no-map` leaves it out). Once ClamAV is set up, its own updater fetches virus signatures from clamav.net by itself. ClamAV and ufw come from your system's package servers when you let Foil install them, and a newer Foil from GitHub when you ask for it. [The whole list](docs/security.md#what-goes-over-the-network).
+- **Foil changes nothing by itself.** It does not stop, block or remove anything without your yes. One setting, off until you switch it on, moves files without asking each time: **Quarantine threats on arrival**. You can put them back.
 
 What Foil does not do: it does not stop a file from being opened before it is checked, does not know malware ClamAV does not know, and does not see what a kernel rootkit hides. The whole of it: [Security model](docs/security.md).
 
@@ -95,7 +96,12 @@ What Foil does not do: it does not stop a file from being opened before it is ch
 | [Foil in the desktop](docs/desktop.md) | The file manager, the background watch, the bar's mark |
 | [Second opinion](docs/second-opinion.md) | The agents, and exactly what is sent |
 | [Command line](docs/command-line.md) | `foil --status`, `foil --scan` and the rest |
+| [Troubleshooting](docs/troubleshooting.md) | When the build fails, the mark is missing or the scanner is not there |
 | [Developing Foil](docs/develop.md) | Tests, screenshots, a map of the source |
+
+## Help
+
+Problems and questions go to [GitHub Issues](https://github.com/C-Point-Labs/foil/issues). Found a security problem in Foil itself? Report it as [SECURITY.md](SECURITY.md) says.
 
 ## Credits and licence
 

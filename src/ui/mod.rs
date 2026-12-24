@@ -319,7 +319,7 @@ const ABOUT: &str = "Security at a glance: a virus scan of your folders, who you
 const ABOUT_CREDITS: [(&str, &str); 3] = [
     (
         "Locations: DB-IP",
-        "Places on the map come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
+        "Places on the map come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. It is downloaded when Foil is installed or updated without one, unless you left it out, and when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
     ),
     (
         "Coastlines: Natural Earth",
@@ -5121,12 +5121,26 @@ mod key_tests {
     }
 
     #[test]
-    fn the_readme_lists_every_key_the_window_knows() {
-        let readme = include_str!("../../docs/keys.md");
-        for b in KEYS {
-            let row = format!("| {} |", b.shown.replace("  ", ", "));
-            assert!(readme.contains(&row), "docs/keys.md misses {row}");
-        }
+    fn the_docs_list_every_key_as_the_window_does() {
+        let row = |b: &Binding| {
+            let mut what = b.what.chars();
+            let first = what.next().map(|c| c.to_uppercase().to_string());
+            format!(
+                "| {} | {}{} |",
+                b.shown.replace("  ", ", "),
+                first.unwrap_or_default(),
+                what.as_str()
+            )
+        };
+        // The table's rows, below its head: the same keys, in the same
+        // order, each with the same words.
+        let docs: Vec<&str> = include_str!("../../docs/keys.md")
+            .lines()
+            .filter(|l| l.starts_with("| "))
+            .skip(1)
+            .collect();
+        let window: Vec<String> = KEYS.iter().map(row).collect();
+        assert_eq!(docs, window, "docs/keys.md and KEYS differ");
     }
 
     #[test]

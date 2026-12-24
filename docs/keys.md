@@ -1,13 +1,12 @@
 # Keys
 
-
 Foil is made to be driven from the keyboard. `?` shows these in the window.
 
 | Key | Action |
 |---|---|
 | Tab, Shift+Tab | Move between things, then through the side panel's buttons |
 | Enter | Open, or do the first action |
-| Esc | Back to the page you came from, or close the side panel; also shows every program again |
+| Esc | Back, or close the side panel; also shows every program again |
 | Space, Ctrl+S | Scan now, or stop the scan |
 | r | Review what needs attention, one by one |
 | e | Mark a port as expected, or flag it again |
@@ -19,7 +18,7 @@ Foil is made to be driven from the keyboard. `?` shows these in the window.
 | b | Block an address or a place, or remove Foil's block |
 | c | Close a port to other computers |
 | s | Stop the program shown |
-| k | Keep a block until you remove it, or only until restart |
+| k | Keep a block until you remove it, or let a program run on |
 | y | Yes, go ahead (when Foil asks first) |
 | n | No, leave everything as it is |
 | Ctrl+C | Copy the address, path or port shown (the verdict on the overview) |

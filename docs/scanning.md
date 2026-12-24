@@ -4,12 +4,12 @@ The bottom sheet of the window is your files: a strip per folder of the scan lis
 
 Click a folder for its page. Under its facts it lists what is **Running from here** (one row per program, with its processes, processor use and memory; flagged programs first, then those with the most connections) and what those programs are **Connected to**, by place. Every row opens its own page, and **Esc** goes back. Foil cannot see the program files of other users' programs, so those are not listed.
 
-A scan lists the folders first, then hands the files to ClamAV's scanner service in parallel: one stream per processor, at most as many as the service runs at once (`MaxThreads` in `clamd.conf`). The progress, the folder being scanned and a time estimate come from the scanner itself.
+A scan lists the folders first, then hands the files to ClamAV's fast scanner (its service, `clamav-daemon`) in parallel: one stream per processor, at most as many as it runs at once (`MaxThreads` in `clamd.conf`). The progress, the folder being scanned and a time estimate come from the scanner itself.
 
 - **Unchanged files are skipped.** A file found clean before, with the same size, modification time, change time and inode, and scanned with the same virus signatures, is not scanned again. New signatures make every file count as changed. **Scan everything again** in the window (or **Scan every file here again** on a folder's page), or `foil --scan --full`, ignores this.
 - **What is left out**: files over the scanner's size limit (`MaxFileSize`, 100 MB by default), and sockets, pipes and device files, which hold nothing to scan. The scan line counts them while a scan runs, and the overview says afterwards what was left out and which files could not be read. A scan that left a file out is never called clean.
 - Folder listings never follow symbolic links inside a folder (a folder you list that is itself a link is scanned), never enter Foil's own quarantine, and stop at 250,000 files.
-- Without the scanner service Foil scans with the stand-alone scanner, which loads every signature first and is slower; the scan line says so.
+- Without the fast scanner Foil scans with the stand-alone scanner, which loads every signature first and is slower; the scan line says so.
 
 ## Quarantine
 
