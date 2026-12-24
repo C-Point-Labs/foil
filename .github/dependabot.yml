@@ -17,6 +17,13 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+    ignore:
+      # ureq 3 is another way of asking: its errors, time limits and
+      # redirects all work differently. Foil's requests (the second opinion,
+      # the city database) move to it in one change of their own, tested
+      # against real answers, not in a version bump.
+      - dependency-name: ureq
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /

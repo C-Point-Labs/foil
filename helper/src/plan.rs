@@ -106,6 +106,21 @@ pub enum Step {
 pub fn plan(op: &Op, state: &State, facts: &Facts) -> Result<Vec<Step>, String> {
     let changes = state.files.changes();
     let remove = |c: &Change| Step::Ufw(rules::delete_args(c.target, c.form));
+    // Beside another firewall Foil neither adds rules to ufw nor turns it
+    // on: its rules would do nothing there, or get in the other's way. The
+    // window says so first; this holds for whoever asks the helper itself.
+    // Taking Foil's own blocks out always goes.
+    if let Some(name) = facts.other_firewall {
+        match op {
+            Op::Block { .. } => {
+                return Err(format!(
+                    "This computer uses {name} as its firewall. Foil can only block with ufw, so nothing was changed."
+                ));
+            }
+            Op::FirewallOn => return Err(two_firewalls(name)),
+            Op::Remove(_) | Op::RemoveAll | Op::Expire => {}
+        }
+    }
     match op {
         Op::Block { keep, targets } => {
             if !state.enabled {
@@ -184,6 +199,13 @@ pub fn plan(op: &Op, state: &State, facts: &Facts) -> Result<Vec<Step>, String> 
             Step::Service,
         ]),
     }
+}
+
+/// Why ufw is not turned on beside another firewall.
+pub fn two_firewalls(name: &str) -> String {
+    format!(
+        "This computer already uses {name} as its firewall. Two firewalls get in each other's way, so Foil does not turn on ufw. Nothing was changed."
+    )
 }
 
 fn display(t: Target) -> String {
@@ -482,5 +504,29 @@ mod tests {
             assert_eq!(steps.last(), Some(&Step::Service));
         }
         let _ = Proto::Tcp;
+    }
+
+    #[test]
+    fn beside_another_firewall_nothing_is_added_and_ufw_stays_off() {
+        let facts = Facts {
+            other_firewall: Some("firewalld"),
+            ..Facts::default()
+        };
+        for ask in ["block-address keep 203.0.113.7", "block-port keep 7073/tcp"] {
+            let err = plan(&op(ask), &state(&[]), &facts).unwrap_err();
+            assert!(
+                err.contains("firewalld") && err.contains("nothing was changed"),
+                "{err}"
+            );
+        }
+        let err = plan(&op("firewall-on"), &state(&[]), &facts).unwrap_err();
+        assert!(err.contains("Two firewalls"), "{err}");
+        // A block Foil added earlier can always be taken out again.
+        let ours = [out("203.0.113.7", Some("foil:keep"))];
+        let steps = plan(&op("remove-all"), &state(&ours), &facts).unwrap();
+        assert_eq!(
+            steps,
+            [Step::Ufw(args("--force delete deny out to 203.0.113.7"))]
+        );
     }
 }

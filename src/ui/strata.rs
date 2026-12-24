@@ -586,17 +586,34 @@ fn caption(
         .iter()
         .map(|(text, ink)| (pen::text(&pc, text, NOTE, false), *ink))
         .collect();
+    // Left of the sheet's slanting edge. The edge leans away to the right
+    // going up, so each line has its own room: the name at the top the
+    // most, the last line the least.
+    let top = g.p(0.0, D, z).1 + 2.0;
+    let edge = |below: f64| g.ox + (D * KY * g.s - 2.0 - below) * KX / KY;
     let mut wide = nw + 17.0 + kw;
     let mut tall = nh + 2.0;
+    let mut x = (g.ox - 32.0 * g.s).min(edge(tall) - wide - 10.0);
     for (l, _) in &lines {
         let (lw, lh) = pen::size(l);
-        wide = wide.max(lw);
         tall += lh + 1.0;
+        x = x.min(edge(tall) - lw - 10.0);
+        wide = wide.max(lw);
     }
-    // Left of the sheet's slanting edge, clear of it down to its last line.
-    let top = g.p(0.0, D, z).1 + 2.0;
-    let edge = g.ox + (D * KY * g.s - 2.0 - tall) * KX / KY;
-    let x = (g.ox - 32.0 * g.s).min(edge - wide - 10.0).max(4.0);
+    let x = x.max(4.0);
+    // A line too long for its room even from the window's edge (the folder
+    // being scanned can have any name) is cut short, never drawn over the
+    // sheet.
+    if x <= 4.0 {
+        let mut below = nh + 2.0;
+        wide = nw + 17.0 + kw;
+        for (l, _) in &lines {
+            below += pen::size(l).1 + 1.0;
+            // Closer to the edge than a line with room keeps: 3 px, not 10.
+            pen::cap(l, edge(below) - 3.0 - x);
+            wide = wide.max(pen::size(l).0);
+        }
+    }
     let mut y = top;
     out.text(&name, x, y, t.strong);
     let (bx, by, bw, bh) = (x + nw + 8.0, y + (nh - kh) / 2.0 - 1.0, kw + 9.0, kh + 2.0);
@@ -774,10 +791,10 @@ impl Painter for Strata {
         } else {
             t.bad_text
         };
-        let mut note: Vec<(String, Rgb)> = crate::ui::text::files_summary(&m)
-            .split(" · ")
+        let mut note: Vec<(String, Rgb)> = crate::ui::text::files_lines(&m)
+            .into_iter()
             .enumerate()
-            .map(|(i, x)| (x.to_string(), if i == 0 { ink } else { t.muted }))
+            .map(|(i, x)| (x, if i == 0 { ink } else { t.muted }))
             .collect();
         if let Some(left) = m.scan_progress.secs_left.filter(|_| scanning) {
             note.push((crate::ui::text::time_left(left), t.muted));

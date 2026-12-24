@@ -189,6 +189,9 @@ pub struct Facts {
     pub ufw: bool,
     /// pacman has the list of available software to find a package in.
     pub lists: bool,
+    /// Another firewall than ufw is at work here, by name; the helper
+    /// fills it in (`rules::other_firewall`).
+    pub other_firewall: Option<&'static str>,
 }
 
 impl Facts {
@@ -213,6 +216,7 @@ impl Facts {
                 .and_then(|t| local_socket(&t)),
             ufw: program(UFW),
             lists: at(PACKAGE_LIST).is_file(),
+            other_firewall: None,
         }
     }
 }
@@ -266,6 +270,12 @@ pub fn plan(job: Job, f: &Facts) -> Result<Vec<Step>, String> {
             steps.push(Step::Signatures);
         }
         Job::InstallFirewall => {
+            // A second firewall beside the one in use would get in its way.
+            if let Some(name) = f.other_firewall {
+                return Err(format!(
+                    "This computer already uses {name} as its firewall. Two firewalls get in each other's way, so Foil does not turn on ufw. Nothing was changed."
+                ));
+            }
             if !f.ufw {
                 if !f.lists {
                     return Err(BEHIND.into());
@@ -381,6 +391,7 @@ mod tests {
             socket: Some("/run/clamav/clamd.ctl".into()),
             ufw: true,
             lists: true,
+            other_firewall: None,
         }
     }
 
@@ -605,5 +616,19 @@ mod tests {
         assert!(failure(Step::Signatures, "", true).contains("took too long"));
         // Nothing the program printed is passed on as it is.
         assert!(!s(Step::InstallUfw, "error: weird \u{1b}[31mthing").contains("weird"));
+    }
+
+    #[test]
+    fn no_second_firewall_is_installed_beside_another() {
+        let mut f = facts(true, true, true);
+        f.ufw = false;
+        f.other_firewall = Some("firewalld");
+        let err = plan(Job::InstallFirewall, &f).unwrap_err();
+        assert!(
+            err.contains("firewalld") && err.contains("Two firewalls"),
+            "{err}"
+        );
+        // The scanner has nothing to do with it.
+        assert!(plan(Job::UpdateSignatures, &f).is_ok());
     }
 }

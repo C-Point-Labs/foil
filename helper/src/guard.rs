@@ -20,6 +20,9 @@ pub struct Facts {
     pub ssh_peers: Vec<IpAddr>,
     /// The asked-for addresses that are this computer's own.
     pub own: Vec<IpAddr>,
+    /// Another firewall than ufw is at work here, by name
+    /// (`rules::other_firewall`); the caller fills it in.
+    pub other_firewall: Option<&'static str>,
 }
 
 /// Why a target may not be blocked, as one sentence; `Ok` when it may.
@@ -108,6 +111,7 @@ impl Facts {
             ssh_ports,
             ssh_peers,
             own,
+            other_firewall: None,
         }
     }
 }
@@ -261,6 +265,7 @@ mod tests {
             ssh_ports: vec![22],
             ssh_peers: vec![ip("192.168.178.40")],
             own: vec![ip("192.168.178.15")],
+            other_firewall: None,
         }
     }
 

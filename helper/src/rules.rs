@@ -347,6 +347,31 @@ pub fn setting(text: &str, key: &str) -> Option<String> {
     })
 }
 
+/// The service that loads ufw's rules.
+pub const UFW_UNIT: &str = "ufw.service";
+
+/// The services of other firewalls, with the name people know them by.
+/// firewalld first: it works through nftables, so it says most.
+pub const OTHER_FIREWALLS: [(&str, &str); 4] = [
+    ("firewalld.service", "firewalld"),
+    ("nftables.service", "nftables"),
+    ("iptables.service", "iptables"),
+    ("ip6tables.service", "iptables"),
+];
+
+/// The other firewall at work on this computer, by name: ufw is not the
+/// one in use (switched on and its service loaded) and another firewall's
+/// service is. `active` says whether a service has loaded its rules.
+pub fn other_firewall(ufw_on: bool, active: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    if ufw_on && active(UFW_UNIT) {
+        return None;
+    }
+    OTHER_FIREWALLS
+        .iter()
+        .find(|(unit, _)| active(unit))
+        .map(|(_, name)| *name)
+}
+
 /// ufw is set to be on, read from the text of `/etc/ufw/ufw.conf`.
 pub fn enabled(conf: &str) -> bool {
     setting(conf, "ENABLED").as_deref() == Some("yes")
@@ -773,5 +798,29 @@ mod tests {
         // Two different ports are not one port.
         let two = "### tuple ### deny tcp 7073,7074 0.0.0.0/0 any 0.0.0.0/0 in\n";
         assert_eq!(tuples(two)[0].target(), None);
+    }
+
+    #[test]
+    fn another_firewall_counts_only_when_ufw_is_not_the_one_at_work() {
+        let running = |units: &'static [&'static str]| move |unit: &str| units.contains(&unit);
+        // ufw on and loaded: it is the firewall, whatever else is loaded.
+        assert_eq!(
+            other_firewall(true, &running(&["ufw.service", "nftables.service"])),
+            None
+        );
+        // ufw switched off, or its service not loaded: the other one counts.
+        assert_eq!(
+            other_firewall(false, &running(&["ufw.service", "firewalld.service"])),
+            Some("firewalld")
+        );
+        assert_eq!(
+            other_firewall(true, &running(&["nftables.service", "firewalld.service"])),
+            Some("firewalld")
+        );
+        assert_eq!(
+            other_firewall(true, &running(&["ip6tables.service"])),
+            Some("iptables")
+        );
+        assert_eq!(other_firewall(false, &running(&[])), None);
     }
 }

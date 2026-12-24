@@ -108,7 +108,8 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
     }
     let op = Op::parse(args)?;
     let state = state()?;
-    let facts = guard::Facts::gather(op.targets());
+    let mut facts = guard::Facts::gather(op.targets());
+    facts.other_firewall = steps::other_firewall(state.enabled);
     let steps = plan::plan(&op, &state, &facts)?;
 
     if dry {

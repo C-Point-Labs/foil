@@ -5,6 +5,7 @@
 //! PATH and `LC_ALL=C`), no input, at most `Step::limit_secs`, and at most
 //! the last `KEEP` bytes of what it prints are kept, to say what went wrong.
 
+use crate::rules;
 use crate::software::{self, Facts, Step};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -21,9 +22,18 @@ const GRACE: Duration = Duration::from_secs(60);
 
 /// The facts on this computer.
 pub fn facts() -> Facts {
-    Facts::read(Path::new("/"), &|unit| {
+    let mut facts = Facts::read(Path::new("/"), &|unit| {
         systemctl(&["is-enabled", "--quiet", unit]) && systemctl(&["is-active", "--quiet", unit])
-    })
+    });
+    let ufw_on = std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| rules::enabled(&c));
+    facts.other_firewall = other_firewall(ufw_on);
+    facts
+}
+
+/// The other firewall at work on this computer (`rules::other_firewall`),
+/// from the services that have loaded their rules.
+pub fn other_firewall(ufw_on: bool) -> Option<&'static str> {
+    rules::other_firewall(ufw_on, &|unit| systemctl(&["is-active", "--quiet", unit]))
 }
 
 fn systemctl(words: &[&str]) -> bool {

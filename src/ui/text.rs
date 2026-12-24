@@ -89,6 +89,39 @@ pub fn counting(m: &Model) -> bool {
     m.folders.iter().any(|f| !f.counted && !f.outside)
 }
 
+/// `files_summary` a fact to a line, for the name beside the files sheet.
+/// During a scan the folder stands on a line of its own, under how far the
+/// scan is: a folder can have any name, and beside the sheet a long line
+/// has the least room.
+pub fn files_lines(m: &Model) -> Vec<String> {
+    let folder = match &m.scan {
+        ScanState::Running { .. } => m
+            .scan_progress
+            .folder
+            .as_deref()
+            .and_then(|path| m.folders.iter().find(|f| f.path == path))
+            .map(|f| f.label.clone()),
+        _ => None,
+    };
+    let summary = files_summary(m);
+    let Some(folder) = folder else {
+        return summary.split(" · ").map(String::from).collect();
+    };
+    // "scanning ~/Documents · 34%": the folder out of the first fact.
+    let mut facts = summary.split(" · ");
+    let head = facts.next().unwrap_or_default();
+    let phase = head
+        .strip_suffix(folder.as_str())
+        .unwrap_or(head)
+        .trim_end();
+    let rest: Vec<&str> = facts.collect();
+    let first = std::iter::once(phase)
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    vec![first, folder]
+}
+
 pub fn files_summary(m: &Model) -> String {
     let total = total_files(m);
     let threats = super::strata::open_threats(m).len();
@@ -459,6 +492,7 @@ mod tests {
             "~/Documents › projects/atlas/reports/2024-q3-final-draft (copy).pdf"
         );
         assert_eq!(files_summary(&m), "scanning ~/Documents · 34%");
+        assert_eq!(files_lines(&m), ["scanning · 34%", "~/Documents"]);
         // Idle: the button scans, and there is nowhere to name.
         let m = crate::model::demo();
         assert_eq!(scan_button(&m), "Scan now");
@@ -538,6 +572,7 @@ mod tests {
         l.timeline.recording = false;
         assert!(time_summary(&l).starts_with("History is off · "));
         assert_eq!(files_summary(&m), "11,641 files · clean");
+        assert_eq!(files_lines(&m), ["11,641 files", "clean"]);
         // A scan that failed looked at nothing: never "clean".
         let mut failed = m.verdict.checks[0].clone();
         failed.kind = crate::status::Kind::ScanFailed;
