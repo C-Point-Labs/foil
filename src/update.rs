@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// How an update ended well.
@@ -271,18 +271,43 @@ fn git(args: &[&str]) -> std::io::Result<std::process::Output> {
         .output()
 }
 
-/// Whether the source in `src` shows that the release `offer` lies behind
-/// `commit`, or on another line, and so has nothing for a Foil built from
-/// it. A release that cannot be compared is worth offering: `bin/get`
+/// Where to ask for the newest Foil, the way `bin/get` does: the repository
+/// somebody named (`FOIL_REPO`), else where the source in `src` came from
+/// (which can be a copy of one's own, with other releases), else GitHub.
+fn repository(named: Option<String>, src: Option<&Path>) -> String {
+    named.unwrap_or_else(|| {
+        match src {
+            Some(src) if src.join(".git").is_dir() => "origin",
+            _ => "https://github.com/C-Point-Labs/foil.git",
+        }
+        .into()
+    })
+}
+
+/// What `repo` has under the branch or tag `name`, and its releases.
+/// "origin" is the one of the source in `src`.
+fn list(repo: &str, src: Option<&Path>, name: &str) -> std::io::Result<std::process::Output> {
+    let (head, tag) = (format!("refs/heads/{name}"), format!("refs/tags/{name}"));
+    let commit = format!("{tag}^{{}}");
+    let ask = ["ls-remote", repo, &head, &tag, &commit, "refs/tags/v*"];
+    match src.and_then(Path::to_str) {
+        Some(src) if repo == "origin" => git(&[&["-C", src], &ask[..]].concat()),
+        _ => git(&ask),
+    }
+}
+
+/// Whether the source in `src` shows that the release `offer` of `repo` lies
+/// behind `commit`, or on another line, and so has nothing for a Foil built
+/// from it. A release that cannot be compared is worth offering: `bin/get`
 /// looks again before it changes anything.
-fn past(src: &std::path::Path, offer: &Offer, commit: &str) -> bool {
+fn past(src: &Path, repo: &str, offer: &Offer, commit: &str) -> bool {
     let Some(src) = src.to_str() else {
         return false;
     };
     let name = format!("refs/tags/v{}", offer.number.as_deref().unwrap_or_default());
     let ok = |args: &[&str]| git(&[&["-C", src], args].concat()).is_ok_and(|o| o.status.success());
     ok(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        && ok(&["fetch", "--quiet", "--no-write-fetch-head", "origin", &name])
+        && ok(&["fetch", "--quiet", "--no-write-fetch-head", repo, &name])
         && !ok(&["merge-base", "--is-ancestor", commit, &offer.commit])
 }
 
@@ -290,19 +315,14 @@ fn past(src: &std::path::Path, offer: &Offer, commit: &str) -> bool {
 /// the person asks. `Some` holds a newer one.
 pub fn check() -> Result<Option<Offer>, String> {
     let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let repo =
-        var("FOIL_REPO").unwrap_or_else(|| "https://github.com/C-Point-Labs/foil.git".into());
+    let src = var("FOIL_SRC")
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/src/foil")));
+    let repo = repository(var("FOIL_REPO"), src.as_deref());
     let asked = var("FOIL_REF");
     let name = asked.as_deref().unwrap_or("main");
-    let out = git(&[
-        "ls-remote",
-        &repo,
-        &format!("refs/heads/{name}"),
-        &format!("refs/tags/{name}"),
-        &format!("refs/tags/{name}^{{}}"),
-        "refs/tags/v*",
-    ])
-    .map_err(|_| "Foil could not ask GitHub: git is not on this computer.".to_string())?;
+    let out = list(&repo, src.as_deref(), name)
+        .map_err(|_| "Foil could not ask GitHub: git is not on this computer.".to_string())?;
     if !out.status.success() {
         return Err("GitHub could not be reached. Check the connection and try again.".into());
     }
@@ -312,12 +332,9 @@ pub fn check() -> Result<Option<Offer>, String> {
             Standing::Newest => None,
             Standing::Newer(offer) => Some(offer),
             Standing::Unsure(offer) => {
-                let src = var("FOIL_SRC").map(PathBuf::from).or_else(|| {
-                    var("HOME").map(|home| PathBuf::from(home).join(".local/src/foil"))
-                });
                 let past = src
                     .zip(commit())
-                    .is_some_and(|(src, commit)| past(&src, &offer, commit));
+                    .is_some_and(|(src, commit)| past(&src, &repo, &offer, commit));
                 (!past).then_some(offer)
             }
         },
@@ -673,13 +690,26 @@ mod tests {
             commit: commit("release"),
         };
         run(&theirs, &["tag", "-a", "v0.1.0", "-m", "v0.1.0"]);
-        assert!(!past(&src, &release, &before));
+        assert!(!past(&src, "origin", &release, &before));
         let after = commit("after");
         get();
-        assert!(past(&src, &release, &after));
+        assert!(past(&src, "origin", &release, &after));
         // Without the source, or without this commit in it: worth offering.
-        assert!(!past(&src, &release, "123456789012"));
-        assert!(!past(&tmp.path().join("gone"), &release, &after));
+        assert!(!past(&src, "origin", &release, "123456789012"));
+        assert!(!past(&tmp.path().join("gone"), "origin", &release, &after));
+        // The releases are those of where the source came from, unless
+        // another repository is named.
+        assert_eq!(repository(None, Some(&src)), "origin");
+        assert_eq!(repository(Some(url.clone()), Some(&src)), url);
+        for none in [None, Some(tmp.path())] {
+            assert!(repository(None, none).starts_with("https://github.com/"));
+        }
+        for repo in ["origin", &url] {
+            let out = list(repo, Some(&src), "main").unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("refs/heads/main"), "{repo}: {out:?}");
+            assert!(said.contains("refs/tags/v0.1.0^{}"), "{repo}: {out:?}");
+        }
     }
 
     #[test]

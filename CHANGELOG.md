@@ -10,6 +10,10 @@ What is new in Foil, for the people who use it. The newest version is at the top
 - Light runs along the threads and arcs that are in use. It rests while the computer saves power, and you can switch it off under **Motion** in the settings.
 - The window takes much less of the processor while something in it moves.
 
+### Updating
+
+- A Foil whose source came from a fork or a copy of your own takes its updates from there, and no longer stops at a release the copy does not have.
+
 ## 0.1.0 (2026-12-24)
 
 The first release.

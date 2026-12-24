@@ -133,4 +133,24 @@ if run >/dev/null; then echo "WRONG no answer passed for an answer"; failed=1; f
 says "no answer is not taken for no release" "Could not ask"
 mv "$origin.gone" "$origin"
 
+# A source from a copy of your own, with no repository named: the releases
+# are the copy's. GitHub's address stands for the repository here, which has
+# one that the copy does not have.
+fresh
+git clone --quiet "$origin" "$tmp/copy"
+commit 0.1.0 release; tag v0.1.0
+git clone --quiet "file://$tmp/copy" "$src"
+git config --file "$tmp/github" "url.$FOIL_REPO.insteadOf" https://github.com/C-Point-Labs/foil.git
+from_copy() { (unset FOIL_REPO; export GIT_CONFIG_GLOBAL=$tmp/github; run); }
+from_copy; is "a copy without the release: the copy's main" "v0.1.0~1"
+git -C "$tmp/copy" pull --quiet --tags "$origin" main
+commit 0.2.0 second; tag v0.2.0
+from_copy; is "a copy with an older release: that one" v0.1.0
+run; is "the repository named by hand: its newest" v0.2.0
+mv "$tmp/copy" "$tmp/copy.gone"
+if from_copy >/dev/null; then echo "WRONG no answer from the copy passed for an answer"; failed=1; fi
+says "a copy that does not answer is named" "Could not ask the repository that $src came from"
+rm -rf -- "$src"
+from_copy; is "without a source: GitHub's newest" v0.2.0
+
 exit "$failed"

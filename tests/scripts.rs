@@ -120,9 +120,9 @@ impl Home {
     }
 
     /// `curl … | bash`, without a terminal. A test that gets as far as the
-    /// source names its repository: without one, bin/get asks the real one
-    /// on GitHub which release is the newest, and the test would hang on
-    /// what is published there.
+    /// source names its repository: without one, a first install asks the
+    /// real one on GitHub which release is the newest, and the test would
+    /// hang on what is published there.
     fn get(&self, repo: Option<&Path>) -> Ran {
         let mut c = self.command("setsid");
         c.args(["--wait", "bash"]);
