@@ -83,8 +83,18 @@ main() {
   fi
   if ((${#missing[@]})); then
     if command -v pacman >/dev/null; then
-      echo "Foil needs ${missing[*]} to build. Installing with pacman (asks for your password):"
-      sudo pacman -S --needed "${missing[@]}"
+      # Under "curl | bash" the input is this script, not the person: pacman
+      # would take its end for a no. So it asks on the terminal itself.
+      if ! (exec </dev/tty) 2>/dev/null; then
+        echo "Foil needs ${missing[*]} to build, and there is no terminal here to ask for your password. Open a terminal and run this there: sudo pacman -S --needed ${missing[*]}. Then try again." >&2
+        exit 1
+      fi
+      echo "Foil needs ${missing[*]} to build. Pacman installs that now. It asks for your password and then for a yes:"
+      # shellcheck disable=SC2024 # the terminal is yours, not root's
+      if ! sudo pacman -S --needed "${missing[@]}" </dev/tty; then
+        echo "Foil was not installed: it needs ${missing[*]} to build, and pacman did not install that. If pacman could not find or download a package, update your computer first (omarchy update). Then run this again." >&2
+        exit 1
+      fi
     else
       echo "Foil needs ${missing[*]} to build, and this computer has no pacman to get them with. Foil is made for Omarchy (Arch Linux); elsewhere, install GTK 4.14+, libadwaita 1.5+, Rust 1.89+ and git yourself and run this again." >&2
       exit 1
