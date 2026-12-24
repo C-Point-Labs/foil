@@ -245,6 +245,18 @@ fn without_a_terminal_the_missing_packages_are_named() {
 }
 
 #[test]
+fn blocks_are_said_to_be_gone_only_when_ufw_could_take_them_out() {
+    let h = Home::new();
+    program(&h.helper(), "exit 0");
+    let r = h.install(&["--remove-helper"], &[]);
+    assert!(r.ok && r.said.contains("until the computer restarts"));
+    assert!(!r.said.contains("every block"), "{}", r.said);
+    h.tool("ufw", "exit 0");
+    let r = h.install(&["--remove-helper"], &[]);
+    assert!(r.ok && r.said.contains("every block"), "{}", r.said);
+}
+
+#[test]
 fn an_update_never_goes_back_to_an_older_main() {
     let h = Home::new();
     h.can_build();

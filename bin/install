@@ -86,7 +86,12 @@ remove_helper() {
     # Said only when it happened: called before "||", a failure here would
     # not stop the function by itself.
     sudo "$helper_installed" uninstall || return
-    echo "Removed Foil's helper and every block Foil added to the firewall."
+    if command -v ufw >/dev/null; then
+      echo "Removed Foil's helper and every block Foil added to the firewall."
+    else
+      # With ufw gone nothing takes out the rules it had loaded.
+      echo "Removed Foil's helper. The firewall program (ufw) is not here any more, so blocks Foil added earlier can last until the computer restarts."
+    fi
   else
     echo "Foil's helper is not installed."
   fi
