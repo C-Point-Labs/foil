@@ -235,6 +235,10 @@ struct Widgets {
     row: gtk::Box,
     time_panel: gtk::Box,
     mode: Cell<Option<Mode>>,
+    /// The side panel's left edge, to drag.
+    grip: gtk::Box,
+    /// The width the user is dragging the side panel to, until it is kept.
+    dragging: Cell<Option<i32>>,
     top_bar: gtk::Box,
     top: gtk::Box,
     tools: gtk::Box,
@@ -1059,6 +1063,14 @@ impl App {
                 c.queue_draw();
             }
         }
+        // The side panel as wide as it was dragged, or its usual width.
+        if let Some(mode) = w.mode.get()
+            && !mode.stacked()
+            && w.dragging.get().is_none()
+        {
+            w.inspector
+                .set_width(side_width(mode, m.settings.side_width, w.window.width()));
+        }
         if w.prefs.is_open() {
             w.prefs.sync(m);
         }
@@ -1291,7 +1303,7 @@ impl App {
         let d = adw::AboutDialog::new();
         d.set_application_name("Foil");
         d.set_application_icon(APP_ID);
-        d.set_version(env!("CARGO_PKG_VERSION"));
+        d.set_version(&crate::update::version());
         d.set_developer_name("C-Point Labs");
         d.set_license_type(gtk::License::MitX11);
         d.set_website("https://github.com/C-Point-Labs/foil");
@@ -2704,19 +2716,20 @@ impl App {
         if let Some(parent) = insp.parent().and_downcast::<gtk::Box>() {
             parent.remove(&insp);
         }
+        if let Some(parent) = w.grip.parent().and_downcast::<gtk::Box>() {
+            parent.remove(&w.grip);
+        }
         insp.remove_css_class("rule-left");
         insp.remove_css_class("rule-top");
         // One width per size class; the content never changes it.
         let stacked = mode.stacked();
         if !stacked {
+            w.main.append(&w.grip);
             w.main.append(&insp);
             insp.add_css_class("rule-left");
-            w.inspector.set_width(match mode {
-                Mode::Huge => 440,
-                Mode::Wide => 400,
-                Mode::Mid => 380,
-                _ => 340,
-            });
+            let kept = self.model.try_borrow().map_or(0, |m| m.settings.side_width);
+            w.inspector
+                .set_width(side_width(mode, kept, w.window.width()));
             insp.set_hexpand(false);
             show_drawer(&w.drawer, false);
         } else {
@@ -2888,6 +2901,106 @@ fn panel_header(title: &str) -> (gtk::Box, fit::Facts) {
     let summary = fit::Facts::new(&["foil-muted", "foil-tnum"]);
     row.append(&summary);
     (row, summary)
+}
+
+/// How wide the side panel is as a column: the width the user dragged it
+/// to, as far as the window leaves the stage its room, or the usual one for
+/// this size of window.
+fn side_width(mode: Mode, kept: u16, window: i32) -> i32 {
+    use crate::settings::{SIDE_MAX, SIDE_MIN};
+    if kept == 0 {
+        return match mode {
+            Mode::Huge => 440,
+            Mode::Wide => 400,
+            Mode::Mid => 380,
+            _ => 340,
+        };
+    }
+    let (least, most) = (SIDE_MIN as i32, SIDE_MAX as i32);
+    let room = if window > 0 { window - 640 } else { most };
+    (kept as i32).clamp(least, room.clamp(least, most))
+}
+
+/// The side panel's left edge: drag it to make the panel wider or narrower,
+/// double-click it for the usual width. The width is kept with the settings.
+fn side_grip(app: &Rc<App>, main: &gtk::Box) -> gtk::Box {
+    let grip = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    grip.add_css_class("foil-grip");
+    grip.set_cursor_from_name(Some("col-resize"));
+    grip.set_tooltip_text(Some(
+        "Drag to make the panel wider or narrower; double-click for its usual width",
+    ));
+    // The drag is followed on the row the panel stands in, which stays
+    // where it is while the grip moves with the panel.
+    let drag = gtk::GestureDrag::new();
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let start = Rc::new(Cell::new(0));
+    {
+        let (weak, start, grip, main) = (
+            Rc::downgrade(app),
+            start.clone(),
+            grip.clone(),
+            main.clone(),
+        );
+        drag.connect_drag_begin(move |d, x, _| {
+            let on_grip = grip.parent().is_some()
+                && grip.compute_bounds(&main).is_some_and(|b| {
+                    x as f32 >= b.x() - 2.0 && x as f32 <= b.x() + b.width() + 2.0
+                });
+            let app = weak.upgrade();
+            let w = app.as_ref().map(|a| a.w.borrow());
+            let Some(w) = w.as_ref().and_then(|w| w.as_ref()).filter(|_| on_grip) else {
+                d.set_state(gtk::EventSequenceState::Denied);
+                return;
+            };
+            d.set_state(gtk::EventSequenceState::Claimed);
+            start.set(w.inspector.root.width());
+            w.dragging.set(Some(start.get()));
+            w.grip.add_css_class("dragging");
+        });
+    }
+    {
+        let (weak, start) = (Rc::downgrade(app), start.clone());
+        drag.connect_drag_update(move |_, dx, _| {
+            let Some(app) = weak.upgrade() else { return };
+            let w = app.w.borrow();
+            let Some(w) = w.as_ref() else { return };
+            let (Some(mode), Some(_)) = (w.mode.get(), w.dragging.get()) else {
+                return;
+            };
+            let asked = (start.get() - dx.round() as i32).clamp(1, u16::MAX as i32) as u16;
+            let width = side_width(mode, asked, w.window.width());
+            w.dragging.set(Some(width));
+            w.inspector.set_width(width);
+        });
+    }
+    {
+        let weak = Rc::downgrade(app);
+        drag.connect_drag_end(move |_, _, _| {
+            let Some(app) = weak.upgrade() else { return };
+            let width = {
+                let w = app.w.borrow();
+                let Some(w) = w.as_ref() else { return };
+                w.grip.remove_css_class("dragging");
+                w.dragging.take()
+            };
+            if let Some(width) = width {
+                app.act(Action::SetSetting(model::Setting::SideWidth(width as u16)));
+            }
+        });
+    }
+    main.add_controller(drag);
+    let click = gtk::GestureClick::new();
+    let weak = Rc::downgrade(app);
+    click.connect_pressed(move |_, n, _, _| {
+        if n == 2
+            && let Some(app) = weak.upgrade()
+        {
+            app.act(Action::SetSetting(model::Setting::SideWidth(0)));
+        }
+    });
+    grip.add_controller(click);
+    grip
 }
 
 fn panel(classes: &[&str]) -> gtk::Box {
@@ -3300,6 +3413,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scroll.set_child(Some(&left));
     let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     main.append(&scroll);
+    let grip = side_grip(&app, &main);
 
     // The inspector slides in over the content when it is not a column.
     let drawer_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -3390,6 +3504,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         row,
         time_panel,
         mode: Cell::new(None),
+        grip: grip.clone(),
+        dragging: Cell::new(None),
         top_bar,
         top,
         tools,
@@ -3709,6 +3825,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 app.open_search();
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.inspector.search.set_text(&s[7..]);
+                }
+            }
+            s if s.starts_with("side:") => {
+                if let Ok(w) = s[5..].parse() {
+                    app.act(Action::SetSetting(model::Setting::SideWidth(w)));
                 }
             }
             s if s.starts_with("opacity:") => {

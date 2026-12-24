@@ -788,6 +788,8 @@ impl Painter for Strata {
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         let mut small: Vec<(usize, f64)> = Vec::new();
+        // Where names stand under the sheet's front, a row at a time.
+        let mut rows: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
         let mut c0 = 0;
         for (i, f) in m.folders.iter().enumerate() {
             let c1 = c0 + widths[i];
@@ -882,6 +884,7 @@ impl Painter for Strata {
                 out.text(&name, front.0, y, if bad { t.bad_text } else { t.strong });
                 out.text(&count, front.0 + nw + 7.0, y, t.muted);
                 folder_hits.push((ft, Shape::Rect(front.0, y, nw + kw + 7.0, 16.0)));
+                rows[0].push((front.0, front.0 + nw + kw + 7.0));
             } else {
                 small.push((i, (x0 + x1) / 2.0));
             }
@@ -893,31 +896,50 @@ impl Painter for Strata {
             let mid = g.p(g.w / 2.0, D / 2.0, z0);
             out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
         }
-        // The narrow strips' names, in a column under the sheet's far end.
-        let corner = g.p(g.w, 0.0, z0);
+        // The narrow strips' names: each under its own strip, on the first
+        // row where it has room, on a short leader. Never across the sheet.
         let mut far = 0.0f64;
-        for (k, &(i, mid)) in small.iter().rev().enumerate() {
+        for &(i, mid) in &small {
             let f = &m.folders[i];
             let ft = Target::Folder(f.path.clone());
             let name = pen::text(&pc, &f.label, NOTE, false);
             let count = pen::text(&pc, &crate::ui::text::thousands(f.files), NOTE, false);
             let (nw, nh) = pen::size(&name);
             let (kw, _) = pen::size(&count);
-            // Beside the corner, and never past the drawing's own edge.
-            let lx = (corner.0 + 18.0).min(w - nw - kw - 12.0);
-            let ly = corner.1 + 14.0 * g.s + k as f64 * (nh + 1.0);
+            let full = nw + kw + 7.0;
             let from = g.p(mid, 0.0, z0);
+            let x = from.0.round() + 0.5;
+            // To the right of its leader, or to the left where the drawing
+            // ends.
+            let right = x + 6.0 + full <= w - 8.0;
+            let lx = if right { x + 6.0 } else { x - 6.0 - full };
+            let free = |row: &Vec<(f64, f64)>| {
+                row.iter()
+                    .all(|&(a, b)| lx + full + 10.0 < a || b + 10.0 < lx)
+            };
+            let r = (0..rows.len())
+                .find(|&r| free(&rows[r]))
+                .unwrap_or_else(|| {
+                    rows.push(Vec::new());
+                    rows.len() - 1
+                });
+            rows[r].push((lx.min(x), (lx + full).max(x)));
+            // The leader passes the rows above it: they keep clear of it.
+            for row in rows.iter_mut().take(r) {
+                row.push((x - 2.0, x + 2.0));
+            }
+            let ly = from.1 + 9.0 * g.s + 2.0 + r as f64 * (nh + 3.0);
             let level = (ly + nh / 2.0).round() + 0.5;
-            cr.move_to(from.0.round() + 0.5, from.1 + 6.0 * g.s);
-            cr.line_to(from.0.round() + 0.5, level);
-            cr.line_to(lx - 5.0, level);
+            cr.move_to(x, from.1 + 6.0 * g.s);
+            cr.line_to(x, level);
+            cr.line_to(if right { lx - 2.0 } else { lx + full + 2.0 }, level);
             pen::set_a(cr, t.muted, 0.7);
             cr.set_line_width(1.0);
             let _ = cr.stroke();
             let bad = has_threat(f);
             out.text(&name, lx, ly, if bad { t.bad_text } else { t.strong });
             out.text(&count, lx + nw + 7.0, ly, t.muted);
-            folder_hits.push((ft, Shape::Rect(lx, ly, nw + kw + 7.0, nh)));
+            folder_hits.push((ft, Shape::Rect(lx, ly, full, nh)));
             far = far.max(ly + nh);
         }
         // The scan: a line across the sheet where it is, and its light.
@@ -994,6 +1016,20 @@ impl Painter for Strata {
             g.p((x0 + x1) / 2.0, y0, z1)
         };
         for x in &groups {
+            // A thread for what talks, works or counts, and for what is
+            // pointed at or picked (the program, or the folder its file is
+            // in). Every other program keeps its mark on the files and no
+            // thread: hundreds of them say nothing.
+            let pointed = x
+                .members
+                .iter()
+                .any(|p| app.is_hover(&Target::Process(p.key.clone())))
+                || sel_proc.is_some_and(|s| s.name == x.name)
+                || seed_of(x).is_some_and(|(i, _, _)| {
+                    sel_folder == Some(i)
+                        || app.is_hover(&Target::Folder(m.folders[i].path.clone()))
+                });
+            let threaded = x.bad || x.conns > 0 || x.cpu >= 10.0 || pointed;
             // A program from elsewhere has its thread from the line that
             // counts them, quieter: it passes the captions.
             let (cell, from, quiet) = match (seed_of(x), system_at) {
@@ -1014,8 +1050,15 @@ impl Painter for Strata {
             };
             if let Some((x0, y0, x1, y1)) = cell {
                 poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
-                pen::set_a(cr, if x.conns > 0 || x.bad { col } else { t.strong }, fade);
+                if x.conns > 0 || x.bad {
+                    pen::set_a(cr, col, fade);
+                } else {
+                    pen::set_a(cr, t.strong, if threaded { fade } else { 0.5 * fade });
+                }
                 let _ = cr.fill();
+            }
+            if !threaded {
+                continue;
             }
             let to = pillar_foot(x);
             if x.bad {

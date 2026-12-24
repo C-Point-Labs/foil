@@ -643,6 +643,9 @@ window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
 .foil-mark.warn { color: @foil_warn; }
 .foil-mark.bad { color: @foil_bad; }
 .foil-panel { padding: 16px 24px; }
+/* The edge of the side panel, to drag it wider or narrower. */
+.foil-grip { min-width: 7px; margin-right: -4px; background: none; transition: background-color 120ms; }
+.foil-grip:hover, .foil-grip.dragging { background-color: alpha(@foil_accent, 0.55); }
 .foil-panel.rule-left { border-left: 1px solid @foil_hair; }
 .foil-panel.rule-top { border-top: 1px solid @foil_hair; }
 .foil-inspector, .foil-inspector > viewport { background: none; }

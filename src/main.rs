@@ -145,18 +145,13 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// "foil 0.1.0, 24 Dec 2026 00:41 (commit)": the commit `bin/install` built
-/// this Foil from, and when that commit was made. An update compares the
-/// commit in brackets.
+/// "foil 24 Dec 2026 00:41 (commit)": when the commit `bin/install` built
+/// this Foil from was made, and that commit. An update compares the commit
+/// in brackets.
 pub fn version() -> String {
-    let number = env!("CARGO_PKG_VERSION");
-    let when = update::built()
-        .map(|t| update::date(t, scan::now(), true))
-        .filter(|d| !d.is_empty());
-    match (update::commit(), when) {
-        (Some(c), Some(when)) => format!("foil {number}, {when} ({c})"),
-        (Some(c), None) => format!("foil {number} ({c})"),
-        _ => format!("foil {number}"),
+    match update::commit() {
+        Some(c) => format!("foil {} ({c})", update::version()),
+        None => format!("foil {}", update::version()),
     }
 }
 

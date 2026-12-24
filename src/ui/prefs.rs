@@ -730,10 +730,7 @@ impl Prefs {
         let about_foil = gtk::Box::new(gtk::Orientation::Vertical, 1);
         about_foil.set_hexpand(true);
         about_foil.set_valign(gtk::Align::Center);
-        let which = text(
-            &format!("Foil {}", env!("CARGO_PKG_VERSION")),
-            &["foil-small"],
-        );
+        let which = text("Foil", &["foil-small"]);
         which.set_wrap(false);
         about_foil.append(&which);
         let status = text(
@@ -1170,5 +1167,6 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::Watch(s.watch),
         Setting::QuarantineNew(s.quarantine_new),
         Setting::FirstConnections(s.first_connections),
+        Setting::SideWidth(s.side_width),
     ]
 }

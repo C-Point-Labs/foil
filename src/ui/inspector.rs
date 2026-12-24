@@ -1391,14 +1391,12 @@ fn programs_page(m: &Model) -> Detail {
         };
     }
     let counted = p.counted().count();
-    let mut facts = vec![fact("Running", thousands(p.running as u64))];
+    // How many run is the page's title.
+    let mut facts = Vec::new();
     if p.partly > 0 {
         facts.push(fact(
             "Seen in part",
-            format!(
-                "{} of other users: name and command line only",
-                thousands(p.partly as u64)
-            ),
+            format!("{} (other users')", thousands(p.partly as u64)),
         ));
     }
     if !p.packages {
@@ -1411,9 +1409,9 @@ fn programs_page(m: &Model) -> Detail {
         facts.push(copyable("Forced into every program", lib.clone()));
     }
     let text = match counted {
-        0 => "None looks suspicious. Open one to see what it is, check its program file with the virus scanner, ask what it is, or stop it. Foil looks while its window is on screen, and once a minute while the background watch runs.".to_string(),
-        1 => "One looks suspicious: it is first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it.".into(),
-        n => format!("{n} look suspicious: they are first. Open one to see what Foil found in it, check its program file, ask what it is, or stop it."),
+        0 => "None looks suspicious.".to_string(),
+        1 => "One looks suspicious: it is first.".into(),
+        n => format!("{n} look suspicious: they are first."),
     };
     let rows: Vec<Row> = p
         .programs
@@ -1464,9 +1462,8 @@ fn programs_page(m: &Model) -> Detail {
         tone: if counted > 0 { Tone::Bad } else { Tone::Muted },
         title: format!("{} programs", thousands(p.running as u64)),
         text,
-        note: (p.programs.len() > PROGRAMS_SHOWN).then(|| {
-            format!("The {PROGRAMS_SHOWN} busiest are listed; search finds any other by name.")
-        }),
+        note: (p.programs.len() > PROGRAMS_SHOWN)
+            .then(|| format!("The {PROGRAMS_SHOWN} busiest; search finds the rest.")),
         facts,
         rows,
         actions,

@@ -47,6 +47,16 @@ pub fn date(built: u64, now: u64, full: bool) -> String {
     at.format(format).map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// This Foil's version, as people see it: the date of its build ("24 Dec
+/// 2026 15:36"). The number in Cargo.toml stays the same from one push to
+/// the next and says nothing, so it is only what a Foil built by hand has.
+pub fn version() -> String {
+    built()
+        .map(|t| date(t, crate::scan::now(), true))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| format!("{} (built by hand)", env!("CARGO_PKG_VERSION")))
+}
+
 /// What the foot says when this Foil is the newest: "Up to date · 24 Dec
 /// 00:41".
 pub fn newest_line() -> String {
