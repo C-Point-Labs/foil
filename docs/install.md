@@ -25,17 +25,18 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 | `--no-helper` | Leaves out Foil's helper, so installing does not ask your password for it. Foil sets it up from its window the first time it needs it. |
 | `--no-map`, `--geoip` | Leaves out the city database, or downloads it afresh. |
 | `--no-menu`, `--no-bar`, `--no-watch` | Leaves out the file manager's menu entry, the mark in the bar, or the background watch. |
+| `--defaults` | Installs everything again that you left out before. |
 | `--force` | Builds again, also when the Foil you have is the newest. |
 | `--uninstall` | Removes Foil (see [Removing](#removing)). |
 
-An update installs again, and these choices are not remembered: give them again, as in `foil --update --no-map`. An update from the window takes no options.
+What you leave out is remembered in `~/.config/foil/install-options`, so an update does not bring it back. `--geoip` forgets `--no-map`, and `--defaults` forgets all of it.
 
 Three variables, set before `bash` in that line, change where the source comes from and goes:
 
 | Variable | Does |
 |---|---|
 | `FOIL_REPO` | The git repository to get Foil from, a fork of your own for instance (default `https://github.com/C-Point-Labs/foil.git`). Counts when the source folder is not there yet. |
-| `FOIL_REF` | The branch or tag to install (default `main`). |
+| `FOIL_REF` | The branch or tag to install (default: the newest release, see below). |
 | `FOIL_SRC` | The folder the source goes in (default `~/.local/src/foil`). |
 
 ## Which version you get

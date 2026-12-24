@@ -47,7 +47,7 @@ The first release.
 
 ### Second opinion
 
-- Ask an AI agent of your choice to explain what you see: Claude, a model on your own computer, Codex or OpenCode. Foil sends names, paths and addresses, never what is in your files. The agent only advises.
+- Ask an AI agent of your choice to explain what you see: Claude, a model on your own computer, Codex or OpenCode. Foil sends names, paths and addresses, never what is in your files; an agent that opens in a terminal can read your files itself. The agent only advises.
 
 ### Installing and updating
 

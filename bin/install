@@ -18,7 +18,8 @@
 # Installing also downloads DB-IP's free city database (CC BY 4.0, ~60 MB)
 # when it is not there yet, so Foil shows where connections go from the
 # first look. --no-map leaves it out (the window offers the same download);
-# --geoip downloads it afresh. Lookups stay offline: Foil never sends
+# --geoip downloads it afresh. What you leave out is remembered for the
+# next install or update; --defaults forgets it. Lookups stay offline: Foil never sends
 # addresses anywhere.
 # --uninstall removes Foil again; it asks before deleting your settings,
 # history, quarantine and the city database, and keeps them by default.
@@ -215,26 +216,62 @@ uninstall() {
   fi
 }
 
-build=1 geoip=auto helper=1 mode=install data=ask
-integrate=()
+# What you left out is remembered, so that an update (which runs this with
+# no options, also from the window) does not bring it back: one option per
+# line. --geoip forgets --no-map, and --defaults forgets all of them.
+choices="$config_home/foil/install-options"
+args=("$@")
+remembered=()
+if [[ -f $choices ]]; then
+  while IFS= read -r line; do
+    case $line in
+      --no-map | --no-helper | --no-menu | --no-bar | --no-watch) remembered+=("$line") ;;
+    esac
+  done <"$choices"
+fi
 for arg in "$@"; do
   case $arg in
+    --defaults) remembered=() ;;
+    --geoip)
+      kept=()
+      for r in "${remembered[@]}"; do [[ $r == --no-map ]] || kept+=("$r"); done
+      remembered=("${kept[@]}")
+      ;;
+  esac
+done
+
+build=1 geoip=auto helper=1 mode=install data=ask
+integrate=()
+left_out=()
+for arg in "${remembered[@]}" "${args[@]}"; do
+  case $arg in
     --no-build) build=0 ;;
+    --defaults) ;;
     --geoip) geoip=1 ;;
-    --no-map) geoip=0 ;;
-    --no-helper) helper=0 ;;
-    --no-menu | --no-bar | --no-watch) integrate+=("$arg") ;;
+    --no-map) geoip=0 ;;&
+    --no-helper) helper=0 ;;&
+    --no-menu | --no-bar | --no-watch) integrate+=("$arg") ;;&
+    --no-map | --no-helper | --no-menu | --no-bar | --no-watch)
+      [[ " ${left_out[*]} " == *" $arg "* ]] || left_out+=("$arg")
+      ;;
     --remove-helper) mode=remove-helper ;;
     --uninstall) mode=uninstall ;;
     --purge) data=purge ;;
     --keep-data) data=keep ;;
-    *) echo "usage: bin/install [--no-build] [--geoip] [--no-map] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
+    *) echo "usage: bin/install [--no-build] [--defaults] [--geoip] [--no-map] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
   esac
 done
 case $mode in
   remove-helper) remove_helper; exit ;;
   uninstall) uninstall; exit ;;
 esac
+if ((${#left_out[@]})); then
+  mkdir -p "$(dirname "$choices")"
+  printf '%s\n' "${left_out[@]}" >"$choices"
+  ((${#remembered[@]})) && echo "Left out, as you chose before: ${left_out[*]} (bin/install --defaults brings all of it back)"
+else
+  rm -f "$choices"
+fi
 if ((!in_source)); then
   echo "Installing needs Foil's source: run bin/install inside it, or foil --update." >&2
   exit 1

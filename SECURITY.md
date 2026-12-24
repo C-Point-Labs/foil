@@ -27,7 +27,7 @@ Please give us a reasonable time to fix it before you write about it. If you hea
 
 ## Which version is supported
 
-The newest Foil on the `main` branch. There are no tagged releases yet, and fixes are not made for older builds. **Check for updates** in Foil's settings, or `foil --update`, gets the newest one.
+The newest release of Foil. Fixes are not made for older ones. **Check for updates** in Foil's settings, or `foil --update`, gets the newest one.
 
 ## What is in scope
 

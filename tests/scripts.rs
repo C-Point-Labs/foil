@@ -425,3 +425,50 @@ fn a_quarantine_you_put_elsewhere_goes_only_when_it_is_all_foils() {
         fs::remove_file(q.join(other)).unwrap();
     }
 }
+
+#[test]
+fn what_was_left_out_stays_out_at_the_next_install() {
+    let h = Home::new();
+    let choices = h.at("home/.config/foil/install-options");
+    // Outside Foil's source nothing is installed, but the choice is kept.
+    h.install(&["--no-build", "--no-map", "--no-bar"], &[]);
+    assert_eq!(
+        fs::read_to_string(&choices).unwrap(),
+        "--no-map\n--no-bar\n"
+    );
+    // An update runs it with no options at all.
+    let r = h.install(&["--no-build"], &[]);
+    assert!(
+        r.said
+            .contains("Left out, as you chose before: --no-map --no-bar"),
+        "{}",
+        r.said
+    );
+    assert!(choices.exists());
+    // Asking for the map forgets that one choice, and only that one.
+    let r = h.install(&["--no-build", "--geoip"], &[]);
+    assert!(
+        r.said.contains("Left out, as you chose before: --no-bar"),
+        "{}",
+        r.said
+    );
+    assert_eq!(fs::read_to_string(&choices).unwrap(), "--no-bar\n");
+    h.install(&["--no-build", "--defaults"], &[]);
+    assert!(!choices.exists());
+}
+
+#[test]
+fn a_computer_never_updated_is_told_to_update_first() {
+    let h = Home::new();
+    fs::remove_file(h.at("sync/extra.db")).unwrap();
+    h.tool("pacman", "echo \"asked for: $*\"");
+    fs::write(h.at("get"), include_bytes!("../bin/get")).unwrap();
+    let mut c = h.command("script");
+    c.args(["-qec", "cat ../get | bash", "/dev/null"]);
+    let r = said(&piped(c, b""));
+    assert!(!r.ok);
+    assert!(r.said.contains("has to be updated first"), "{}", r.said);
+    // Not half an update: pacman is not asked for anything.
+    assert!(!r.said.contains("asked for"), "{}", r.said);
+    assert!(!h.at("home/sudo.log").exists());
+}
