@@ -2,12 +2,16 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## Unreleased
+## 0.3.0 (2026-12-24)
 
 ### Files
 
 - A scan after new virus signatures no longer starts over. Programs, scripts, archives, documents and files changed in the last 30 days are checked again at once; the other unchanged files take turns over 3 days. ClamAV gets new signatures every day, so before this nearly every daily scan read every file.
 - **Virus scanner** in the settings shows which ClamAV Foil uses, how old its signatures are, whether they update by themselves and how many files are still to be checked again. From there you can update the signatures, switch automatic updates on, or have every file scanned again.
+
+### Installing
+
+- A first install no longer starts with a warning and a long explanation from git about the release it fetched.
 
 ## 0.2.0 (2026-12-24)
 

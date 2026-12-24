@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.cpointlabs.foil",
   "name": "Foil",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "C-Point Labs",
   "description": "Foil's verdict as its three sheets in the bar: all bright when nothing needs you, and the sheet that does stands out, in the urgent color when action is needed.",
   "kinds": ["bar-widget"],
