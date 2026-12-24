@@ -397,7 +397,7 @@ impl Model {
         use crate::watch::State;
         match (self.settings.watch, &self.watch) {
             (false, _) => State::Off,
-            (true, Some(_)) => State::Running,
+            (true, Some(i)) => i.paused.map_or(State::Running, State::Paused),
             (true, None) => State::Stopped,
         }
     }
@@ -554,6 +554,8 @@ pub enum Action {
     ResetExpected,
     /// Read the network and the firewall again now, not at the next interval.
     Refresh,
+    /// End the pause of the background watch.
+    ResumeWatch,
     /// Block an address, close a port, turn the firewall on, stop a
     /// program, or take a block out again. Show `confirm` first: the user
     /// approves the plain-words consequence, and firewall changes then ask
@@ -984,6 +986,7 @@ pub fn demo() -> Model {
             capped: false,
             libraries: 1,
             games: 38,
+            paused: None,
         }),
         activity: vec![
             Did {

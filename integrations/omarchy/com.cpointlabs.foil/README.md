@@ -6,14 +6,14 @@ This widget belongs to Foil, the security window for your desktop. It shows in t
 - one sheet bright, the others faded: that sheet needs a look (the network on top, the running programs in the middle, the files at the bottom); it is in the bar's urgent colour when action is needed;
 - three bright sheets and a dot beside them: all three need a look;
 - sheets under a magnifier: Foil is checking something right now;
-- the whole mark dim: the background watch is off or stopped, or Foil has not looked at this computer yet.
+- the whole mark dim: the background watch is paused, off or stopped, or Foil has not looked at this computer yet.
 
-The tooltip names what needs attention and the latest thing Foil did. A click opens Foil; a right click opens the list of what Foil did.
+The tooltip names what needs attention and the latest thing Foil did. A click opens Foil. A right click opens a menu: open Foil, the list of what Foil did, scan your folders now, and pause or resume the background watch's checks (or start the watch when it does not run).
 
 ## What it does on your computer
 
 - It reads one file, `~/.local/state/foil/status.json`, which Foil keeps up to date. It follows that file: there is no timer, and nothing runs while the mark sits in the bar.
-- A click starts Foil's window (`foil --show`) by the full path in `Paths.qml`, through the Run block in `omakit/`: a fixed list of words, no shell, a closed environment and a deadline.
+- A click starts Foil's window (`foil --show`), and a row of the menu one other fixed command (`--show activity`, `--scan-list`, `--watch pause`, `resume` or `on`), by the full path in `Paths.qml`, through the Run block in `omakit/`: a fixed list of words, no shell, a closed environment and a deadline.
 - It uses no network and writes nothing. Text from the status file is shown as plain text, cut to what a tooltip holds.
 
 ## Installing

@@ -62,6 +62,8 @@ pub enum Kind {
     Watch,
     /// It is switched on but not running.
     WatchStopped,
+    /// It runs, and the user paused its checks.
+    WatchPaused,
     /// It is switched off: a choice, offered quietly.
     WatchOff,
     /// A running program looked suspicious when the user last had Foil
@@ -105,11 +107,12 @@ impl Kind {
             | Kind::MapOld
             | Kind::Watch
             | Kind::WatchStopped
+            | Kind::WatchPaused
             | Kind::WatchOff => None,
         }
     }
 
-    pub const ALL: [Kind; 24] = [
+    pub const ALL: [Kind; 25] = [
         Kind::Scanner,
         Kind::ScannerMissing,
         Kind::SlowScanner,
@@ -132,6 +135,7 @@ impl Kind {
         Kind::MapOld,
         Kind::Watch,
         Kind::WatchStopped,
+        Kind::WatchPaused,
         Kind::WatchOff,
         Kind::SuspiciousPrograms,
     ];
@@ -153,6 +157,7 @@ impl Kind {
                 | Kind::MapMissing
                 | Kind::MapUnreadable
                 | Kind::MapOld
+                | Kind::WatchPaused
                 | Kind::WatchOff
         )
     }
@@ -170,7 +175,7 @@ impl Kind {
             Kind::FirewallMissing => Fix::Helper(Job::InstallFirewall),
             Kind::FirewallUnreadable => Fix::LookAgain,
             Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => Fix::Map,
-            Kind::WatchStopped | Kind::WatchOff => Fix::Watch,
+            Kind::WatchStopped | Kind::WatchPaused | Kind::WatchOff => Fix::Watch,
             Kind::Scanner
             | Kind::Signatures
             | Kind::Scan
@@ -449,7 +454,8 @@ pub fn map_check(state: &crate::geo::DbState) -> Option<Check> {
 
 /// The background watch, as one check. Running: fine. Wanted but not
 /// running: worth a look, since new files then go unchecked until the
-/// window is opened. Switched off: the user's choice, offered quietly.
+/// window is opened. Paused or
+/// switched off: the user's choice, offered quietly.
 pub fn watch_check(state: crate::watch::State) -> Check {
     use crate::watch::State;
     match state {
@@ -457,6 +463,14 @@ pub fn watch_check(state: crate::watch::State) -> Check {
             Kind::Watch,
             Level::Ok,
             "Foil keeps watch while its window is closed",
+        ),
+        State::Paused(since) => Check::new(
+            Kind::WatchPaused,
+            Level::Ok,
+            format!(
+                "Foil's background watch is paused since {}",
+                crate::activity::when(since, crate::scan::now())
+            ),
         ),
         State::Stopped => Check::new(
             Kind::WatchStopped,

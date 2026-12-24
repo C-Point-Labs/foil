@@ -9,8 +9,10 @@ foil --activity [N]      # what Foil did, newest first (the last 20, or N)
 foil --show [PAGE]       # open Foil, or bring it forward, on a page: activity, coverage, folder:PATH, check:NAME
 foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; exit 1 if infected
                          # unchanged files found clean before are skipped; --full checks them again
+foil --scan-list         # scan the folders in Foil's list in the background; the answer is a notification
 foil --menu PATH...      # scan as the file manager's "Scan With Foil" does: the answer is a notification
 foil --watch on|off|status      # the background watch
+foil --watch pause|resume        # pause its checks until you resume them; what came in meanwhile is checked then
 foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]   # Foil's place in the desktop
 foil --geoip             # download or refresh the city database for the map
 foil --processes [--all] [--json]  # running programs that look suspicious, and why; exit 1 if one does

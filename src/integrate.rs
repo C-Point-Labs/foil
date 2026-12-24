@@ -41,7 +41,7 @@ fn watch_line(can_scan: bool) -> &'static str {
 
 /// The widget's files, as they are in this program. `Paths.qml` is not
 /// among them: it is written with this computer's paths (`bar_paths`).
-const BAR_FILES: [(&str, &str); 8] = [
+const BAR_FILES: [(&str, &str); 9] = [
     (
         "manifest.json",
         include_str!("../integrations/omarchy/com.cpointlabs.foil/manifest.json"),
@@ -54,6 +54,10 @@ const BAR_FILES: [(&str, &str); 8] = [
     (
         "BarWidget.qml",
         include_str!("../integrations/omarchy/com.cpointlabs.foil/BarWidget.qml"),
+    ),
+    (
+        "Menu.qml",
+        include_str!("../integrations/omarchy/com.cpointlabs.foil/Menu.qml"),
     ),
     (
         "Mark.qml",
@@ -762,6 +766,7 @@ mod tests {
         for (component, file) in [
             ("StatusFile {", "StatusFile.qml"),
             ("Mark {", "Mark.qml"),
+            ("Menu {", "Menu.qml"),
             ("Run {", "omakit/Run.qml"),
         ] {
             assert!(qml.contains(component), "{component}");
@@ -777,6 +782,11 @@ mod tests {
         assert!(qml.contains(r#".replace(/</g, "‹")"#));
         assert!(!qml.contains("Timer"));
         assert!(!qml.contains("Process {") && !qml.contains("execDetached"));
+        // Nor does its menu, which only says what was chosen.
+        let menu = get("Menu.qml");
+        for never in ["Timer", "Process {", "execDetached", "Run {", "StyledText"] {
+            assert!(!menu.contains(never), "{never}");
+        }
 
         let paths = bar_paths(
             "/home/it's \"me\"/my apps/foil",

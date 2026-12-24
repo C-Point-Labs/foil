@@ -66,7 +66,7 @@ fn check_words(kind: Kind) -> &'static [&'static str] {
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
             &["map", "city database", "places"]
         }
-        Kind::Watch | Kind::WatchStopped | Kind::WatchOff => &[
+        Kind::Watch | Kind::WatchStopped | Kind::WatchPaused | Kind::WatchOff => &[
             "background watch",
             "watch",
             "new files",

@@ -234,6 +234,10 @@ fn files(m: &Model) -> Told {
                     "The background watch checks files about two seconds after they arrive in your folders, each game after Steam installs or updates it, and all {} once a day.",
                     folders(listed(m))
                 ),
+                State::Paused(_) => format!(
+                    "The background watch is paused. Once you resume it, it checks files as they arrive in your folders, each game after Steam installs or updates it, and all {} once a day.",
+                    folders(listed(m))
+                ),
                 State::Stopped => format!(
                     "All {} are scanned when you choose Scan now. Files are not checked as they arrive until the background watch runs again: the row on the overview starts it.",
                     folders(listed(m))
@@ -276,6 +280,15 @@ fn files(m: &Model) -> Told {
                 }
                 sub
             },
+        ),
+        (State::Paused(since), _) => item(
+            "Files that arrive or change",
+            Tone::Muted,
+            format!(
+                "Not checked right now: you paused the background watch, {}. Foil remembers what comes in, the games Steam installs too, and checks it when you resume. The row on the overview does that.",
+                crate::activity::when(since, m.now)
+            ),
+            vec![],
         ),
         (State::Stopped, _) | (State::Running, None) => item(
             "Files that arrive or change",
@@ -358,7 +371,8 @@ fn files(m: &Model) -> Told {
 }
 
 fn network(m: &Model) -> Told {
-    let running = m.watch_state() == State::Running;
+    // Paused, it still reads the network.
+    let running = matches!(m.watch_state(), State::Running | State::Paused(_));
     Told {
         dated: false,
         head: "Network".into(),
@@ -415,7 +429,7 @@ fn programs(_m: &Model) -> Told {
 fn first_connections(m: &Model) -> Said {
     let head = "First connections";
     match m.watch_state() {
-        State::Running => {
+        State::Running | State::Paused(_) => {
             let s = &m.settings;
             let told = s.notifications && s.first_connections;
             item(
@@ -537,6 +551,9 @@ pub fn rows(m: &Model) -> Vec<Row> {
                 format!("{} folders", thousands(info.folders as u64))
             }
         ),
+        (State::Paused(since), _) => {
+            format!("Paused since {}", crate::activity::when(since, m.now))
+        }
         (State::Running, _) => "Background watch is running".into(),
         (State::Stopped, _) => "Background watch is not running".into(),
         (State::Off, _) => "Only while this window is open".into(),

@@ -330,14 +330,19 @@ fn show_in_open_window(page: &str) -> bool {
 /// child of whoever asked (the background watch, the file manager, the
 /// bar), which may end, or be ended, long before the window is closed.
 pub fn open_window(page: &str) -> bool {
-    use std::process::{Command, Stdio};
     if show_in_open_window(page) {
         return true;
     }
+    start_apart(&show_args(page))
+}
+
+/// Start this Foil with `args` as a program of the session of its own, and
+/// return at once.
+pub fn start_apart(args: &[String]) -> bool {
+    use std::process::{Command, Stdio};
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let args = show_args(page);
     let quiet = |c: &mut Command| {
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -347,7 +352,7 @@ pub fn open_window(page: &str) -> bool {
     by_session
         .args(["--user", "--quiet", "--collect", "--no-block", "--"])
         .arg(&exe)
-        .args(&args);
+        .args(args);
     quiet(&mut by_session);
     if by_session.status().is_ok_and(|s| s.success()) {
         return true;
@@ -356,7 +361,7 @@ pub fn open_window(page: &str) -> bool {
     // that ending the caller's group leaves the window alone.
     use std::os::unix::process::CommandExt;
     let mut direct = Command::new(&exe);
-    direct.args(&args).process_group(0);
+    direct.args(args).process_group(0);
     quiet(&mut direct);
     direct.spawn().is_ok()
 }

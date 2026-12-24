@@ -1136,6 +1136,7 @@ fn check_title(c: &Check) -> String {
         Kind::MapMissing => "Places not on the map".into(),
         Kind::MapUnreadable => "City database unreadable".into(),
         Kind::WatchStopped => "Watch not running".into(),
+        Kind::WatchPaused => "Watch paused".into(),
         Kind::WatchOff => "Background watch off".into(),
         Kind::SuspiciousPrograms if c.about.len() > 1 => {
             format!("{} suspicious programs", c.about.len())
@@ -1188,6 +1189,10 @@ fn check_why(c: &Check) -> String {
         }
         Kind::MapOld => format!("a new one each month: DB-IP · {} MB", crate::setup::MAP_MB),
         Kind::WatchStopped => "new files go unchecked".into(),
+        Kind::WatchPaused => match c.text.rsplit_once(" since ") {
+            Some((_, since)) => format!("since {since}"),
+            None => "new files go unchecked".into(),
+        },
         Kind::WatchOff => "checks arriving files".into(),
         Kind::SuspiciousPrograms if c.about.len() == 1 => "looks suspicious".into(),
         Kind::SuspiciousPrograms => "see what Foil found in each".into(),
@@ -1242,6 +1247,9 @@ fn fix_offer(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
         Fix::Map => Some(("Download".into(), Cmd::Do(Action::SetUp(SetupJob::Map)))),
         Fix::Review => Some(("Review".into(), Cmd::Review)),
         Fix::LookAgain => Some(("Look again".into(), Cmd::Do(Action::Refresh))),
+        Fix::Watch if kind == Kind::WatchPaused => {
+            Some(("Resume".into(), Cmd::Do(Action::ResumeWatch)))
+        }
         Fix::Watch => Some((
             if kind == Kind::WatchOff {
                 "Turn on"
@@ -1321,6 +1329,9 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
         }
         Kind::SuspiciousPrograms => {
             "When you last looked at the running programs, Foil found signs of malware: a program running from a file that was deleted or from memory, from a temporary folder, posing as part of the system, mining crypto currency, or controlled from another computer. Open each to see what Foil saw and what you can do. A program you know can be marked as expected."
+        }
+        Kind::WatchPaused => {
+            "You paused the background watch. Until you resume it Foil checks no files by itself: not those that arrive, not the games Steam installs, and no daily scan. It remembers what came in and checks that then. It still looks at the network and the running programs once a minute, and a scan you start yourself runs as always."
         }
         Kind::WatchOff => {
             "With the background watch off, Foil only looks while this window is open: a file that arrives in between is checked at your next scan. Turned on, Foil checks files as they arrive in the folders on your list, a game when Steam has installed or updated it, and your folders once a day. It runs as you and needs no password. This is your choice: the verdict does not depend on it."

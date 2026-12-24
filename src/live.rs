@@ -381,6 +381,8 @@ impl Live {
             }),
             // The switch for the background watch also starts or stops it.
             Action::SetSetting(crate::settings::Setting::Watch(on)) => {
+                // Switched on or off, it is no longer paused.
+                crate::pause::end()?;
                 self.settings(|s| s.set(crate::settings::Setting::Watch(on)))?;
                 let done = if on {
                     crate::watch::enable()
@@ -390,6 +392,7 @@ impl Live {
                 crate::beacon::refresh();
                 done.map(|()| None)
             }
+            Action::ResumeWatch => crate::watch::resume().map(|_| None),
             Action::SetSetting(setting) => self.settings(|s| s.set(setting)),
             Action::ResetSettings => {
                 let was_on = crate::settings::current().watch;

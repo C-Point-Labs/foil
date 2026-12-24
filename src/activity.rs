@@ -380,6 +380,10 @@ pub enum What {
         #[serde(default)]
         capped: bool,
     },
+    /// You paused the background watch.
+    Paused,
+    /// You ended that pause.
+    Resumed,
     /// A port was first seen open to the network by the background watch.
     Port {
         program: String,
@@ -451,6 +455,8 @@ impl Entry {
                 "The background watch started, on {}: as many as it watches at once. The daily scan covers the rest.",
                 folder_words(*folders)
             ),
+            What::Paused => "You paused the background watch.".into(),
+            What::Resumed => "You ended the pause of the background watch.".into(),
             What::Port { program, port } if program == "system" => {
                 format!("A system service opened port {port} to your network.")
             }

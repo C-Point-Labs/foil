@@ -18,6 +18,7 @@ mod live;
 mod model;
 mod net;
 mod outbound;
+mod pause;
 mod procs;
 mod protect;
 mod quarantine;
@@ -51,11 +52,16 @@ Usage:
                        and save the result for the dashboard (exit 1 if infected).
                        Files found clean before and unchanged since are skipped;
                        --full scans everything again
+  foil --scan-list     Scan the folders in Foil's list in the background and tell how it
+                       went in a desktop notification
   foil --menu PATH…    Scan PATHs as \"Scan With Foil\" in the file manager does and tell
                        how it went in a desktop notification (exit 1 if infected)
   foil --watch on|off|status
                        The background watch: checks files as they arrive, games Steam
                        installs or updates, and your folders once a day
+  foil --watch pause|resume
+                       Pause those checks (for a game, say) until you resume them; what
+                       came in meanwhile is checked then
   foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]
                        Add \"Scan With Foil\" to the file manager, the mark to Omarchy's
                        bar, and start the background watch (bin/install runs this);
@@ -90,6 +96,7 @@ fn main() -> std::process::ExitCode {
         Some("--self-check") => self_check(),
         Some("--scan") => scan_cli(&args[1..]),
         Some("--menu") => files::menu_cli(&args[1..]),
+        Some("--scan-list") => files::list_cli(&args[1..]),
         // What Folio runs as Foil's plugin; see `files`.
         Some("--folio") => files::folio_cli(&args[1..]),
         // Without a word after it: the watch itself, as its service runs it.

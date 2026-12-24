@@ -377,11 +377,74 @@ pub fn menu_cli(paths: &[String]) -> ExitCode {
         eprintln!("foil: --menu takes the files and folders to scan");
         return ExitCode::from(3);
     }
-    let home = headless::home();
     let chosen = paths.to_vec();
+    let name = chosen_name(paths, &headless::home());
+    scan_and_tell(&name, move || scan_chosen(&chosen))
+}
+
+/// `foil --scan-list`: "Scan My Folders Now" in the menu of the bar's
+/// mark. The folders of Foil's list, told as `--menu` tells it. The scan
+/// is a program of the session (`--here`: this process), so whoever asked
+/// is not kept waiting and its end does not end the scan.
+pub fn list_cli(args: &[String]) -> ExitCode {
+    match args {
+        [] => {
+            return if desk::start_apart(&["--scan-list".into(), "--here".into()]) {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("foil: could not start the scan");
+                ExitCode::from(2)
+            };
+        }
+        [here] if here == "--here" => {}
+        _ => {
+            eprintln!("foil: --scan-list takes nothing else; foil --scan PATH… scans a folder");
+            return ExitCode::from(3);
+        }
+    }
+    // Nothing to scan with: Foil opens on what sets it up, and no failed
+    // scan is left behind.
+    if let Some(missing) = Missing::now() {
+        desk::open_window(missing.page());
+        let (title, body) = missing.note();
+        desk::tell(None, title, body, Urgency::Normal);
+        return ExitCode::from(2);
+    }
+    // One scan of the list at a time, the watch's daily one included.
+    let Some(lock) = headless::list_lock() else {
+        desk::tell(
+            None,
+            "Foil is already scanning your folders",
+            "Open Foil to see how far it is.",
+            Urgency::Low,
+        );
+        return ExitCode::SUCCESS;
+    };
+    scan_and_tell("your folders", move || {
+        let done = headless::scan(
+            headless::Request {
+                targets: headless::listed().0,
+                full: false,
+                scope: Scope::List,
+                why: Why::Asked,
+                name: None,
+            },
+            &|_| {},
+            &AtomicBool::new(false),
+        );
+        drop(lock);
+        crate::beacon::refresh();
+        done
+    })
+}
+
+/// Run `scan`, of what `name` says, and tell how it went in a desktop
+/// notification.
+fn scan_and_tell(name: &str, scan: impl FnOnce() -> headless::Done + Send + 'static) -> ExitCode {
+    let home = headless::home();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(scan_chosen(&chosen));
+        let _ = tx.send(scan());
     });
     // Quick scans just answer; one that takes a while says it is at work,
     // and its answer takes that notification's place.
@@ -391,7 +454,7 @@ pub fn menu_cli(paths: &[String]) -> ExitCode {
         Err(_) => {
             shown = desk::tell(
                 None,
-                &format!("Scanning {}…", chosen_name(paths, &home)),
+                &format!("Scanning {name}…"),
                 "Foil tells you here when it is done.",
                 Urgency::Low,
             );

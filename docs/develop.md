@@ -52,6 +52,7 @@ Overrides for testing:
 | `src/activity.rs` | What Foil did: the record behind **What Foil did** |
 | `src/headless.rs` | Scans without the window, one way for all: the command line, the file manager, the background watch |
 | `src/watch.rs` | The background watch: files as they arrive, the daily scan, new ports, first connections; its service |
+| `src/pause.rs` | The pause of the watch's checks: a switch, and since when |
 | `src/outbound.rs` | Which programs have connected to the internet, so a first time is told once |
 | `src/steam.rs` | Steam's libraries and games, read from Steam's own files |
 | `src/files.rs` | **Scan With Foil** for file managers: `--menu`, and Folio's plugin commands |

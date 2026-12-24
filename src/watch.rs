@@ -80,6 +80,9 @@ pub enum State {
     Off,
     /// Wanted, but not running.
     Stopped,
+    /// It runs, and checks no files since this moment (seconds since
+    /// 1970): the user paused it (`pause`).
+    Paused(u64),
     Running,
 }
 
@@ -110,7 +113,7 @@ pub fn state() -> State {
     if !crate::settings::current().watch {
         State::Off
     } else if alive() {
-        State::Running
+        crate::pause::since().map_or(State::Running, State::Paused)
     } else {
         State::Stopped
     }
@@ -135,6 +138,10 @@ pub struct Info {
     /// Games in them.
     #[serde(default)]
     pub games: usize,
+    /// Since when its checks are paused. Read from the pause itself, not
+    /// from what the watch wrote.
+    #[serde(skip)]
+    pub paused: Option<u64>,
 }
 
 /// What the running watch covers; `None` when none runs.
@@ -143,12 +150,14 @@ pub fn info() -> Option<Info> {
         return None;
     }
     // Running, whatever became of its note.
-    Some(
-        std::fs::read(info_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default(),
-    )
+    let info: Info = std::fs::read(info_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    Some(Info {
+        paused: crate::pause::since(),
+        ..info
+    })
 }
 
 impl Info {
@@ -313,9 +322,40 @@ pub fn disable() -> Result<(), String> {
     Ok(())
 }
 
-/// `foil --watch [on|off|status]`.
+/// Pause the checks until `resume`. Only a watch that runs can be paused.
+pub fn pause() -> Result<(), String> {
+    match state() {
+        State::Off => {
+            return Err("The background watch is off: there is nothing to pause.".into());
+        }
+        State::Stopped => {
+            return Err("The background watch is not running: there is nothing to pause.".into());
+        }
+        State::Running | State::Paused(_) => {}
+    }
+    if crate::pause::begin()? {
+        activity::record(What::Paused);
+    }
+    crate::beacon::refresh();
+    Ok(())
+}
+
+/// End a pause: the watch checks what came in meanwhile. True when there
+/// was one.
+pub fn resume() -> Result<bool, String> {
+    let was = crate::pause::end()?;
+    if was {
+        activity::record(What::Resumed);
+    }
+    crate::beacon::refresh();
+    Ok(was)
+}
+
+/// `foil --watch [on|off|status|pause|resume]`.
 pub fn cli(args: &[String]) -> ExitCode {
     let set = |on: bool| {
+        // Switched on or off, it is no longer paused.
+        crate::pause::end()?;
         crate::settings::update(|s| s.set(crate::settings::Setting::Watch(on)))
             .and_then(|()| if on { enable() } else { disable() })
     };
@@ -343,6 +383,35 @@ pub fn cli(args: &[String]) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("pause") => match pause() {
+            Ok(()) => {
+                println!(
+                    "Foil checks no files until you resume (foil --watch resume). What comes in is checked then."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("foil: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Some("resume") => match resume() {
+            Ok(was) => {
+                println!(
+                    "{}",
+                    if was {
+                        "Foil checks files again, those that came in meanwhile first."
+                    } else {
+                        "Foil's background watch was not paused."
+                    }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("foil: {e}");
+                ExitCode::from(2)
+            }
+        },
         // What the service runs after the watch ended, however it ended:
         // the status file says so.
         Some("ended") => {
@@ -357,12 +426,12 @@ pub fn cli(args: &[String]) -> ExitCode {
                 println!("{line}");
             }
             match state() {
-                State::Running => ExitCode::SUCCESS,
+                State::Running | State::Paused(_) => ExitCode::SUCCESS,
                 _ => ExitCode::from(1),
             }
         }
         Some(other) => {
-            eprintln!("foil: --watch takes on, off or status, not {other}");
+            eprintln!("foil: --watch takes on, off, status, pause or resume, not {other}");
             ExitCode::from(3)
         }
     }
@@ -378,6 +447,10 @@ pub fn facts() -> Vec<String> {
         (State::Stopped, _) => vec![
             "watch:    not running, though it is switched on (Foil can start it: open Foil)".into(),
         ],
+        (State::Paused(since), _) => vec![format!(
+            "watch:    paused since {}: it checks no files (foil --watch resume ends the pause)",
+            activity::when(since, scan::now())
+        )],
         (State::Running, Some(i)) if i.since == 0 => vec!["watch:    running".into()],
         (State::Running, None) => vec!["watch:    running".into()],
         (State::Running, Some(i)) => vec![
@@ -940,6 +1013,11 @@ struct Watcher {
     scanning: Cell<bool>,
     quitting: Cell<bool>,
     stop: Arc<AtomicBool>,
+    /// Since when no check is started (`pause`); `None` when not paused.
+    paused: Cell<Option<u64>>,
+    /// The check under way was stopped for a pause: it is done again.
+    interrupted: Cell<bool>,
+    _pause: RefCell<Option<gio::FileMonitor>>,
     ticking: Cell<bool>,
     desk: RefCell<Option<Desk<Click>>>,
     /// The ports open to the network at the last look.
@@ -1031,6 +1109,9 @@ pub fn run() -> ExitCode {
         scanning: Cell::new(false),
         quitting: Cell::new(false),
         stop: Arc::new(AtomicBool::new(false)),
+        paused: Cell::new(crate::pause::since()),
+        interrupted: Cell::new(false),
+        _pause: RefCell::new(None),
         ticking: Cell::new(false),
         desk: RefCell::new(None),
         ports: RefCell::new(None),
@@ -1051,6 +1132,7 @@ pub fn run() -> ExitCode {
         }
     });
     w.watch_config();
+    w.watch_pause();
     w.watch_folders();
     w.steam_start();
     w.write_info();
@@ -1109,6 +1191,7 @@ impl Watcher {
                 .keys()
                 .map(|l| steam::games(l).len())
                 .sum(),
+            paused: None,
         };
         // Written only when it says something else: the window follows it.
         if let Ok(bytes) = serde_json::to_vec(&info)
@@ -1159,6 +1242,61 @@ impl Watcher {
         if listed != *self.roots.borrow() {
             self.watch_folders();
             self.write_info();
+        }
+    }
+
+    // ------------------------------------------------------------ pause
+
+    /// Follow the pause: it takes hold, and ends, at once.
+    fn watch_pause(self: &Rc<Self>) {
+        let Ok(monitor) = gio::File::for_path(crate::pause::path())
+            .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        else {
+            // The next minute sees it.
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(w) = weak.upgrade() {
+                w.look_at_pause();
+            }
+        });
+        self._pause.replace(Some(monitor));
+    }
+
+    /// A pause that began stops the check under way, which is done again
+    /// afterwards; one that ended lets everything that waits have its turn.
+    fn look_at_pause(self: &Rc<Self>) {
+        let paused = crate::pause::since();
+        let was = self.paused.replace(paused);
+        if was.is_some() == paused.is_some() {
+            return;
+        }
+        if let Some(since) = was {
+            // What came in is kept in memory. Paused by an earlier watch
+            // (before a restart), this one does not know all of it: the
+            // list is scanned, which skips what is known and unchanged.
+            if since < self.started {
+                self.jobs.borrow_mut().push_back(Job::Daily);
+            }
+            self.arm();
+        } else if self.scanning.get() && !self.quitting.get() {
+            self.interrupted.set(true);
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A check that was stopped for a pause waits for its turn again.
+    fn put_back(&self, job: Job) {
+        match job {
+            Job::Arrived(paths) => {
+                let now = now_ms();
+                let mut planner = self.planner.borrow_mut();
+                for p in paths {
+                    planner.touch(p, now);
+                }
+            }
+            job => self.jobs.borrow_mut().push_front(job),
         }
     }
 
@@ -1418,9 +1556,10 @@ impl Watcher {
             let idle = w.planner.borrow().is_empty()
                 && w.manifests.borrow().is_empty()
                 && w.jobs.borrow().is_empty();
-            // While a check runs, its end looks again; without a scanner
+            // While a check runs, its end looks again, and so does the end
+            // of a pause; without a scanner
             // the next minute does.
-            if idle || w.scanning.get() || w.ready.get() != Ready::Yes {
+            if idle || w.scanning.get() || w.paused.get().is_some() || w.ready.get() != Ready::Yes {
                 w.ticking.set(false);
                 return glib::ControlFlow::Break;
             }
@@ -1430,7 +1569,7 @@ impl Watcher {
 
     /// Start the next check, when one is due and none runs.
     fn pump(self: &Rc<Self>) {
-        if self.scanning.get() || self.quitting.get() {
+        if self.scanning.get() || self.quitting.get() || self.paused.get().is_some() {
             return;
         }
         let now = now_ms();
@@ -1541,7 +1680,11 @@ impl Watcher {
             let Some(w) = weak.upgrade() else { return };
             w.scanning.set(false);
             if let Ok(done) = done {
-                w.finished(job, done, before);
+                w.finished(&job, done, before);
+            }
+            if w.interrupted.replace(false) && !w.quitting.get() {
+                w.stop.store(false, Ordering::Relaxed);
+                w.put_back(job);
             }
             crate::beacon::refresh_busy(None);
             if w.quitting.get() {
@@ -1552,7 +1695,7 @@ impl Watcher {
         });
     }
 
-    fn finished(&self, job: Job, done: headless::Done, before: BTreeSet<String>) {
+    fn finished(&self, job: &Job, done: headless::Done, before: BTreeSet<String>) {
         self.planner
             .borrow_mut()
             .finished(now_ms(), done.report.duration_ms);
@@ -1586,7 +1729,7 @@ impl Watcher {
                 }
             }
         }
-        if let Job::Game(g) = &job
+        if let Job::Game(g) = job
             && !done.stopped
             && done.report.outcome != scan::Outcome::Failed
         {
@@ -1596,8 +1739,9 @@ impl Watcher {
         if !settings.notifications {
             return;
         }
-        let note = threat_note(&new, moved, runs, &self.home).or_else(|| match &job {
-            Job::Game(g) => game_note(&g.name, &done.entry),
+        let note = threat_note(&new, moved, runs, &self.home).or_else(|| match job {
+            // Stopped for a pause: it is done again, and told then.
+            Job::Game(g) if !done.stopped => game_note(&g.name, &done.entry),
             _ => None,
         });
         if let (Some(note), Some(desk)) = (note, self.desk.borrow().as_ref()) {
@@ -1690,6 +1834,7 @@ impl Watcher {
     /// libraries that appeared.
     fn minute(self: &Rc<Self>) {
         ping_watchdog();
+        self.look_at_pause();
         self.look_for_scanner();
         let settings = crate::settings::current();
         let minute = self.minutes.get();
@@ -1755,6 +1900,7 @@ impl Watcher {
             .max();
         let queued = self.jobs.borrow().iter().any(|j| matches!(j, Job::Daily));
         if !queued
+            && self.paused.get().is_none()
             && !self.scanning.get()
             && self.ready.get() == Ready::Yes
             && daily_due(
@@ -2200,6 +2346,7 @@ mod tests {
             capped: false,
             libraries: 1,
             games: 38,
+            paused: None,
         };
         assert_eq!(
             i.sentence(),

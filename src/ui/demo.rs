@@ -643,6 +643,11 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             m.folders.remove(i);
             m.folders_customised = true;
         }
+        Action::ResumeWatch => {
+            if let Some(w) = &mut m.watch {
+                w.paused = None;
+            }
+        }
         // Preferences apply to the window at once, but nothing is saved.
         Action::SetSetting(set) => {
             m.settings.set(set.clone())?;

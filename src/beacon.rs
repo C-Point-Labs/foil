@@ -89,8 +89,11 @@ pub struct Status {
     pub sheets: Sheets,
     /// Threats that are still where they were found.
     pub threats: usize,
-    /// "on" (running), "stopped" (wanted, not running) or "off".
+    /// "on" (running), "paused", "stopped" (wanted, not running) or "off".
     pub watch: String,
+    /// Since when it is paused: "19:02", "Fri 01:30".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
     /// What the watch covers, in one sentence, while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watching: Option<String>,
@@ -151,10 +154,15 @@ pub fn status_of(
         threats: report.map_or(0, |r| r.findings.iter().filter(|f| !f.quarantined).count()),
         watch: match watch {
             State::Running => "on",
+            State::Paused(_) => "paused",
             State::Stopped => "stopped",
             State::Off => "off",
         }
         .into(),
+        paused: match watch {
+            State::Paused(since) => Some(crate::activity::when(since, now)),
+            _ => None,
+        },
         watching: watching.filter(|_| watch == State::Running),
         busy: busy.filter(|_| watch == State::Running),
         last_scan: report.filter(|r| r.of_the_list()).map_or(0, |r| r.time),
@@ -271,6 +279,10 @@ pub fn lines(s: &Status, can_scan: bool) -> Vec<String> {
         }
         ("on", Some(w)) => format!("The background watch is on. {w}"),
         ("on", None) => "The background watch is on.".into(),
+        ("paused", _) => format!(
+            "The background watch is paused since {}: what comes in is checked when you resume.",
+            s.paused.as_deref().unwrap_or("a while")
+        ),
         ("stopped", _) => {
             "The background watch is switched on but not running. Foil can start it: open Foil."
                 .into()
@@ -353,6 +365,28 @@ mod tests {
         assert_eq!(
             (s.busy, s.watching, s.watch.as_str()),
             (None, None, "stopped")
+        );
+        // Paused: a choice, so no part of the verdict, and it says since when.
+        let paused = status_of(
+            &Verdict::of(vec![status::watch_check(State::Paused(400))]),
+            None,
+            State::Paused(400),
+            None,
+            Some("Checking new files".into()),
+            None,
+            1000,
+        );
+        let since = crate::activity::when(400, 1000);
+        assert_eq!(
+            (paused.level.as_str(), paused.watch.as_str(), &paused.busy),
+            ("ok", "paused", &None)
+        );
+        assert_eq!(paused.paused.as_deref(), Some(since.as_str()));
+        assert_eq!(
+            lines(&paused, true)[1],
+            format!(
+                "The background watch is paused since {since}: what comes in is checked when you resume."
+            )
         );
         let off = status_of(&verdict_with(true), None, State::Off, None, None, None, 1);
         assert!(lines(&off, true)[1].contains("only checks while its window is open"));

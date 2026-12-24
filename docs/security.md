@@ -36,6 +36,7 @@
 | `~/.local/state/foil/activity.jsonl` | What Foil did: the last 300 scans, quarantine moves, ports that opened and first connections of a program (its name, one address it reached, the port and the place), with the paths and threats they name (at most 12 each). Off with **Keep history**; **Clear history** clears it. |
 | `~/.local/state/foil/status.json` | The verdict in one small file for the bar's mark: what needs attention, whether the watch runs, the latest thing Foil did. |
 | `~/.local/state/foil/watch.json` | What the running background watch covers: how many folders and Steam libraries, since when. Gone when it stops. |
+| `~/.local/state/foil/pause.json` | Since when you paused the background watch. Gone when you resume it. |
 | `~/.local/state/foil/steam.json` | Per Steam game: the version Foil last checked, so a game is checked once per install or update. |
 | `~/.local/state/foil/programs.json` | The names of the programs Foil has seen connected to the internet (5,000 at most), so each is told once. Names only: no addresses, no times. Not written while **Keep history** is off; **Clear history** clears it, and the next look takes note afresh without telling. |
 | `~/.local/state/foil/bar-placed` | An empty file: the mark was put on the bar once. |
