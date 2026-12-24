@@ -2,9 +2,14 @@
 //! other.
 //!
 //! A thread runs from a program file on the lowest sheet up to the program
-//! it runs as, and from there up to this computer's place on the map, where
-//! the arcs to the places it talks to start. So one look follows a file to
-//! the far end of its connections, and back.
+//! it runs as, and from there an arc goes up to each place on the map it
+//! talks to. So one look follows a file to the far end of its connections,
+//! and back.
+//!
+//! The sheets are seen from a little to the left and above, as on Foil's
+//! page on the web. The camera stands still: everything here is something
+//! to point at. What moves is light: along the threads and arcs that are
+//! in use, and around the places at their end (`Moving`).
 
 use super::canvas::{Out, Painter, Shape, pen};
 use super::inspector::Cmd;
@@ -13,7 +18,8 @@ use crate::land;
 use crate::model::{Folder, GeoPoint, Model, Place, ScanState, Threat};
 use crate::procs::Program;
 use crate::theme::{Rgb, Tones};
-use gtk::cairo;
+use gtk::prelude::*;
+use gtk::{cairo, gdk, graphene};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -22,20 +28,22 @@ use std::sync::OnceLock;
 /// and how far one sheet stands above the next: as far as the height
 /// allows, between these two.
 const D: f64 = 280.0;
-const GAP_MIN: f64 = 150.0;
-const GAP_MAX: f64 = 196.0;
-/// How depth is drawn: each unit back is this far right and up.
-const KX: f64 = 0.5;
-const KY: f64 = 0.44;
-/// The narrowest and widest a sheet is drawn, and what is beside it: the
-/// captions on the left, the slant and the labels on the right.
-const SHEET_MIN: f64 = 560.0;
+const GAP_MIN: f64 = 140.0;
+const GAP_MAX: f64 = 250.0;
+/// Where the sheets are seen from: turned this far to the left and looking
+/// down this far (radians), and this many sheet widths away.
+const YAW: f64 = -0.25;
+const PITCH: f64 = 0.43;
+const AWAY: f64 = 2.3;
+/// The narrowest and widest a sheet is drawn.
+const SHEET_MIN: f64 = 520.0;
 const SHEET_MAX: f64 = 980.0;
-const SIDE: f64 = 242.0;
-/// The room over the network sheet for the arcs, and the sheet width the
-/// stage aims for before it squeezes the sheets together.
-const OVER: f64 = 56.0;
-const SHEET_AIM: f64 = 720.0;
+/// How thick a sheet is.
+const THICK: f64 = 6.0;
+/// The quarantine's tray beside the files: from where, to where, how deep.
+const TRAY: (f64, f64, f64) = (24.0, 72.0, 60.0);
+/// How far the arcs rise over the network, against the gap between sheets.
+const OVER: f64 = 0.42;
 /// Text sizes against the window's own: a sheet's name, and everything else.
 const NAME: f64 = 0.76;
 const NOTE: f64 = 0.66;
@@ -44,8 +52,13 @@ const NOTE: f64 = 0.66;
 const ROWS: usize = 9;
 const SHELF: usize = 3;
 const CELL: f64 = 16.0;
-/// Rows of file cells on the files sheet.
-const FILE_ROWS: usize = 20;
+/// How high a program stands that does nothing right now.
+const NUB: f64 = 4.0;
+/// Rows of file cells on the files sheet, and of dots on the land.
+const FILE_ROWS: usize = 26;
+const LAND_ROWS: usize = 28;
+/// The most threads and arcs that carry a moving light at once.
+const LIGHTS: usize = 40;
 
 /// The threats that are still where they were found.
 pub fn open_threats(m: &Model) -> Vec<&Threat> {
@@ -68,9 +81,11 @@ pub fn has_threat(f: &Folder) -> bool {
     f.threats.iter().any(|t| !t.quarantined) || f.children.iter().any(has_threat)
 }
 
-/// Where the drawing's units land in the widget.
+/// Where the drawing's units land in the widget: a camera that looks at the
+/// middle of the middle sheet.
 #[derive(Clone, Copy)]
 struct Geo {
+    /// Pixels per unit at the middle of the drawing.
     s: f64,
     ox: f64,
     oy: f64,
@@ -81,37 +96,73 @@ struct Geo {
 }
 
 impl Geo {
-    /// The stage in a widget of `w` by `h`, with `under` pixels kept free
-    /// below the files for the folders' names. A low window brings the
-    /// sheets closer together before it makes them smaller.
-    fn fit(w: f64, h: f64, under: f64) -> Geo {
-        let room = (h - under - 6.0).max(60.0);
-        let aim = w / (SHEET_AIM + SIDE);
-        let gap = ((room / aim - D * KY - OVER) / 2.0).clamp(GAP_MIN, GAP_MAX);
-        let stack = 2.0 * gap + D * KY + OVER;
-        let s = (room / stack).min(w / (SHEET_MIN + SIDE)).max(0.3);
-        let sheet = (w / s - SIDE).clamp(SHEET_MIN, SHEET_MAX);
-        let spare = (room - stack * s).max(0.0);
-        // Left of the sheets stand their names, which do not shrink with the
-        // drawing: a small drawing moves over to leave them their room.
-        let centred = (w - (sheet + SIDE) * s) / 2.0 + 40.0 * s;
-        let named = 132.0 - (D * KY * s - 60.0) * KX / KY;
-        let most = w - (sheet + D * KX) * s - 4.0;
+    /// The stage in a widget of `w` by `h`, with `left` pixels kept free for
+    /// the sheets' names and `under` below for the folders'. The sheets'
+    /// width and the gap between them are the ones that fill the room best.
+    fn fit(w: f64, h: f64, left: f64, under: f64) -> Geo {
+        let (rw, rh) = ((w - left - 10.0).max(80.0), (h - under - 8.0).max(60.0));
+        let mut best = (0.0, Geo::unit(SHEET_MIN, GAP_MIN), [0.0; 4]);
+        for i in 0..=23 {
+            for j in 0..=11 {
+                let mut g = Geo::unit(
+                    SHEET_MIN + (SHEET_MAX - SHEET_MIN) * i as f64 / 23.0,
+                    GAP_MIN + (GAP_MAX - GAP_MIN) * j as f64 / 11.0,
+                );
+                let b = g.bounds();
+                let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
+                g.s = (rw / bw).min(rh / bh).max(0.3);
+                // The most room taken, and of two alike the larger drawing.
+                let score = bw * bh * g.s.powf(2.4);
+                if score > best.0 {
+                    best = (score, g, b);
+                }
+            }
+        }
+        let (_, mut g, b) = best;
+        g.ox = left - b[0] * g.s + ((rw - (b[2] - b[0]) * g.s) / 2.0).max(0.0);
+        g.oy = 8.0 - b[1] * g.s + ((rh - (b[3] - b[1]) * g.s) / 2.0).max(0.0);
+        g
+    }
+
+    fn unit(w: f64, gap: f64) -> Geo {
         Geo {
-            s,
-            ox: centred.max(named.min(most)),
-            oy: spare / 2.0 + 6.0 + stack * s,
-            w: sheet,
+            s: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+            w,
             gap,
         }
     }
 
+    /// The box everything drawn stays in: left, top, right, bottom.
+    fn bounds(&self) -> [f64; 4] {
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut add = |(x, y): (f64, f64)| {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        };
+        for z in [-THICK, 2.0 * self.gap] {
+            for (x, y) in [(0.0, 0.0), (self.w, 0.0), (0.0, D), (self.w, D)] {
+                add(self.p(x, y, z));
+            }
+        }
+        add(self.p(self.w + TRAY.1, 0.0, 0.0));
+        add(self.p(self.w * 0.8, D * 0.9, (2.0 + OVER) * self.gap));
+        b
+    }
+
     /// A point `x` along a sheet, `y` back on it, `z` above the files.
     fn p(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
-        (
-            self.ox + (x + y * KX) * self.s,
-            self.oy - (y * KY + z) * self.s,
-        )
+        let ((sy, cy), (sp, cp)) = (YAW.sin_cos(), PITCH.sin_cos());
+        let (x, y, z) = (x - self.w / 2.0, y - D / 2.0, z - self.gap);
+        let (across, back) = (x * cy + y * sy, y * cy - x * sy);
+        let away = self.w * AWAY;
+        let k = self.s * away / (away + back * cp - z * sp);
+        (self.ox + across * k, self.oy - (z * cp + back * sp) * k)
+    }
+
+    /// Whether something at `x` along a sheet shows its left side.
+    fn left_of(&self, x: f64) -> bool {
+        self.w / 2.0 + self.w * AWAY * YAW.sin() * PITCH.cos() < x
     }
 
     fn corners(&self, x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> [(f64, f64); 4] {
@@ -121,6 +172,163 @@ impl Geo {
             self.p(x1, y1, z),
             self.p(x0, y1, z),
         ]
+    }
+
+    /// The curve between two points of the drawing with these two in
+    /// between to bend it, as points in the widget.
+    fn curve(&self, c: [(f64, f64, f64); 4]) -> Curve {
+        (0..=BENDS)
+            .map(|i| {
+                let t = i as f64 / BENDS as f64;
+                let m = 1.0 - t;
+                let k = [m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t];
+                let sum = |f: fn(&(f64, f64, f64)) -> f64| -> f64 {
+                    c.iter().zip(k).map(|(p, k)| f(p) * k).sum()
+                };
+                self.p(sum(|p| p.0), sum(|p| p.1), sum(|p| p.2))
+            })
+            .collect()
+    }
+}
+
+/// A thread or an arc: points in the widget, evenly along the curve.
+type Curve = Vec<(f64, f64)>;
+/// How many pieces a curve is drawn in.
+const BENDS: usize = 36;
+
+/// Where a curve is at `u`, 0 to 1.
+fn along(c: &[(f64, f64)], u: f64) -> (f64, f64) {
+    let f = u.clamp(0.0, 1.0) * (c.len() - 1) as f64;
+    let i = (f as usize).min(c.len() - 2);
+    let (a, b, t) = (c[i], c[i + 1], f - i as f64);
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+/// A thread from beside a sheet's name: out to the right of it, clear of the
+/// words above, then straight up into `b`.
+fn rise(a: (f64, f64), b: (f64, f64)) -> Curve {
+    let c = [a, (a.0 + 64.0, a.1), (b.0, b.1 + (a.1 - b.1) * 0.55), b];
+    (0..=BENDS)
+        .map(|i| {
+            let t = i as f64 / BENDS as f64;
+            let m = 1.0 - t;
+            let k = [m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t];
+            c.iter()
+                .zip(k)
+                .fold((0.0, 0.0), |s, (p, k)| (s.0 + p.0 * k, s.1 + p.1 * k))
+        })
+        .collect()
+}
+
+/// A thread or arc drawn up to `upto` (0 to 1): a thin line in its glow.
+fn strand(
+    cr: &cairo::Context,
+    c: &[(f64, f64)],
+    upto: f64,
+    ink: Rgb,
+    a: f64,
+    wide: f64,
+    t: &Tones,
+) {
+    if upto <= 0.01 || a <= 0.01 {
+        return;
+    }
+    let last = upto.min(1.0) * (c.len() - 1) as f64;
+    cr.move_to(c[0].0, c[0].1);
+    for p in &c[1..=last as usize] {
+        cr.line_to(p.0, p.1);
+    }
+    let end = along(c, upto);
+    cr.line_to(end.0, end.1);
+    // On a dark ground light adds up where threads cross; on a light one it
+    // would only wash them out.
+    if t.dark {
+        cr.set_operator(cairo::Operator::Add);
+    }
+    cr.set_line_join(cairo::LineJoin::Round);
+    pen::set_a(cr, ink, 0.13 * a);
+    cr.set_line_width(5.6 * wide);
+    let _ = cr.stroke_preserve();
+    pen::set_a(cr, ink, 0.88 * a);
+    cr.set_line_width(1.3 * wide);
+    let _ = cr.stroke();
+    cr.set_operator(cairo::Operator::Over);
+}
+
+/// A pool of light lying on a sheet around `at`.
+fn pool(cr: &cairo::Context, at: (f64, f64), r: f64, ink: Rgb, a: f64, t: &Tones) {
+    let light = cairo::RadialGradient::new(0.0, 0.0, 0.0, 0.0, 0.0, r);
+    light.add_color_stop_rgba(0.0, ink.0, ink.1, ink.2, a);
+    light.add_color_stop_rgba(0.5, ink.0, ink.1, ink.2, a * 0.36);
+    light.add_color_stop_rgba(1.0, ink.0, ink.1, ink.2, 0.0);
+    cr.save().ok();
+    cr.translate(at.0, at.1);
+    cr.scale(1.0, FLAT);
+    if t.dark {
+        cr.set_operator(cairo::Operator::Add);
+    }
+    let _ = cr.set_source(&light);
+    cr.rectangle(-r, -r, 2.0 * r, 2.0 * r);
+    let _ = cr.fill();
+    cr.restore().ok();
+}
+
+/// How flat a circle lying on a sheet is seen.
+const FLAT: f64 = 0.45;
+
+/// A ring lying on a sheet, as a path.
+fn ring(cr: &cairo::Context, at: (f64, f64), r: f64) {
+    cr.save().ok();
+    cr.translate(at.0, at.1);
+    cr.scale(1.0, FLAT);
+    cr.new_sub_path();
+    cr.arc(0.0, 0.0, r, 0.0, std::f64::consts::TAU);
+    cr.restore().ok();
+}
+
+/// What moves over the drawing by itself, found while it was drawn.
+enum Moving {
+    /// A light that runs along a thread or an arc.
+    Light {
+        path: Curve,
+        /// How long the curve is, in pixels.
+        long: f64,
+        ink: Rgb,
+        a: f64,
+        size: f64,
+        /// How many times it goes along in a second, and where it is at 0.
+        speed: f64,
+        phase: f64,
+    },
+    /// A ring that widens on a sheet and fades.
+    Beat {
+        at: (f64, f64),
+        r: f64,
+        ink: Rgb,
+        a: f64,
+        speed: f64,
+        phase: f64,
+    },
+}
+
+/// A part of a second that stays the same for a name, so lights do not
+/// start together.
+fn phase(name: &str) -> f64 {
+    (spot(name) % 1000) as f64 / 1000.0
+}
+
+fn light(path: &Curve, ink: Rgb, a: f64, wide: f64, speed: f64, phase: f64) -> Moving {
+    Moving::Light {
+        long: path
+            .windows(2)
+            .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
+            .sum(),
+        path: path.clone(),
+        ink,
+        a,
+        size: 4.2 + 1.6 * wide,
+        speed,
+        phase,
     }
 }
 
@@ -134,86 +342,30 @@ fn poly(cr: &cairo::Context, pts: &[(f64, f64)]) {
     }
 }
 
-/// A thread between two sheets: straight up out of `a`, straight up into `b`.
-fn rise(cr: &cairo::Context, a: (f64, f64), b: (f64, f64)) {
-    let mid = (a.1 + b.1) / 2.0;
-    cr.move_to(a.0, a.1);
-    cr.curve_to(a.0, mid, b.0, mid, b.0, b.1);
-}
-
-/// A sheet: its face, its edge and the thickness of its front.
+/// A sheet: its face, and the thickness of its near sides.
 fn plate(cr: &cairo::Context, g: &Geo, z: f64, t: &Tones) {
     let c = g.corners(0.0, 0.0, g.w, D, z);
-    poly(cr, &c);
+    let under = g.corners(0.0, 0.0, g.w, D, z - THICK);
     // A pane of the same glass as the window: as the window lets more of
     // the desktop through, so does the sheet. Denser at its near edge,
     // clearer and lighter toward the far one, as glass seen at an angle.
     let aa = pen::area_alpha();
-    let (near, back) = (t.bg.mix(t.fg, 0.05), t.bg.mix(t.fg, 0.13));
-    let fill = cairo::LinearGradient::new(c[0].0, c[0].1, c[3].0, c[3].1);
-    fill.add_color_stop_rgba(0.0, near.0, near.1, near.2, 0.86 * aa);
-    fill.add_color_stop_rgba(1.0, back.0, back.1, back.2, 0.6 * aa);
+    for (a, b, lift) in [(3, 0, 0.12), (0, 1, 0.2)] {
+        poly(cr, &[c[a], c[b], under[b], under[a]]);
+        pen::set_a(cr, t.bg.mix(t.fg, lift), aa);
+        let _ = cr.fill();
+    }
+    poly(cr, &c);
+    let (near, back) = (t.bg.mix(t.fg, 0.035), t.bg.mix(t.fg, 0.085));
+    let fill = cairo::LinearGradient::new(c[0].0, c[0].1, c[2].0, c[2].1);
+    fill.add_color_stop_rgba(0.0, near.0, near.1, near.2, 0.88 * aa);
+    fill.add_color_stop_rgba(1.0, back.0, back.1, back.2, 0.76 * aa);
     let _ = cr.set_source(&fill);
     let _ = cr.fill_preserve();
-    pen::set_a(cr, t.border, 0.9);
+    pen::set_a(cr, t.fg, 0.32);
     cr.set_line_width(1.0);
+    cr.set_line_join(cairo::LineJoin::Round);
     let _ = cr.stroke();
-    // A band of light across it, and light caught on its far and left
-    // edges.
-    cr.save().ok();
-    poly(cr, &c);
-    cr.clip();
-    let band = |x0: f64, x1: f64| {
-        [
-            g.p(g.w * x0, 0.0, z),
-            g.p(g.w * x1, 0.0, z),
-            g.p(g.w * (x1 - 0.22), D, z),
-            g.p(g.w * (x0 - 0.22), D, z),
-        ]
-    };
-    poly(cr, &band(0.34, 0.47));
-    pen::set_a(cr, t.fg, 0.035);
-    let _ = cr.fill();
-    poly(cr, &band(0.5, 0.53));
-    pen::set_a(cr, t.fg, 0.045);
-    let _ = cr.fill();
-    cr.restore().ok();
-    cr.move_to(c[0].0, c[0].1);
-    cr.line_to(c[3].0, c[3].1);
-    cr.line_to(c[2].0, c[2].1);
-    pen::set_a(cr, t.fg, 0.3);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-    let (a, b, e) = (g.p(0.0, 0.0, z), g.p(g.w, 0.0, z), g.p(g.w, D, z));
-    let drop = 5.0 * g.s;
-    poly(
-        cr,
-        &[
-            a,
-            b,
-            e,
-            (e.0, e.1 + drop),
-            (b.0, b.1 + drop),
-            (a.0, a.1 + drop),
-        ],
-    );
-    pen::set_a(cr, t.border, 0.9);
-    let _ = cr.fill();
-}
-
-/// The dotted posts that hold the sheets apart, at these corners.
-fn posts(cr: &cairo::Context, g: &Geo, at: &[(f64, f64)], z0: f64, z2: f64, t: &Tones) {
-    cr.save().ok();
-    cr.set_dash(&[1.0, 4.0], 0.0);
-    cr.set_line_width(1.0);
-    pen::set_a(cr, t.muted, 0.45);
-    for &(x, y) in at {
-        let (a, b) = (g.p(x, y, z0), g.p(x, y, z2));
-        cr.move_to(a.0.round() + 0.5, a.1);
-        cr.line_to(b.0.round() + 0.5, b.1);
-    }
-    let _ = cr.stroke();
-    cr.restore().ok();
 }
 
 /// Land or sea at a point of the world.
@@ -359,6 +511,12 @@ fn folder_of(path: &str, folders: &[Folder]) -> Option<usize> {
 fn spot(name: &str) -> u32 {
     name.bytes()
         .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+
+/// A number that stays the same for a tile of the files sheet.
+fn grain(c: usize, r: usize) -> u32 {
+    let k = (c as u32).wrapping_mul(73_856_093) ^ (r as u32).wrapping_mul(19_349_663);
+    (k ^ (k >> 13)).wrapping_mul(1_274_126_177) >> 8
 }
 
 /// The processes of one program, side by side on the programs sheet.
@@ -519,6 +677,10 @@ pub struct Strata {
     /// The land's dots for the map's frame and columns they were made for,
     /// each as a fraction of the sheet.
     land: RefCell<Option<Land>>,
+    /// What moves over the drawing as it was last drawn.
+    moving: RefCell<Vec<Moving>>,
+    /// The small pictures the moving things are made of, by colour.
+    lights: RefCell<HashMap<(u32, bool), gdk::Texture>>,
 }
 
 impl Default for Strata {
@@ -526,6 +688,8 @@ impl Default for Strata {
         Strata {
             born: Cell::new(0),
             land: RefCell::new(None),
+            moving: RefCell::default(),
+            lights: RefCell::default(),
         }
     }
 }
@@ -545,7 +709,7 @@ impl Strata {
         {
             return v.clone();
         }
-        let rows = FILE_ROWS;
+        let rows = LAND_ROWS;
         let mut v = Vec::new();
         for r in 0..rows {
             let fy = (r as f64 + 0.5) / rows as f64;
@@ -561,16 +725,54 @@ impl Strata {
         self.land.replace(Some((key, v.clone())));
         v
     }
+
+    /// The picture of a light in this colour: a soft dot, or a ring.
+    fn sprite(&self, ink: Rgb, round: bool) -> Option<gdk::Texture> {
+        let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0) as u32;
+        let key = (c(ink.0) << 16 | c(ink.1) << 8 | c(ink.2), round);
+        if let Some(t) = self.lights.borrow().get(&key) {
+            return Some(t.clone());
+        }
+        let px = if round { 128 } else { 32 };
+        let half = px as f64 / 2.0;
+        let mut img = cairo::ImageSurface::create(cairo::Format::ARgb32, px, px).ok()?;
+        {
+            let cr = cairo::Context::new(&img).ok()?;
+            if round {
+                cr.arc(half, half, half - 3.0, 0.0, std::f64::consts::TAU);
+                pen::set(&cr, ink);
+                cr.set_line_width(4.0);
+                let _ = cr.stroke();
+            } else {
+                let glow = cairo::RadialGradient::new(half, half, 0.0, half, half, half);
+                glow.add_color_stop_rgba(0.0, ink.0, ink.1, ink.2, 1.0);
+                glow.add_color_stop_rgba(0.35, ink.0, ink.1, ink.2, 0.75);
+                glow.add_color_stop_rgba(1.0, ink.0, ink.1, ink.2, 0.0);
+                let _ = cr.set_source(&glow);
+                let _ = cr.paint();
+            }
+        }
+        let t = super::canvas::texture(&mut img)?;
+        let mut kept = self.lights.borrow_mut();
+        // A few colours per theme; themes change while the window is open.
+        if kept.len() > 64 {
+            kept.clear();
+        }
+        kept.insert(key, t.clone());
+        Some(t)
+    }
 }
 
 /// A caption beside a sheet: its name with the key that opens it as a
-/// list, and what there is on it. Returns the box it takes.
+/// list, and what there is on it. It starts below `after`, where the one
+/// above it ends. Returns the box it takes.
 #[allow(clippy::too_many_arguments)]
 fn caption(
     cr: &cairo::Context,
     out: &mut Out,
     g: &Geo,
     z: f64,
+    after: f64,
     title: &str,
     key: &str,
     notes: &[(String, Rgb)],
@@ -586,34 +788,27 @@ fn caption(
         .iter()
         .map(|(text, ink)| (pen::text(&pc, text, NOTE, false), *ink))
         .collect();
-    // Left of the sheet's slanting edge. The edge leans away to the right
-    // going up, so each line has its own room: the name at the top the
-    // most, the last line the least.
-    let top = g.p(0.0, D, z).1 + 2.0;
-    let edge = |below: f64| g.ox + (D * KY * g.s - 2.0 - below) * KX / KY;
+    // Left of the sheet, its foot at the sheet's near corner. The edge leans
+    // away to the left going up, so the top line has the least room.
     let mut wide = nw + 17.0 + kw;
     let mut tall = nh + 2.0;
-    let mut x = (g.ox - 32.0 * g.s).min(edge(tall) - wide - 10.0);
     for (l, _) in &lines {
         let (lw, lh) = pen::size(l);
         tall += lh + 1.0;
-        x = x.min(edge(tall) - lw - 10.0);
         wide = wide.max(lw);
     }
-    let x = x.max(4.0);
+    let (near, far) = (g.p(0.0, 0.0, z), g.p(0.0, D, z));
+    let top = (near.1 - tall + 8.0).max(after);
+    let up = ((near.1 - top) / (near.1 - far.1)).clamp(0.0, 1.0);
+    let right = near.0 + (far.0 - near.0) * up - 14.0;
+    let x = (right - wide).max(4.0);
     // A line too long for its room even from the window's edge (the folder
     // being scanned can have any name) is cut short, never drawn over the
     // sheet.
-    if x <= 4.0 {
-        let mut below = nh + 2.0;
-        wide = nw + 17.0 + kw;
-        for (l, _) in &lines {
-            below += pen::size(l).1 + 1.0;
-            // Closer to the edge than a line with room keeps: 3 px, not 10.
-            pen::cap(l, edge(below) - 3.0 - x);
-            wide = wide.max(pen::size(l).0);
-        }
+    for (l, _) in &lines {
+        pen::cap(l, right - x);
     }
+    wide = wide.min(right - x).max(nw + 17.0 + kw);
     let mut y = top;
     out.text(&name, x, y, t.strong);
     let (bx, by, bw, bh) = (x + nw + 8.0, y + (nh - kh) / 2.0 - 1.0, kw + 9.0, kh + 2.0);
@@ -644,23 +839,76 @@ impl Painter for Strata {
         let m = app.model.borrow();
         let t = app.tones.get();
         let pc = out.pc.clone();
-        // Room under the files: a line for the folders' names, and one more
-        // for each folder too narrow to carry its own.
+        // What the sheets' names say beside them, a fact to a line: how wide
+        // that is decides where the sheets can start.
+        let mut groups = groups(&m);
+        let running: usize = groups.iter().map(|x| x.members.len()).sum();
+        let scanning = matches!(m.scan, ScanState::Running { .. });
+        let never = matches!(m.scan, ScanState::Never);
+        let threats = open_threats(&m);
+        let net_notes: Vec<(String, Rgb)> = crate::ui::text::net_summary(&m)
+            .split(" · ")
+            .map(|x| (x.to_string(), t.muted))
+            .collect();
+        let counted = m.processes.counted().count();
+        let program_notes = [if counted > 0 {
+            (format!("{counted} suspicious"), t.bad_text)
+        } else {
+            (
+                format!("{} running", m.processes.running.max(running)),
+                t.muted,
+            )
+        }];
+        let ink = if scanning {
+            t.accent
+        } else if threats.is_empty() {
+            t.muted
+        } else {
+            t.bad_text
+        };
+        let mut file_notes: Vec<(String, Rgb)> = crate::ui::text::files_lines(&m)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| (x, if i == 0 { ink } else { t.muted }))
+            .collect();
+        if let Some(left) = m.scan_progress.secs_left.filter(|_| scanning) {
+            file_notes.push((crate::ui::text::time_left(left), t.muted));
+        }
+        // The programs whose file is in none of these folders (`/usr`,
+        // `/opt`): a line of their own under the files, where their threads
+        // start, and a click away from the list of them.
+        let elsewhere = groups
+            .iter()
+            .filter(|x| {
+                x.members
+                    .first()
+                    .and_then(|p| p.path())
+                    .and_then(|p| folder_of(p, &m.folders))
+                    .is_none()
+            })
+            .count();
+        let system_line = format!("{elsewhere} system");
+        if elsewhere > 0 {
+            file_notes.push((format!("{system_line}   "), t.muted));
+        }
         let line = pen::size(&pen::text(&pc, "0", NOTE, false)).1;
         let g = {
-            let rough = Geo::fit(w, h, line * 2.0 + 10.0);
-            let cols = ((82.0 * rough.w / SHEET_MIN).round() as usize).max(20);
-            let narrow = strips(&m.folders, cols)
+            // In steps, so a count that gains a digit does not move the
+            // sheets; and never more than a quarter of the drawing, which
+            // only a path being scanned would ask for.
+            let widest = net_notes
                 .iter()
-                .zip(&m.folders)
-                .filter(|(n, f)| {
-                    let name = format!("{} {}", f.label, crate::ui::text::thousands(f.files));
-                    (**n as f64) * rough.w / cols as f64 * rough.s
-                        < pen::size(&pen::text(&pc, &name, NOTE, false)).0 + 16.0
-                })
-                .count();
-            Geo::fit(w, h, (narrow.max(1) as f64 + 1.0) * (line + 1.0) + 10.0)
+                .chain(&program_notes)
+                .chain(&file_notes)
+                .map(|(x, _)| pen::size(&pen::text(&pc, x, NOTE, false)).0)
+                .fold(line * 6.5, f64::max);
+            let left = ((widest + 10.0) / 24.0).ceil() * 24.0;
+            Geo::fit(w, h, left.min(w * 0.24), 2.4 * line)
         };
+
+        // Thousands of small tiles: the quick way to smooth an edge takes half
+        // the time and looks the same at this size.
+        cr.set_antialias(cairo::Antialias::Fast);
 
         // The opening: the sheets slide apart, then the threads come in.
         let now = super::now_us();
@@ -707,18 +955,16 @@ impl Painter for Strata {
         };
         let focused = sel_proc.is_some() || sel_place.is_some() || hl.is_some();
 
-        let mut groups = groups(&m);
-        let running: usize = groups.iter().map(|x| x.members.len()).sum();
         let cols = arrange(&mut groups, (g.w / CELL).round() as usize);
         let cw = g.w / cols as f64;
         // A program's cell, by its column and its row.
         let cell = |at: (usize, usize)| -> (f64, f64, f64, f64) {
             let (c, r) = (at.0 as f64, at.1 as f64);
             (
-                c * cw + cw * 0.19,
-                r * 31.1 + 7.0,
-                c * cw + cw * 0.81,
-                r * 31.1 + 25.0,
+                c * cw + cw * 0.5 - 5.4,
+                r * 31.1 + 9.0,
+                c * cw + cw * 0.5 + 5.4,
+                r * 31.1 + 22.0,
             )
         };
         let colour = |x: &Group| -> Rgb {
@@ -731,12 +977,10 @@ impl Painter for Strata {
             }
         };
 
-        posts(cr, &g, &[(0.0, D), (g.w, D)], z0, z2, &t);
+        let mut moving: Vec<Moving> = Vec::new();
 
         // ------------------------------------------------------------ files
         plate(cr, &g, z0, &t);
-        let scanning = matches!(m.scan, ScanState::Running { .. });
-        let never = matches!(m.scan, ScanState::Never);
         let frac = if scanning { app.scan_fraction() } else { 0.0 };
         let fcols = ((82.0 * g.w / SHEET_MIN).round() as usize).max(20);
         let fw = g.w / fcols as f64;
@@ -745,78 +989,43 @@ impl Painter for Strata {
         let row = D / FILE_ROWS as f64;
         let file_cell = |c: usize, r: usize| -> (f64, f64, f64, f64) {
             (
-                c as f64 * fw + 0.9,
-                r as f64 * row + 2.5,
-                (c + 1) as f64 * fw - 0.9,
-                (r + 1) as f64 * row - 2.5,
+                (c as f64 + 0.15) * fw,
+                (r as f64 + 0.15) * row,
+                (c as f64 + 0.85) * fw,
+                (r as f64 + 0.85) * row,
             )
         };
-        let threats = open_threats(&m);
         // The sheets' names, first: every other name keeps clear of them.
         let mut taken: Vec<(f64, f64, f64, f64)> = Vec::new();
-        // What the window's summaries say, a fact to a line.
-        let net: Vec<(String, Rgb)> = crate::ui::text::net_summary(&m)
-            .split(" · ")
-            .map(|x| (x.to_string(), t.muted))
-            .collect();
-        let b = caption(cr, out, &g, z2, "Network", "1", &net, &t, false);
+        let b = caption(cr, out, &g, z2, 0.0, "Network", "1", &net_notes, &t, false);
         out.link(Shape::Rect(b.0, b.1, b.2, b.3), Cmd::OpenPlaces);
         taken.push(b);
-        let counted = m.processes.counted().count();
-        let note = if counted > 0 {
-            (format!("{counted} suspicious"), t.bad_text)
-        } else {
-            (
-                format!("{} running", m.processes.running.max(running)),
-                t.muted,
-            )
-        };
         let b = caption(
             cr,
             out,
             &g,
             z1,
+            b.1 + b.3,
             "Programs",
             "2",
-            &[note],
+            &program_notes,
             &t,
             matches!(sel, Some(Target::Programs)),
         );
         out.hit(Target::Programs, Shape::Rect(b.0, b.1, b.2, b.3));
         taken.push(b);
-        let ink = if scanning {
-            t.accent
-        } else if threats.is_empty() {
-            t.muted
-        } else {
-            t.bad_text
-        };
-        let mut note: Vec<(String, Rgb)> = crate::ui::text::files_lines(&m)
-            .into_iter()
-            .enumerate()
-            .map(|(i, x)| (x, if i == 0 { ink } else { t.muted }))
-            .collect();
-        if let Some(left) = m.scan_progress.secs_left.filter(|_| scanning) {
-            note.push((crate::ui::text::time_left(left), t.muted));
-        }
-        // The programs whose file is in none of these folders (`/usr`,
-        // `/opt`): a line of their own under the files, where their threads
-        // start, and a click away from the list of them.
-        let elsewhere = groups
-            .iter()
-            .filter(|x| {
-                x.members
-                    .first()
-                    .and_then(|p| p.path())
-                    .and_then(|p| folder_of(p, &m.folders))
-                    .is_none()
-            })
-            .count();
-        let system_line = format!("{elsewhere} system");
-        if elsewhere > 0 {
-            note.push((system_line.clone(), t.muted));
-        }
-        let b = caption(cr, out, &g, z0, "Files", "3", &note, &t, false);
+        let b = caption(
+            cr,
+            out,
+            &g,
+            z0,
+            b.1 + b.3,
+            "Files",
+            "3",
+            &file_notes,
+            &t,
+            false,
+        );
         // Where the threads of those programs start: a mark after the line.
         let mut system_at = None;
         if elsewhere > 0 {
@@ -837,61 +1046,70 @@ impl Painter for Strata {
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         let mut small: Vec<(usize, f64)> = Vec::new();
-        // Where names stand under the sheet's front, a row at a time.
-        let mut rows: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
+        // Where names stand under the sheet's front.
+        let mut rows: Vec<(f64, f64, f64, f64)> = Vec::new();
         let mut c0 = 0;
         for (i, f) in m.folders.iter().enumerate() {
             let c1 = c0 + widths[i];
             starts.push(c0);
             let ft = Target::Folder(f.path.clone());
             let mine = sel_folder == Some(i);
-            let mut a = if never || !f.counted { 0.14 } else { 0.3 };
+            let mut a = if never || !f.counted { 0.15 } else { 0.27 };
             if mine || app.is_hover(&ft) {
                 a += 0.2;
             } else if sel_folder.is_some() {
                 a *= 0.6;
             }
-            for (from, to, lit) in [
-                (c0, done.clamp(c0, c1), true),
-                (done.clamp(c0, c1), c1, false),
-            ] {
-                for c in from..to {
+            // Tiles in three greys and here and there a gap: files, not a
+            // grid. Always the same ones, so nothing flickers.
+            for shade in 0..3u32 {
+                for c in done.clamp(c0, c1)..c1 {
                     for r in 0..FILE_ROWS {
-                        let (x0, y0, x1, y1) = file_cell(c, r);
-                        poly(cr, &g.corners(x0, y0, x1, y1, z0));
+                        let k = grain(c, r);
+                        if k % 3 == shade && !k.is_multiple_of(19) {
+                            let (x0, y0, x1, y1) = file_cell(c, r);
+                            poly(cr, &g.corners(x0, y0, x1, y1, z0));
+                        }
                     }
                 }
-                if lit {
-                    pen::set_a(cr, t.accent, 0.62);
-                } else {
-                    pen::set_a(cr, t.fg, a);
+                pen::set_a(cr, t.fg, a * (0.74 + 0.28 * shade as f64));
+                let _ = cr.fill();
+            }
+            // What the scan has been over, brightest right behind it.
+            for c in c0..done.clamp(c0, c1) {
+                for r in (0..FILE_ROWS).filter(|&r| !grain(c, r).is_multiple_of(19)) {
+                    let (x0, y0, x1, y1) = file_cell(c, r);
+                    poly(cr, &g.corners(x0, y0, x1, y1, z0));
                 }
+                let near = 1.0 - ((done - c) as f64 / (fcols as f64 * 0.2)).min(1.0);
+                pen::set_a(cr, t.accent, 0.36 + 0.6 * near * near);
                 let _ = cr.fill();
             }
             let (x0, x1) = (c0 as f64 * fw, c1 as f64 * fw);
             let q = g.corners(x0, 0.0, x1, D, z0);
             // Where one folder ends and the next begins: a clear channel
-            // across the sheet with a line down it, and each folder its own
-            // length of the sheet's front edge, so they are told apart
-            // without pointing at them.
+            // across the sheet, and each folder its own length of the
+            // sheet's front edge, so they are told apart without pointing at
+            // them.
             if i > 0 {
                 let (a, b) = (g.p(x0, 0.0, z0), g.p(x0, D, z0));
                 cr.move_to(a.0, a.1);
                 cr.line_to(b.0, b.1);
                 pen::set_a(cr, t.bg.mix(t.fg, 0.07), pen::area_alpha());
-                cr.set_line_width(4.6);
-                let _ = cr.stroke_preserve();
-                pen::set_a(cr, t.fg, 0.6);
-                cr.set_line_width(1.0);
+                cr.set_line_width(4.6 * g.s);
                 let _ = cr.stroke();
             }
             let inset = |edge: bool| if edge { 0.0 } else { 2.2 };
-            let (la, lb) = (
-                g.p(x0 + inset(i == 0), 0.0, z0),
-                g.p(x1 - inset(i + 1 == m.folders.len()), 0.0, z0),
+            let (lx0, lx1) = (x0 + inset(i == 0), x1 - inset(i + 1 == m.folders.len()));
+            poly(
+                cr,
+                &[
+                    g.p(lx0, 0.0, z0),
+                    g.p(lx1, 0.0, z0),
+                    g.p(lx1, 0.0, z0 - THICK),
+                    g.p(lx0, 0.0, z0 - THICK),
+                ],
             );
-            let drop = 5.0 * g.s;
-            poly(cr, &[la, lb, (lb.0, lb.1 + drop), (la.0, la.1 + drop)]);
             let lip = if mine || app.is_hover(&ft) {
                 0.62
             } else if sel_folder.is_some() {
@@ -918,6 +1136,18 @@ impl Painter for Strata {
             for k in 0..own.min(6) {
                 let c = c0 + (widths[i] * 9 / 20 + k).min(widths[i] - 1);
                 let (ax, ay, bx, by) = file_cell(c, 8);
+                let at = g.p((ax + bx) / 2.0, (ay + by) / 2.0, z0);
+                if k == 0 {
+                    pool(cr, at, 46.0 * g.s, t.bad, 0.5, &t);
+                    moving.push(Moving::Beat {
+                        at,
+                        r: 34.0 * g.s,
+                        ink: t.bad,
+                        a: 0.9,
+                        speed: 0.6,
+                        phase: phase(&f.path),
+                    });
+                }
                 poly(cr, &g.corners(ax - 0.6, ay - 0.8, bx + 0.6, by + 0.8, z0));
                 pen::set(cr, t.bad);
                 let _ = cr.fill();
@@ -929,12 +1159,12 @@ impl Painter for Strata {
             let (nw, _) = pen::size(&name);
             let (kw, _) = pen::size(&count);
             let front = g.p(x0, 0.0, z0);
-            if (x1 - x0) * g.s >= nw + kw + 16.0 {
-                let y = front.1 + 9.0 * g.s + 2.0;
+            if g.p(x1, 0.0, z0).0 - front.0 >= nw + kw + 16.0 {
+                let y = front.1 + THICK * g.s + 5.0;
                 out.text(&name, front.0, y, if bad { t.bad_text } else { t.strong });
                 out.text(&count, front.0 + nw + 7.0, y, t.muted);
                 folder_hits.push((ft, Shape::Rect(front.0, y, nw + kw + 7.0, 16.0)));
-                rows[0].push((front.0, front.0 + nw + kw + 7.0));
+                rows.push((front.0, y, nw + kw + 7.0, 16.0));
             } else {
                 small.push((i, (x0 + x1) / 2.0));
             }
@@ -948,39 +1178,59 @@ impl Painter for Strata {
         }
         // The narrow strips' names: each under its own strip, on the first
         // row where it has room, on a short leader. Never across the sheet.
-        let mut far = 0.0f64;
-        for &(i, mid) in &small {
+        // Their names go to the left, where the front is lower, the leftmost
+        // strip first: so no leader has to pass another's name. Where there
+        // is no room on the left they go to the right, the other way round.
+        let width_of = |i: usize| {
             let f = &m.folders[i];
-            let ft = Target::Folder(f.path.clone());
             let name = pen::text(&pc, &f.label, NOTE, false);
             let count = pen::text(&pc, &crate::ui::text::thousands(f.files), NOTE, false);
-            let (nw, nh) = pen::size(&name);
-            let (kw, _) = pen::size(&count);
+            (pen::size(&name).0, pen::size(&count).0, name, count)
+        };
+        let to_left = |&(i, mid): &(usize, f64)| {
+            let (nw, kw, _, _) = width_of(i);
+            g.p(mid, 0.0, z0).0 - 6.0 - (nw + kw + 7.0) >= g.p(0.0, 0.0, z0).0
+        };
+        let (lefts, mut rights): (Vec<_>, Vec<_>) = small.into_iter().partition(to_left);
+        rights.reverse();
+        let sides = lefts
+            .into_iter()
+            .map(|x| (x, false))
+            .chain(rights.into_iter().map(|x| (x, true)));
+        for ((i, mid), right) in sides {
+            let f = &m.folders[i];
+            let ft = Target::Folder(f.path.clone());
+            let (nw, kw, name, count) = width_of(i);
+            let nh = pen::size(&name).1;
             let full = nw + kw + 7.0;
             let from = g.p(mid, 0.0, z0);
             let x = from.0.round() + 0.5;
-            // To the right of its leader, or to the left where the drawing
-            // ends.
-            let right = x + 6.0 + full <= w - 8.0;
             let lx = if right { x + 6.0 } else { x - 6.0 - full };
-            let free = |row: &Vec<(f64, f64)>| {
-                row.iter()
-                    .all(|&(a, b)| lx + full + 10.0 < a || b + 10.0 < lx)
+            // Under the sheet's front all along the name, then down a step
+            // at a time until the name and its leader are clear.
+            let front = |x: f64| {
+                let (a, b) = (g.p(0.0, 0.0, z0), g.p(g.w, 0.0, z0));
+                a.1 + (b.1 - a.1) * ((x - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)
             };
-            let r = (0..rows.len())
-                .find(|&r| free(&rows[r]))
-                .unwrap_or_else(|| {
-                    rows.push(Vec::new());
-                    rows.len() - 1
-                });
-            rows[r].push((lx.min(x), (lx + full).max(x)));
-            // The leader passes the rows above it: they keep clear of it.
-            for row in rows.iter_mut().take(r) {
-                row.push((x - 2.0, x + 2.0));
-            }
-            let ly = from.1 + 9.0 * g.s + 2.0 + r as f64 * (nh + 3.0);
+            let under = THICK * g.s + 5.0;
+            let start = front(lx).max(from.1) + under;
+            let clear = |ly: &f64| {
+                let name = (lx - 5.0, *ly, full + 10.0, nh);
+                let leader = (x - 2.0, from.1 + under, 4.0, *ly - from.1 - under);
+                !rows
+                    .iter()
+                    .any(|r| overlaps(*r, name) || overlaps(*r, leader))
+            };
+            let last = (h - nh).max(start);
+            let ly = (0..40)
+                .map(|k| start + k as f64 * 3.0)
+                .find(clear)
+                .unwrap_or(last)
+                .min(last);
+            rows.push((lx, ly, full, nh));
+            rows.push((x - 2.0, from.1 + under, 4.0, ly - from.1 - under));
             let level = (ly + nh / 2.0).round() + 0.5;
-            cr.move_to(x, from.1 + 6.0 * g.s);
+            cr.move_to(x, from.1 + THICK * g.s + 2.0);
             cr.line_to(x, level);
             cr.line_to(if right { lx - 2.0 } else { lx + full + 2.0 }, level);
             pen::set_a(cr, t.muted, 0.7);
@@ -990,7 +1240,6 @@ impl Painter for Strata {
             out.text(&name, lx, ly, if bad { t.bad_text } else { t.strong });
             out.text(&count, lx + nw + 7.0, ly, t.muted);
             folder_hits.push((ft, Shape::Rect(lx, ly, full, nh)));
-            far = far.max(ly + nh);
         }
         // The scan: a line across the sheet where it is, and its light.
         if scanning {
@@ -1003,14 +1252,19 @@ impl Painter for Strata {
             poly(cr, &[a, b, (b.0, b.1 - up), (a.0, a.1 - up)]);
             let _ = cr.set_source(&glow);
             let _ = cr.fill();
-            cr.move_to(a.0, a.1);
-            cr.line_to(b.0, b.1);
-            pen::set(cr, t.accent);
-            cr.set_line_width(1.6);
-            let _ = cr.stroke();
+            for (wide, ink, a_) in [
+                (8.0, t.accent, 0.28),
+                (1.6, t.accent.mix(t.strong, 0.6), 1.0),
+            ] {
+                cr.move_to(a.0, a.1);
+                cr.line_to(b.0, b.1);
+                pen::set_a(cr, ink, a_);
+                cr.set_line_width(wide);
+                let _ = cr.stroke();
+            }
         }
         // The quarantine: a tray beside the sheet, a cell for each file held.
-        let (tx0, tx1, td) = (g.w + 30.0, g.w + 70.0, 60.0);
+        let (tx0, tx1, td) = (g.w + TRAY.0, g.w + TRAY.1, TRAY.2);
         let tray = g.corners(tx0, 0.0, tx1, td, z0);
         cr.save().ok();
         cr.set_dash(&[3.0, 3.0], 0.0);
@@ -1038,12 +1292,22 @@ impl Painter for Strata {
         let n = pen::text(&pc, &m.quarantine.len().to_string(), NOTE, false);
         let (hw, hh) = pen::size(&held);
         let (cw, _) = pen::size(&n);
-        let at = g.p(tx0, td, z0);
-        // Inside the drawing, also where the tray reaches its edge.
-        let (lx, ly) = (
-            (at.0 + 4.0).min(w - hw - cw - 13.0).max(4.0),
-            at.1 - hh - 4.0,
-        );
+        let at = g.p(tx1, 0.0, z0);
+        // Under the tray, clear of the last folders' names; over it when
+        // they leave no room there.
+        let lx = g.p(tx0, 0.0, z0).0.min(w - hw - cw - 13.0).max(4.0);
+        // And of the sheet's own corner.
+        let corner = g.p(g.w, 0.0, z0);
+        rows.push((corner.0 - 40.0, corner.1 - 20.0, 40.0, 26.0 + THICK * g.s));
+        let ly = (0..30)
+            .map(|k| at.1 + 6.0 + k as f64 * 4.0)
+            .take_while(|y| y + hh <= h)
+            .find(|y| {
+                !rows
+                    .iter()
+                    .any(|r| overlaps(*r, (lx - 6.0, *y, hw + cw + 18.0, hh)))
+            })
+            .unwrap_or(g.p(tx1, td, z0).1 - hh - 4.0);
         let some = !m.quarantine.is_empty();
         out.text(&held, lx, ly, if some { t.strong } else { t.muted });
         out.text(&n, lx + hw + 7.0, ly, t.muted);
@@ -1062,8 +1326,8 @@ impl Painter for Strata {
             Some((i, c, 3 + (k as usize / 7) % (FILE_ROWS - 6)))
         };
         let pillar_foot = |x: &Group| -> (f64, f64) {
-            let (x0, y0, x1, _) = cell(x.cells[0]);
-            g.p((x0 + x1) / 2.0, y0, z1)
+            let (x0, y0, x1, y1) = cell(x.cells[0]);
+            g.p((x0 + x1) / 2.0, (y0 + y1) / 2.0, z1)
         };
         for x in &groups {
             // A thread for what talks, works or counts, and for what is
@@ -1082,7 +1346,7 @@ impl Painter for Strata {
             let threaded = x.bad || x.conns > 0 || x.cpu >= 10.0 || pointed;
             // A program from elsewhere has its thread from the line that
             // counts them, quieter: it passes the captions.
-            let (cell, from, quiet) = match (seed_of(x), system_at) {
+            let (tile, from, quiet) = match (seed_of(x), system_at) {
                 (Some((_, c, r)), _) => {
                     let (x0, y0, x1, y1) = file_cell(c, r);
                     let from = g.p((x0 + x1) / 2.0, (y0 + y1) / 2.0, z0);
@@ -1098,7 +1362,12 @@ impl Painter for Strata {
             } else {
                 1.0
             };
-            if let Some((x0, y0, x1, y1)) = cell {
+            if let Some((x0, y0, x1, y1)) = tile {
+                if threaded {
+                    let ink = if x.conns > 0 || x.bad { col } else { t.strong };
+                    let r = if x.bad { 44.0 } else { 26.0 };
+                    pool(cr, from, r * g.s, ink, 0.4 * fade, &t);
+                }
                 poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
                 if x.conns > 0 || x.bad {
                     pen::set_a(cr, col, fade);
@@ -1110,21 +1379,37 @@ impl Painter for Strata {
             if !threaded {
                 continue;
             }
-            let to = pillar_foot(x);
-            if x.bad {
-                rise(cr, from, to);
-                pen::set_a(cr, col, 0.2 * fade * threads);
-                cr.set_line_width(6.0);
-                let _ = cr.stroke();
+            let path = match tile {
+                Some((x0, y0, x1, y1)) => {
+                    let (fx, fy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                    let (px0, py0, px1, py1) = cell(x.cells[0]);
+                    let (px, py) = ((px0 + px1) / 2.0, (py0 + py1) / 2.0);
+                    let bend = (z1 - z0) * 0.62;
+                    g.curve([
+                        (fx, fy, z0),
+                        (fx, fy, z0 + bend),
+                        (px, py, z1 - bend),
+                        (px, py, z1),
+                    ])
+                }
+                None => rise(from, pillar_foot(x)),
+            };
+            // In the program's own colour when it talks, in plain light when
+            // it only works.
+            let ink = if x.conns > 0 || x.bad { col } else { t.muted };
+            let wide = if x.bad { 1.6 } else { 0.9 };
+            strand(cr, &path, threads, ink, 0.85 * fade * quiet, wide, &t);
+            if fade == 1.0 {
+                let a = 0.95 * quiet.max(0.55);
+                moving.push(light(
+                    &path,
+                    ink.mix(t.strong, 0.6),
+                    a,
+                    wide,
+                    0.3,
+                    phase(x.name),
+                ));
             }
-            rise(cr, from, to);
-            pen::set_a(
-                cr,
-                col,
-                if x.bad { 1.0 } else { 0.75 } * fade * threads * quiet,
-            );
-            cr.set_line_width(if x.bad { 2.0 } else { 1.1 });
-            let _ = cr.stroke();
         }
 
         // --------------------------------------------------------- programs
@@ -1136,12 +1421,41 @@ impl Painter for Strata {
         }
         for (i, _) in stands.iter().enumerate().filter(|(_, s)| !**s) {
             let (x0, y0, x1, y1) = cell((i / ROWS, i % ROWS));
-            poly(cr, &g.corners(x0, y0, x1, y1, z1));
+            let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            poly(cr, &g.corners(x - 1.4, y - 1.4, x + 1.4, y + 1.4, z1));
         }
-        pen::set_a(cr, t.fg, if focused { 0.05 } else { 0.08 });
+        pen::set_a(cr, t.fg, if focused { 0.12 } else { 0.2 });
         let _ = cr.fill();
-        // Every process: a cell, and a pillar as tall as it is busy. Drawn
-        // from the back row to the front, so the near ones stand before.
+        // The light a program that talks throws on the floor around it.
+        for x in groups.iter().filter(|x| x.bad || x.conns > 0) {
+            let fade = if !focused || stands_out(x.name) {
+                1.0
+            } else {
+                0.15
+            };
+            let n = x.cells.len() as f64;
+            let mid = x.cells.iter().fold((0.0, 0.0), |a, at| {
+                let (x0, y0, x1, y1) = cell(*at);
+                (a.0 + (x0 + x1) / 2.0 / n, a.1 + (y0 + y1) / 2.0 / n)
+            });
+            let r = 46.0 + 9.0 * n.sqrt() + if x.bad { 40.0 } else { 0.0 };
+            let a = if x.bad { 0.5 } else { 0.3 };
+            pool(cr, g.p(mid.0, mid.1, z1), r * g.s, colour(x), a * fade, &t);
+            if x.bad && fade == 1.0 {
+                moving.push(Moving::Beat {
+                    at: pillar_foot(x),
+                    r: 40.0 * g.s,
+                    ink: t.bad,
+                    a: 0.9,
+                    speed: 0.6,
+                    phase: phase(x.name),
+                });
+            }
+        }
+        // Every process: a block as tall as it is busy. The ones that do
+        // nothing are all alike and hide nothing, so they are drawn together,
+        // a colour at a time. The others from the back row to the front, so
+        // the near ones stand before.
         let mut standing: Vec<((usize, usize), usize, usize)> = Vec::new();
         for (gi, x) in groups.iter().enumerate() {
             for (mi, at) in x.cells.iter().enumerate() {
@@ -1149,7 +1463,37 @@ impl Painter for Strata {
             }
         }
         standing.sort_by_key(|&(at, _, _)| (std::cmp::Reverse(at.1), at.0));
-        let mut heads: Vec<Option<(f64, f64)>> = vec![None; groups.len()];
+        let mut heads: Vec<Option<(f64, f64, f64)>> = vec![None; groups.len()];
+        let mut idle: Vec<(Rgb, Vec<[f64; 4]>)> = Vec::new();
+        let sides = |c: [f64; 4], hz: f64| -> [[(f64, f64); 4]; 3] {
+            let [x0, y0, x1, y1] = c;
+            let foot = g.corners(x0, y0, x1, y1, z1);
+            let top = g.corners(x0, y0, x1, y1, z1 + hz);
+            let (a, b) = if g.left_of(x0) { (3, 0) } else { (1, 2) };
+            [
+                [foot[a], foot[b], top[b], top[a]],
+                [foot[0], foot[1], top[1], top[0]],
+                top,
+            ]
+        };
+        let block = |ink: Rgb, of: &[[[(f64, f64); 4]; 3]]| {
+            let faces = [
+                ink.mix(t.bg, 0.6),
+                ink.mix(t.bg, 0.3),
+                ink.mix(t.strong, 0.22),
+            ];
+            for (i, face) in faces.into_iter().enumerate() {
+                for b in of {
+                    poly(cr, &b[i]);
+                }
+                pen::set(cr, face);
+                let _ = cr.fill();
+            }
+        };
+        let mut busy: Vec<([f64; 4], f64, Rgb)> = Vec::new();
+        // Drawn over the blocks: what is held still, picked or in focus.
+        let mut frozen: Vec<[(f64, f64); 4]> = Vec::new();
+        let mut marked: Vec<[(f64, f64); 4]> = Vec::new();
         let mut prog_hits: Vec<(Target, Shape)> = Vec::new();
         for &(at, gi, mi) in &standing {
             let x = &groups[gi];
@@ -1158,7 +1502,6 @@ impl Painter for Strata {
             let col = colour(x);
             let mine = sel_proc.is_some_and(|s| s.key == p.key);
             let lit = !focused || stands_out(x.name);
-            let fade = if lit { 1.0 } else { 0.2 };
             let hover = app.is_hover(&pt);
             let (x0, y0, x1, y1) = cell(at);
             let mut hz = tall(p.cpu, g.gap * 0.5);
@@ -1168,57 +1511,69 @@ impl Painter for Strata {
             let quiet = x.conns == 0 && !x.bad;
             let base = if quiet { t.fg } else { col };
             let foot = g.corners(x0, y0, x1, y1, z1);
-            if hz == 0.0 {
-                poly(cr, &foot);
-                let a = if quiet { 0.2 } else { 0.6 } + if hover { 0.25 } else { 0.0 };
-                pen::set_a(cr, base, a * fade);
-                let _ = cr.fill();
+            // The quiet ones step back: solid, but nearer the ground's colour.
+            let face = if quiet {
+                t.bg.mix(t.fg, if hz == 0.0 { 0.3 } else { 0.5 })
+            } else if hz == 0.0 {
+                base.mix(t.bg, 0.3)
             } else {
-                let top = g.corners(x0, y0, x1, y1, z1 + hz);
-                let a = (if quiet { 0.55 } else { 1.0 }) * fade;
-                let face = if hover { base.mix(t.strong, 0.3) } else { base };
-                // The side, the front, the top.
-                poly(cr, &[foot[1], foot[2], top[2], top[1]]);
-                pen::set_a(cr, face.mix(t.bg, 0.55), a);
-                let _ = cr.fill();
-                poly(cr, &[foot[0], foot[1], top[1], top[0]]);
-                pen::set_a(cr, face.mix(t.bg, 0.28), a);
-                let _ = cr.fill();
-                poly(cr, &top);
-                pen::set_a(cr, face.mix(t.strong, 0.12), a);
-                let _ = cr.fill();
-                prog_hits.push((
-                    pt.clone(),
-                    Shape::Rect(
-                        top[0].0,
-                        top[0].1,
-                        top[1].0 - top[0].0,
-                        foot[0].1 - top[0].1,
-                    ),
-                ));
-                prog_hits.push((pt.clone(), Shape::Quad(top)));
+                base
+            };
+            let face = if hover {
+                face.mix(t.strong, 0.35)
+            } else if lit {
+                face
+            } else {
+                face.mix(t.bg, 0.7)
+            };
+            let c = [x0, y0, x1, y1];
+            if hz == 0.0 {
+                hz = NUB;
+                match idle.iter_mut().find(|i| i.0 == face) {
+                    Some(i) => i.1.push(c),
+                    None => idle.push((face, vec![c])),
+                }
+            } else {
+                busy.push((c, hz, face));
+                let [side, front, _] = sides(c, hz);
+                prog_hits.push((pt.clone(), Shape::Quad(side)));
+                prog_hits.push((pt.clone(), Shape::Quad(front)));
             }
+            let top = g.corners(x0, y0, x1, y1, z1 + hz);
+            prog_hits.push((pt.clone(), Shape::Quad(top)));
             if p.paused {
-                // Held still: its outline only, like ice around it.
-                let top = g.corners(x0, y0, x1, y1, z1 + hz);
-                poly(cr, &[foot[0], foot[1], top[1], top[0]]);
-                poly(cr, &top);
-                pen::set_a(cr, t.strong, 0.8 * fade);
-                cr.set_line_width(1.0);
-                let _ = cr.stroke();
+                // Held still: its outline, like ice around it.
+                let [side, front, top] = sides(c, hz);
+                frozen.extend([side, front, top]);
             }
             if mine || app.is_focus(&pt) {
-                poly(cr, &g.corners(x0 - 1.5, y0 - 2.0, x1 + 1.5, y1 + 2.0, z1));
-                pen::set(cr, t.accent);
-                cr.set_line_width(1.2);
-                let _ = cr.stroke();
+                marked.push(g.corners(x0 - 2.5, y0 - 3.0, x1 + 2.5, y1 + 3.0, z1));
             }
             prog_hits.push((pt, Shape::Quad(foot)));
             // The group's name goes over its leader.
             if mi == 0 {
-                heads[gi] = Some(g.p((x0 + x1) / 2.0, (y0 + y1) / 2.0, z1 + hz));
+                heads[gi] = Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0, z1 + hz));
             }
         }
+        for q in &marked {
+            poly(cr, q);
+        }
+        pen::set(cr, t.accent);
+        cr.set_line_width(1.4);
+        let _ = cr.stroke();
+        for (ink, of) in &idle {
+            let of: Vec<_> = of.iter().map(|c| sides(*c, NUB)).collect();
+            block(*ink, &of);
+        }
+        for (c, hz, ink) in &busy {
+            block(*ink, &[sides(*c, *hz)]);
+        }
+        for q in &frozen {
+            poly(cr, q);
+        }
+        pen::set_a(cr, t.strong, 0.8);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
         // The near pillars are in the way of the far ones: they answer first.
         prog_hits.reverse();
 
@@ -1238,10 +1593,11 @@ impl Painter for Strata {
                 std::cmp::Reverse(x.conns),
             )
         });
-        let mut tips: Vec<Option<(f64, f64)>> = vec![None; groups.len()];
         for i in order {
             let x = &groups[i];
-            let Some(head) = heads[i] else { continue };
+            let Some(head) = heads[i].map(|at| g.p(at.0, at.1, at.2)) else {
+                continue;
+            };
             let name = pen::text(&pc, x.name, NOTE, true);
             let use_ = pen::text(&pc, &format!("{}%", x.cpu.round() as u32), NOTE, false);
             let (nw, nh) = pen::size(&name);
@@ -1290,7 +1646,6 @@ impl Painter for Strata {
                     Shape::Rect(b.0, b.1, b.2, b.3),
                 ),
             );
-            tips[i] = Some((head.0, b.1 - 2.0));
         }
 
         // ---------------------------------------------------------- network
@@ -1306,7 +1661,7 @@ impl Painter for Strata {
         let placed = m.places.iter().any(|p| p.at.is_some()) || m.home.is_some();
         if placed {
             // The lines of the world, then its land.
-            pen::set_a(cr, t.muted, 0.16);
+            pen::set_a(cr, t.muted, 0.1);
             cr.set_line_width(1.0);
             let step = if fr[2] - fr[0] > 200.0 { 30.0 } else { 20.0 };
             let mut lon = (fr[0] / step).ceil() * step;
@@ -1327,13 +1682,13 @@ impl Painter for Strata {
                 lat += step;
             }
             let _ = cr.stroke();
-            let dots = self.land(fr, (114.0 * g.w / SHEET_MIN).round() as usize);
-            let r = (0.95 * g.s).max(0.7);
+            let dots = self.land(fr, (g.w / 7.6).round() as usize);
+            let r = 1.45;
             for (fx, fy) in dots {
-                let (x, y) = g.p(fx as f64 * g.w, fy as f64 * D, z2);
-                cr.rectangle(x - r, y - r, r * 2.0, r * 2.0);
+                let (x, y) = (fx as f64 * g.w, fy as f64 * D);
+                poly(cr, &g.corners(x - r, y - r * 1.5, x + r, y + r * 1.5, z2));
             }
-            pen::set_a(cr, t.fg, 0.5);
+            pen::set_a(cr, t.fg, 0.46);
             let _ = cr.fill();
         } else {
             let l = pen::text(&pc, "Where these places are is not known yet", NOTE, false);
@@ -1341,36 +1696,18 @@ impl Painter for Strata {
             let mid = g.p(g.w / 2.0, D * 0.25, z2);
             out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
         }
-        // This computer: where every thread from below arrives.
+        // This computer's own place.
         let home_at = m.home.map(map).unwrap_or((g.w / 2.0, D / 2.0));
         let home = g.p(home_at.0, home_at.1, z2);
 
         // ---------------------------------------------- programs to network
-        for (i, x) in groups.iter().enumerate() {
-            if x.conns == 0 {
-                continue;
-            }
-            let Some(from) = tips[i].or(heads[i]) else {
-                continue;
-            };
-            let fade = if !focused || stands_out(x.name) {
-                1.0
-            } else {
-                0.15
-            };
-            let col = colour(x);
-            let wide = 0.9 + (x.conns as f64).sqrt() * 0.3;
-            rise(cr, from, home);
-            pen::set_a(cr, col, 0.18 * fade * threads);
-            cr.set_line_width(wide + 4.0);
-            let _ = cr.stroke();
-            rise(cr, from, home);
-            pen::set_a(cr, col, fade * threads);
-            cr.set_line_width(wide);
-            let _ = cr.stroke();
-        }
-
-        // Arcs from this computer to every place, the busiest drawn last.
+        let named: HashMap<&str, usize> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (x.name, i))
+            .collect();
+        // An arc from every program to each place it talks to, the busiest
+        // place drawn last.
         let mut place_hits: Vec<(Target, Shape)> = Vec::new();
         let mut order: Vec<&Place> = m.places.iter().filter(|p| p.at.is_some()).collect();
         order.sort_by_key(|p| p.connections);
@@ -1392,43 +1729,42 @@ impl Painter for Strata {
             if hover && !app.is_sel(&pt) {
                 col = col.mix(t.strong, 0.3);
             }
-            let dist = (q.0 - home_at.0).hypot(q.1 - home_at.1);
-            // As high as the distance asks, and never out of the drawing.
-            let mid = g.p((q.0 + home_at.0) / 2.0, (q.1 + home_at.1) / 2.0, z2);
-            let lift = (26.0 + dist * 0.34)
-                .min(150.0)
-                .min((mid.1 - 8.0) / g.s)
-                .max(8.0);
             let grow = app.arc_progress(&p.label) * threads;
-            let steps = 28;
-            let upto = (grow * steps as f64).round() as usize;
-            let wide = 1.0 + (p.connections as f64).sqrt() * 0.42;
-            for (extra, a) in [(5.0, 0.16), (0.0, 1.0)] {
-                for k in 0..=upto {
-                    let u = k as f64 / steps as f64;
-                    let (x, y) = g.p(
-                        home_at.0 + (q.0 - home_at.0) * u,
-                        home_at.1 + (q.1 - home_at.1) * u,
-                        z2 + lift * 4.0 * u * (1.0 - u),
-                    );
-                    if k == 0 {
-                        cr.move_to(x, y);
-                    } else {
-                        cr.line_to(x, y);
-                    }
+            let faint = sel_place.is_some_and(|x| x.label != p.label);
+            for (name, n) in p.programs.iter().zip(&p.program_connections) {
+                // From the top of the program's block; from this computer
+                // itself when the program is not (or no longer) on the sheet.
+                let from = named
+                    .get(name.as_str())
+                    .and_then(|&i| heads[i])
+                    .unwrap_or((home_at.0, home_at.1, z2));
+                let lit = !faint
+                    && sel_proc.is_none_or(|s| s.name == *name)
+                    && hl.as_deref().is_none_or(|x| x == name);
+                let ink = app.program_colour(&m, name);
+                let (up, over) = (z2 + g.gap * 0.62, z2 + g.gap * 0.68);
+                let toward = |a: f64, b: f64, k: f64| a + (b - a) * k;
+                let path = g.curve([
+                    from,
+                    (toward(from.0, q.0, 0.08), toward(from.1, q.1, 0.08), up),
+                    (toward(q.0, from.0, 0.14), toward(q.1, from.1, 0.14), over),
+                    (q.0, q.1, z2),
+                ]);
+                let wide = 0.85 + (*n as f64).sqrt() * 0.14;
+                let a = if lit { 0.95 } else { 0.13 };
+                strand(cr, &path, grow, ink, a, wide, &t);
+                if lit && grow >= 1.0 {
+                    let start = phase(name) + phase(&p.label);
+                    moving.push(light(&path, ink.mix(t.strong, 0.6), 1.0, wide, 0.26, start));
                 }
-                pen::set_a(cr, col, a);
-                cr.set_line_width(wide + extra);
-                cr.set_line_cap(cairo::LineCap::Round);
-                let _ = cr.stroke();
             }
-            dots.push((p, g.p(q.0, q.1, z2), col, upto == steps));
+            dots.push((p, g.p(q.0, q.1, z2), col, grow >= 1.0));
         }
         // Their points and names over all the arcs.
         let mut named = taken;
         named.extend(
             dots.iter()
-                .map(|(_, at, _, _)| (at.0 - 5.0, at.1 - 5.0, 10.0, 10.0)),
+                .map(|(_, at, _, _)| (at.0 - 8.0, at.1 - 5.0, 16.0, 10.0)),
         );
         named.push((
             home.0 - 24.0 * g.s,
@@ -1440,18 +1776,25 @@ impl Painter for Strata {
             let pt = Target::Place(p.label.clone());
             let on = app.is_sel(&pt);
             if *arrived {
-                cr.arc(
-                    at.0,
-                    at.1,
-                    if on { 5.0 } else { 3.4 },
-                    0.0,
-                    std::f64::consts::TAU,
-                );
-                pen::set(cr, *col);
+                ring(cr, *at, if on { 10.0 } else { 7.5 });
+                pen::set_a(cr, t.bg, 0.8);
                 let _ = cr.fill_preserve();
-                pen::set(cr, t.bg);
-                cr.set_line_width(1.5);
+                pen::set(cr, col.mix(t.strong, 0.35));
+                cr.set_line_width(if on { 2.0 } else { 1.3 });
                 let _ = cr.stroke();
+                cr.arc(at.0, at.1, 2.2, 0.0, std::f64::consts::TAU);
+                pen::set(cr, col.mix(t.strong, 0.55));
+                let _ = cr.fill();
+                if !app.dimmed(&p.programs) && (sel_place.is_none() || on) {
+                    moving.push(Moving::Beat {
+                        at: *at,
+                        r: 24.0,
+                        ink: col.mix(t.strong, 0.35),
+                        a: 0.6,
+                        speed: 0.45,
+                        phase: phase(&p.label),
+                    });
+                }
             }
             if app.is_focus(&pt) {
                 cr.arc(at.0, at.1, 8.0, 0.0, std::f64::consts::TAU);
@@ -1492,6 +1835,7 @@ impl Painter for Strata {
                 .map(|d| (at.0 + d.0, at.1 + d.1, full, nh))
                 .find(|b| {
                     b.0 >= 7.0
+                        && b.1 >= 4.0
                         && b.0 + b.2 <= w - 7.0
                         && !named.iter().any(|r| overlaps(*r, plated(*b)))
                 });
@@ -1518,12 +1862,8 @@ impl Painter for Strata {
             place_hits.push((pt, Shape::Rect(b.0, b.1, b.2, b.3)));
         }
         // This computer's own mark.
-        for (rx, a) in [(30.0, 0.35), (19.0, 0.8)] {
-            cr.save().ok();
-            cr.translate(home.0, home.1);
-            cr.scale(1.0, 0.42);
-            cr.arc(0.0, 0.0, rx * g.s, 0.0, std::f64::consts::TAU);
-            cr.restore().ok();
+        for (r, a) in [(26.0, 0.35), (16.0, 0.8)] {
+            ring(cr, home, r * g.s);
             pen::set_a(cr, t.accent, a);
             cr.set_line_width(1.3);
             let _ = cr.stroke();
@@ -1532,12 +1872,94 @@ impl Painter for Strata {
         pen::set(cr, t.strong);
         let _ = cr.fill();
 
-        posts(cr, &g, &[(0.0, 0.0), (g.w, 0.0)], z0, z2, &t);
+        // The busiest carry a light when there are very many: what was drawn
+        // last is what matters most.
+        let mut lights = moving
+            .iter()
+            .filter(|x| matches!(x, Moving::Light { .. }))
+            .count();
+        moving.retain(|x| {
+            let over = matches!(x, Moving::Light { .. }) && lights > LIGHTS;
+            lights -= over as usize;
+            !over
+        });
+        self.moving.replace(moving);
 
         // What a click lands on, the nearest sheet first.
         for (target, shape) in place_hits.into_iter().chain(prog_hits).chain(folder_hits) {
             out.hit(target, shape);
         }
+    }
+
+    fn motion(&self, snapshot: &gtk::Snapshot, now: i64) -> bool {
+        let now = now as f64 / 1e6;
+        let put = |ink: Rgb, round: bool, at: (f64, f64), w: f64, h: f64, a: f64| {
+            let Some(picture) = self.sprite(ink, round) else {
+                return;
+            };
+            snapshot.push_opacity(a);
+            snapshot.append_texture(
+                &picture,
+                &graphene::Rect::new(
+                    (at.0 - w / 2.0) as f32,
+                    (at.1 - h / 2.0) as f32,
+                    w as f32,
+                    h as f32,
+                ),
+            );
+            snapshot.pop();
+        };
+        let moving = self.moving.borrow();
+        for x in moving.iter() {
+            match x {
+                Moving::Light {
+                    path,
+                    long,
+                    ink,
+                    a,
+                    size,
+                    speed,
+                    phase,
+                } => {
+                    // Along the curve, and a short pause before the next.
+                    let head = (now * speed + phase).rem_euclid(1.35);
+                    let tail = (long * 0.12).clamp(18.0, 52.0);
+                    let step = size * 0.9;
+                    let n = (tail / step).ceil();
+                    for i in 0..n as usize {
+                        let u = head - i as f64 * step / long.max(1.0);
+                        if !(0.0..=1.0).contains(&u) {
+                            continue;
+                        }
+                        let left = 1.0 - i as f64 / n;
+                        let d = size * (0.5 + 0.5 * left);
+                        // Stretched along the curve, so they run together.
+                        let (p, q) = (along(path, u - 0.01), along(path, u + 0.01));
+                        let turn = (q.1 - p.1).atan2(q.0 - p.0).to_degrees();
+                        let at = along(path, u);
+                        snapshot.save();
+                        snapshot.translate(&graphene::Point::new(at.0 as f32, at.1 as f32));
+                        snapshot.rotate(turn as f32);
+                        let long = if i == 0 { d } else { size * 2.6 };
+                        put(*ink, false, (0.0, 0.0), long, d, a * left * left);
+                        snapshot.restore();
+                    }
+                }
+                Moving::Beat {
+                    at,
+                    r,
+                    ink,
+                    a,
+                    speed,
+                    phase,
+                } => {
+                    let beat = (now * speed + phase).rem_euclid(1.0);
+                    let d = 2.0 * r * (0.3 + 0.7 * beat);
+                    put(*ink, true, *at, d, d * FLAT, a * (1.0 - beat));
+                }
+            }
+        }
+        !moving.is_empty()
     }
 }
 
@@ -1589,6 +2011,40 @@ mod tests {
         // Nothing located: the world.
         let none = frame(None, &[], 3.2);
         assert_eq!((none[0], none[2]), (-180.0, 180.0));
+    }
+
+    #[test]
+    fn the_stage_stays_in_its_room() {
+        for (w, h) in [
+            (1309.0, 564.0),
+            (709.0, 364.0),
+            (1509.0, 664.0),
+            (560.0, 420.0),
+        ] {
+            let (left, under) = (140.0, 40.0);
+            let g = Geo::fit(w, h, left, under);
+            for z in [-THICK, 0.0, g.gap, 2.0 * g.gap] {
+                for (x, y) in [(0.0, 0.0), (g.w, 0.0), (0.0, D), (g.w, D)] {
+                    let p = g.p(x, y, z);
+                    assert!(p.0 >= left - 0.5 && p.0 <= w, "{w}x{h}: {p:?}");
+                    assert!(p.1 >= 0.0 && p.1 <= h - under + 0.5, "{w}x{h}: {p:?}");
+                }
+            }
+            // Higher is higher, and further back is higher too.
+            assert!(g.p(0.0, 0.0, g.gap).1 < g.p(0.0, 0.0, 0.0).1);
+            assert!(g.p(0.0, D, 0.0).1 < g.p(0.0, 0.0, 0.0).1);
+        }
+    }
+
+    #[test]
+    fn a_light_stays_on_its_thread() {
+        let c = rise((10.0, 200.0), (90.0, 20.0));
+        assert_eq!(along(&c, 0.0), (10.0, 200.0));
+        let end = along(&c, 1.0);
+        assert!((end.0 - 90.0).abs() < 1e-6 && (end.1 - 20.0).abs() < 1e-6);
+        // Past either end it waits there.
+        assert_eq!(along(&c, 1.4), end);
+        assert_eq!(along(&c, -0.2), (10.0, 200.0));
     }
 
     #[test]

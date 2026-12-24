@@ -3,6 +3,13 @@
 //! The widget asks its painter for a height for every width, draws it with
 //! cairo, and turns pointer motion and clicks into `Target`s using the hit
 //! regions the painter recorded while drawing.
+//!
+//! Drawing a whole view takes the processor 5 to 20 ms, far too long for
+//! every frame of a moving picture. So the view is drawn once, kept as a
+//! texture, and drawn again only when what it shows has changed
+//! (`Canvas::redraw`). What moves all the time (`Painter::motion`) is a
+//! handful of small textures the graphics card puts between the drawing and
+//! its labels.
 
 use super::inspector::Cmd;
 use super::{App, Target};
@@ -93,6 +100,13 @@ pub trait Painter {
     }
     /// Draw, and return the hit regions in priority order.
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out);
+    /// What moves over the drawing by itself, between it and its labels, at
+    /// time `now` (microseconds). Called for every frame, so it only places
+    /// small textures. Returns whether anything moves: while it does, the
+    /// next frame follows (`MOTION_FRAME`).
+    fn motion(&self, _snapshot: &gtk::Snapshot, _now: i64) -> bool {
+        false
+    }
     /// Drag on empty space, for a drawing that can be turned or moved.
     /// Returns true when handled.
     fn drag(&self, _dx: f64, _dy: f64) -> bool {
@@ -118,6 +132,14 @@ pub trait Painter {
 mod imp {
     use super::*;
 
+    /// A view as it was last drawn, and what it was drawn for.
+    pub struct Kept {
+        /// Width, height, pixels per unit, and the state of the fonts.
+        pub key: (i32, i32, f64, u32),
+        pub drawing: gtk::gdk::Texture,
+        pub labels: Option<gtk::gsk::RenderNode>,
+    }
+
     #[derive(Default)]
     pub struct Canvas {
         pub painter: RefCell<Option<Rc<dyn Painter>>>,
@@ -129,6 +151,10 @@ mod imp {
         /// Fill the room the window gives, instead of asking for a height
         /// from the content (so content never moves the layout).
         pub fit: std::cell::Cell<bool>,
+        /// The view as last drawn; none when it has to be drawn again.
+        pub kept: RefCell<Option<Kept>>,
+        /// The next frame of what moves is on its way.
+        pub next: std::cell::Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -180,6 +206,64 @@ mod imp {
             if w < 1.0 || h < 1.0 {
                 return;
             }
+            let scale = obj
+                .native()
+                .and_then(|n| n.surface())
+                .map_or(obj.scale_factor() as f64, |s| s.scale());
+            let key = (
+                obj.width(),
+                obj.height(),
+                scale,
+                obj.pango_context().serial(),
+            );
+            if self.kept.borrow().as_ref().is_none_or(|k| k.key != key) {
+                let kept = self.paint(&painter, &app, key);
+                self.kept.replace(kept);
+            }
+            let kept = self.kept.borrow();
+            let Some(kept) = kept.as_ref() else { return };
+            // Whole pixels, so the drawing is not resampled.
+            snapshot.append_texture(
+                &kept.drawing,
+                &graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    (kept.drawing.width() as f64 / scale) as f32,
+                    (kept.drawing.height() as f64 / scale) as f32,
+                ),
+            );
+            // A window nobody sees gets no frames, so this stops by itself
+            // there and goes on when it is seen again.
+            if super::super::animations()
+                && !saving_power()
+                && painter.motion(snapshot, super::super::now_us())
+                && !self.next.replace(true)
+            {
+                let weak = obj.downgrade();
+                glib::timeout_add_local_once(MOTION_FRAME, move || {
+                    if let Some(c) = weak.upgrade() {
+                        c.imp().next.set(false);
+                        c.queue_draw();
+                    }
+                });
+            }
+            if let Some(labels) = &kept.labels {
+                snapshot.append_node(labels);
+            }
+        }
+    }
+
+    impl Canvas {
+        /// Draw the view: its picture as a texture, its labels as a node,
+        /// and where a click lands.
+        fn paint(
+            &self,
+            painter: &Rc<dyn Painter>,
+            app: &Rc<App>,
+            key: (i32, i32, f64, u32),
+        ) -> Option<Kept> {
+            let obj = self.obj();
+            let (w, h, scale) = (key.0 as f64, key.1 as f64, key.2);
             let mut out = Out {
                 pc: obj.pango_context(),
                 hits: Vec::new(),
@@ -187,10 +271,15 @@ mod imp {
                 plates: Vec::new(),
                 links: Vec::new(),
             };
+            let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+            let mut img = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+            img.set_device_scale(scale, scale);
             {
-                let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
-                painter.draw(&app, &cr, w, h, &mut out);
+                let cr = cairo::Context::new(&img).ok()?;
+                painter.draw(app, &cr, w, h, &mut out);
             }
+            let drawing = texture(&mut img)?;
+            let snapshot = gtk::Snapshot::new();
             // Text stays inside the drawing's own box: a number beside a
             // point near the edge is moved in rather than painted over the
             // panel's header or the list above.
@@ -251,8 +340,42 @@ mod imp {
             if !self.fit.get() && fw > 0 && painter.height_for(fw) != fh {
                 obj.queue_resize();
             }
+            Some(Kept {
+                key,
+                drawing,
+                labels: snapshot.to_node(),
+            })
         }
     }
+}
+
+/// How long one frame of what moves by itself stays: about 30 a second,
+/// whatever the screen could do. The light along a thread covers three
+/// pixels in that time.
+const MOTION_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// The computer is saving power: then nothing moves by itself.
+fn saving_power() -> bool {
+    use gtk::gio;
+    use gtk::gio::prelude::*;
+    thread_local! {
+        static POWER: gio::PowerProfileMonitor = gio::PowerProfileMonitor::get_default();
+    }
+    POWER.with(|p| p.is_power_saver_enabled())
+}
+
+/// A cairo picture as a texture. Its context must be gone.
+pub fn texture(img: &mut cairo::ImageSurface) -> Option<gtk::gdk::Texture> {
+    let (w, h, stride) = (img.width(), img.height(), img.stride() as usize);
+    img.flush();
+    let bytes = glib::Bytes::from_owned(img.data().ok()?.to_vec());
+    // cairo's own order: a native-endian word per pixel, alpha on top.
+    let format = if cfg!(target_endian = "little") {
+        gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied
+    } else {
+        gtk::gdk::MemoryFormat::A8r8g8b8Premultiplied
+    };
+    Some(gtk::gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast())
 }
 
 /// How far a label's plate reaches past its words, across and down.
@@ -280,6 +403,12 @@ glib::wrapper! {
 const FIT_MIN: i32 = 160;
 
 impl Canvas {
+    /// Draw the view again: what it shows has changed.
+    pub fn redraw(&self) {
+        self.imp().kept.replace(None);
+        self.queue_draw();
+    }
+
     /// Fill the window's room (side by side) or keep the content's height
     /// (stacked, in a scrolling area).
     pub fn set_fit(&self, fit: bool) {
@@ -341,7 +470,7 @@ impl Canvas {
             if p.drag(dx - px, dy - py)
                 && let Some(c) = weak.upgrade()
             {
-                c.queue_draw();
+                c.redraw();
             }
             l.set((dx, dy, true));
         });
@@ -360,7 +489,7 @@ impl Canvas {
             } else if let Some(p) = c.imp().painter.borrow().as_ref()
                 && p.press(x, y)
             {
-                c.queue_draw();
+                c.redraw();
             }
         });
         c.add_controller(drag);
@@ -374,7 +503,7 @@ impl Canvas {
                 && let Some(p) = c.imp().painter.borrow().as_ref()
                 && p.double_click()
             {
-                c.queue_draw();
+                c.redraw();
             }
         });
         c.add_controller(double);
@@ -386,7 +515,7 @@ impl Canvas {
                 return glib::Propagation::Proceed;
             };
             if painter.scroll(dy) {
-                c.queue_draw();
+                c.redraw();
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -480,7 +609,7 @@ impl Canvas {
             && *app.hover.borrow() != t
         {
             app.hover.replace(t);
-            self.queue_draw();
+            self.redraw();
         }
     }
 }

@@ -2,6 +2,14 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.2.0 (date to be filled in)
+
+### The window
+
+- The three sheets look as they do on Foil's page on the web: seen in perspective, with an arc straight from a program to each place it talks to.
+- Light runs along the threads and arcs that are in use. It rests while the computer saves power, and you can switch it off under **Motion** in the settings.
+- The window takes much less of the processor while something in it moves.
+
 ## 0.1.0 (2026-12-24)
 
 The first release.

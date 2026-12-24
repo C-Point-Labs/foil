@@ -478,7 +478,7 @@ impl Prefs {
         };
         body.append(&setting(
             "Motion",
-            "System follows your desktop.",
+            "The light along the threads, and how pages change. System follows your desktop.",
             &motion.root,
             true,
         ));

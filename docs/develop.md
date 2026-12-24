@@ -87,7 +87,7 @@ Overrides for testing:
 | `src/ui/attention.rs` | What needs attention, the verdict line, the review |
 | `src/ui/strata.rs` | The stage: files, programs and network as three sheets |
 | `src/ui/timeline.rs` | The last 24 hours |
-| `src/ui/canvas.rs`, `fit.rs`, `glyph.rs` | Drawing, sizes, Foil's icons |
+| `src/ui/canvas.rs`, `fit.rs`, `glyph.rs` | Drawing (kept as a texture until something changes; what moves is laid over it), sizes, Foil's icons |
 | `src/ui/prefs.rs` | The settings sheet |
 | `src/ui/search.rs` | Search: what matches |
 | `src/ui/notify.rs` | Desktop notifications: what to say and when |

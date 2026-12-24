@@ -149,6 +149,7 @@ name = "foil"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "gio",
  "gtk4",
  "libadwaita",
  "maxminddb",

@@ -11,6 +11,8 @@ rust-version = "1.89"
 [dependencies]
 adw = { version = "0.8", package = "libadwaita", features = ["v1_5"] }
 flate2 = "1"
+# Only for the power profile: gtk brings the same crate without it.
+gio = { version = "0.21", features = ["v2_70"] }
 gtk = { version = "0.10", package = "gtk4", features = ["v4_14"] }
 maxminddb = { version = "0.34.0", features = ["mmap"] }
 serde = { version = "1.0.230", features = ["derive"] }

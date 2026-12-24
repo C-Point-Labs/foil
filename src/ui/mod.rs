@@ -40,6 +40,8 @@ const FADE_US: i64 = MOTION_MS as i64 * 1000;
 /// The one duration every transition in the window uses.
 pub const MOTION_MS: u32 = 120;
 const ARC_US: i64 = 700_000;
+/// The least time between two drawings of the whole stage while it changes.
+const REDRAW_US: i64 = 22_000;
 
 /// Something drawn that can be selected. Keys are stable across refreshes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -579,19 +581,15 @@ impl App {
         1.0 - (1.0 - t).powi(3)
     }
 
-    /// The scan fraction the files sheet shows now (eased while scanning).
+    /// The scan fraction the files sheet shows now (`ease_scan`).
     pub fn scan_fraction(&self) -> f64 {
         match &self.model.borrow().scan {
             ScanState::Running { fraction, .. } => {
                 let goal = fraction.unwrap_or(0.0) as f64;
-                let cur = self.sweep.get();
-                let next = if animations() && goal >= cur {
-                    cur + (goal - cur) * 0.2
-                } else {
-                    goal
-                };
-                self.sweep.set(next);
-                next
+                if !animations() || goal < self.sweep.get() {
+                    self.sweep.set(goal);
+                }
+                self.sweep.get()
             }
             ScanState::Done { .. } => {
                 self.sweep.set(0.0);
@@ -601,10 +599,28 @@ impl App {
         }
     }
 
-    /// Keep redrawing while something moves; stop as soon as nothing does.
+    /// Bring the scan's line `secs` closer to where the scan is. Returns
+    /// whether it got far enough to show: a tile or so.
+    fn ease_scan(&self, secs: f64) -> bool {
+        let ScanState::Running { fraction, .. } = &self.model.borrow().scan else {
+            return false;
+        };
+        let (goal, cur) = (fraction.unwrap_or(0.0) as f64, self.sweep.get());
+        if goal <= cur {
+            return false;
+        }
+        let next = cur + (goal - cur) * (1.0 - (-12.0 * secs).exp());
+        self.sweep.set(next);
+        let tile = |x: f64| (x * 150.0) as u32;
+        tile(next) != tile(cur)
+    }
+
+    /// Draw again, and go on while something moves; stop as soon as nothing
+    /// does. A drawing takes a good part of a 180 Hz frame's time several
+    /// times over, so it is drawn at most once per `REDRAW_US`.
     fn kick(&self) {
+        self.queue_draw();
         if self.ticking.get() || !animations() {
-            self.queue_draw();
             return;
         }
         let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
@@ -612,12 +628,22 @@ impl App {
         };
         self.ticking.set(true);
         let weak = self.self_weak();
+        // Not before the first drawing is there: only that knows of new arcs.
+        let last = Cell::new(now_us());
         window.add_tick_callback(move |_, _| {
             let Some(app) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            app.queue_draw();
-            if app.moving() {
+            let gone = now_us() - last.get();
+            if gone < REDRAW_US {
+                return glib::ControlFlow::Continue;
+            }
+            last.set(now_us());
+            let (moving, scan) = (app.moving(), app.ease_scan(gone as f64 / 1e6));
+            if moving || scan {
+                app.queue_draw();
+            }
+            if moving || app.scan_behind() {
                 glib::ControlFlow::Continue
             } else {
                 app.ticking.set(false);
@@ -635,17 +661,24 @@ impl App {
         self.kick();
     }
 
+    /// The whole drawing is changing: the sheets slide, a selection fades
+    /// in, an arc grows. A little longer than that takes, so the last
+    /// drawing shows it finished.
     fn moving(&self) -> bool {
         let now = now_us();
-        now < self.anim_until.get()
-            || now - self.fade_start.get() < FADE_US + 16_000
+        now < self.anim_until.get() + 2 * REDRAW_US
+            || now - self.fade_start.get() < FADE_US + 2 * REDRAW_US
             || self
                 .arcs
                 .borrow()
                 .values()
-                .any(|s| now - s < ARC_US + 16_000)
-            || matches!(&self.model.borrow().scan, ScanState::Running { fraction, .. }
-                if (fraction.unwrap_or(0.0) as f64 - self.sweep.get()).abs() > 0.001)
+                .any(|s| now - s < ARC_US + 2 * REDRAW_US)
+    }
+
+    /// The scan's line is still on its way to where the scan is.
+    fn scan_behind(&self) -> bool {
+        matches!(&self.model.borrow().scan, ScanState::Running { fraction, .. }
+            if fraction.unwrap_or(0.0) as f64 - self.sweep.get() > 0.001)
     }
 
     fn self_weak(&self) -> std::rc::Weak<App> {
@@ -655,7 +688,7 @@ impl App {
     fn queue_draw(&self) {
         if let Some(w) = self.w.borrow().as_ref() {
             for c in &w.canvases {
-                c.queue_draw();
+                c.redraw();
             }
         }
     }
@@ -1180,7 +1213,7 @@ impl App {
                 "window.foil-window {{ background-color: alpha(@window_bg_color, {a:.2}); }}\n{frost}"
             ));
             for c in &w.canvases {
-                c.queue_draw();
+                c.redraw();
             }
         }
         if self.vivid.get() != m.settings.vivid {
@@ -1192,7 +1225,7 @@ impl App {
                 m.settings.vivid,
             ));
             for c in &w.canvases {
-                c.queue_draw();
+                c.redraw();
             }
             w.inspector.redraw();
             w.list.redraw();
@@ -2911,7 +2944,7 @@ impl App {
         // Redraw only; a drawing measures itself again when its labels
         // need another height (`Canvas::snapshot`, `after_change`).
         for c in &w.canvases {
-            c.queue_draw();
+            c.redraw();
         }
     }
 
