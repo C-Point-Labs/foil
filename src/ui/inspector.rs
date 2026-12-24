@@ -1394,6 +1394,72 @@ fn process_row(s: &Program) -> Row {
     }
 }
 
+/// The order of the list of running programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Cpu,
+    Memory,
+    Name,
+    Newest,
+}
+
+const SORTS: [(Sort, &str, &str); 4] = [
+    (Sort::Cpu, "CPU", "The busiest first"),
+    (
+        Sort::Memory,
+        "Memory",
+        "The ones that use the most memory first",
+    ),
+    (Sort::Name, "Name", "By name, A to Z"),
+    (Sort::Newest, "Newest", "The ones started last first"),
+];
+
+thread_local! {
+    /// What the reader typed over the list of running programs, and the
+    /// order they chose.
+    static LISTING: RefCell<(String, Sort)> = RefCell::default();
+}
+
+pub fn listing() -> (String, Sort) {
+    LISTING.with_borrow(|l| l.clone())
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    fn names(filter: &str, sort: Sort) -> Vec<String> {
+        LISTING.with_borrow_mut(|l| *l = (filter.into(), sort));
+        let d = programs_page(&crate::model::demo());
+        LISTING.with_borrow_mut(|l| *l = Default::default());
+        d.rows.into_iter().map(|r| r.label).collect()
+    }
+
+    #[test]
+    fn the_list_of_programs_is_filtered_and_ordered_as_asked() {
+        let all = names("", Sort::Cpu);
+        assert!(all.len() > 3);
+        // By name: A to Z, whatever the case.
+        let by_name = names("", Sort::Name);
+        let mut sorted = by_name.clone();
+        sorted.sort_by_key(|n| n.to_lowercase());
+        assert_eq!(by_name, sorted);
+        assert_eq!(by_name.len(), all.len());
+        // Typing narrows it, in any case; nothing else is listed.
+        let fox = names("FireFox", Sort::Cpu);
+        assert!(!fox.is_empty() && fox.len() < all.len());
+        assert!(fox.iter().any(|n| n.starts_with("firefox")), "{fox:?}");
+        // A number finds the program with that id.
+        let pid = all[0].rsplit(" · ").next().unwrap().to_string();
+        assert_eq!(names(&pid, Sort::Cpu), vec![all[0].clone()]);
+        assert!(names("no such program", Sort::Memory).is_empty());
+    }
+}
+
+/// The kind of the page that lists every running program.
+const PROGRAMS_KIND: &str = "Running programs";
+
 /// At most this many programs on the page; the rest are found by search.
 pub const PROGRAMS_SHOWN: usize = 150;
 
@@ -1432,9 +1498,32 @@ fn programs_page(m: &Model) -> Detail {
         1 => "One looks suspicious: it is first.".into(),
         n => format!("{n} look suspicious: they are first."),
     };
-    let rows: Vec<Row> = p
+    // The list as the reader asked for it: only what matches the filter,
+    // in the order chosen. What Foil flagged stays first in every order.
+    let (filter, sort) = listing();
+    let needle = filter.trim().to_lowercase();
+    let mut list: Vec<&Program> = p
         .programs
         .iter()
+        .filter(|s| {
+            needle.is_empty()
+                || s.name.to_lowercase().contains(&needle)
+                || s.pid.to_string() == needle
+                || s.user.to_lowercase() == needle
+                || s.command_line().to_lowercase().contains(&needle)
+        })
+        .collect();
+    let flagged_last = |s: &Program| s.standing.is_none() || s.expected;
+    match sort {
+        // As Foil read them: the busiest first.
+        Sort::Cpu => {}
+        Sort::Memory => list.sort_by_key(|s| (flagged_last(s), std::cmp::Reverse(s.memory_kb))),
+        Sort::Name => list.sort_by_key(|s| (flagged_last(s), s.name.to_lowercase(), s.pid)),
+        Sort::Newest => list.sort_by_key(|s| (flagged_last(s), std::cmp::Reverse(s.started))),
+    }
+    let found = list.len();
+    let rows: Vec<Row> = list
+        .into_iter()
         .take(PROGRAMS_SHOWN)
         .map(process_row)
         .collect();
@@ -1481,8 +1570,21 @@ fn programs_page(m: &Model) -> Detail {
         tone: if counted > 0 { Tone::Bad } else { Tone::Muted },
         title: format!("{} programs", thousands(p.running as u64)),
         text,
-        note: (p.programs.len() > PROGRAMS_SHOWN)
-            .then(|| format!("The {PROGRAMS_SHOWN} busiest; search finds the rest.")),
+        note: match (needle.is_empty(), found) {
+            (false, 0) => Some(format!(
+                "No program matches \u{201c}{}\u{201d}.",
+                filter.trim()
+            )),
+            (false, n) if n > PROGRAMS_SHOWN => {
+                Some(format!("{n} match; the first {PROGRAMS_SHOWN} are listed."))
+            }
+            (false, 1) => Some("1 matches.".into()),
+            (false, n) => Some(format!("{n} match.")),
+            (true, n) if n > PROGRAMS_SHOWN => Some(format!(
+                "The first {PROGRAMS_SHOWN} are listed; type to find any other."
+            )),
+            _ => None,
+        },
         facts,
         rows,
         actions,
@@ -2946,6 +3048,74 @@ fn long_value(value: &str) -> bool {
     value.contains('\n') || value.chars().count() > 30
 }
 
+/// The bar over the list of running programs: a field to type in, and the
+/// order of the list. A new list starts unfiltered; the order is kept.
+fn listing_tools(app: &App, scroll: &gtk::ScrolledWindow) -> (gtk::Box, gtk::SearchEntry) {
+    LISTING.with_borrow_mut(|l| l.0.clear());
+    let bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    bar.add_css_class("foil-listing");
+    let field = gtk::SearchEntry::new();
+    field.set_placeholder_text(Some("Filter by name, command or number"));
+    field.add_css_class("foil-field");
+    field.set_hexpand(true);
+    field.set_search_delay(120);
+    field.update_property(&[gtk::accessible::Property::Label("Filter programs")]);
+    field.set_tooltip_text(Some("Type to narrow the list (/)"));
+    let again = {
+        let (weak, scroll) = (app.self_weak(), scroll.clone());
+        Rc::new(move || {
+            if let Some(app) = weak.upgrade() {
+                app.render();
+            }
+            // A new list is read from its top.
+            scroll.vadjustment().set_value(0.0);
+        })
+    };
+    {
+        let again = again.clone();
+        field.connect_search_changed(move |f| {
+            let text = f.text().to_string();
+            if LISTING.with_borrow(|l| l.0 != text) {
+                LISTING.with_borrow_mut(|l| l.0 = text);
+                again();
+            }
+        });
+    }
+    bar.append(&field);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let by = label("Sort", &["foil-muted", "foil-small"]);
+    line.append(&by);
+    let seg = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    seg.add_css_class("foil-seg");
+    seg.add_css_class("small");
+    seg.update_property(&[gtk::accessible::Property::Label("Sort by")]);
+    let now = listing().1;
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (sort, name, tip) in SORTS {
+        let b = gtk::ToggleButton::with_label(name);
+        b.set_focus_on_click(false);
+        b.set_cursor_from_name(Some("pointer"));
+        b.set_tooltip_text(Some(tip));
+        if let Some(f) = &first {
+            b.set_group(Some(f));
+        } else {
+            first = Some(b.clone());
+        }
+        b.set_active(sort == now);
+        let again = again.clone();
+        b.connect_toggled(move |b| {
+            if b.is_active() && LISTING.with_borrow(|l| l.1 != sort) {
+                LISTING.with_borrow_mut(|l| l.1 = sort);
+                again();
+            }
+        });
+        seg.append(&b);
+    }
+    line.append(&seg);
+    bar.append(&line);
+    (bar, field)
+}
+
 thread_local! {
     /// The things said whose details are open, so a page that refreshes
     /// (a "2 min ago" moving on) keeps them open.
@@ -3105,6 +3275,8 @@ struct View {
     opinion: RefCell<Option<Opinion>>,
     answer: RefCell<Option<AnswerView>>,
     rows: RefCell<Vec<(Target, gtk::Widget)>>,
+    /// The field over a list that filters it (the running programs).
+    filter: Option<gtk::SearchEntry>,
     /// Keep the end of the answer in view while the reader is at the end.
     follow: Rc<Cell<bool>>,
 }
@@ -3346,6 +3518,22 @@ impl Inspector {
         self.stack.set_vhomogeneous(false);
     }
 
+    /// Type into the field that filters the list in view: for checks.
+    pub fn set_filter(&self, text: &str) {
+        if let Some(f) = self.view.borrow().as_ref().and_then(|v| v.filter.clone()) {
+            f.set_text(text);
+        }
+    }
+
+    /// Put the cursor in the field that filters the list in view, if it
+    /// has one.
+    pub fn focus_filter(&self) -> bool {
+        match self.view.borrow().as_ref().and_then(|v| v.filter.clone()) {
+            Some(f) => f.grab_focus(),
+            None => false,
+        }
+    }
+
     /// Draw the page again though nothing it says changed: its colours did.
     pub fn redraw(&self) {
         self.shown.replace(None);
@@ -3466,6 +3654,17 @@ impl Inspector {
         scroll.set_child(Some(&col));
         let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&header);
+        // Over the list of running programs: a field that filters it and
+        // the orders to choose from. Outside what a refresh draws again,
+        // so typing is never interrupted.
+        let filter =
+            matches!(&page, Page::Detail(d) if d.kind == PROGRAMS_KIND && !d.rows.is_empty()).then(
+                || {
+                    let (bar, field) = listing_tools(app, &scroll);
+                    root.append(&bar);
+                    field
+                },
+            );
         root.append(&scroll);
         // The overview's actions follow its list; an item's stay pinned at
         // the bottom, in reach however long the page.
@@ -3490,6 +3689,7 @@ impl Inspector {
             opinion: RefCell::new(None),
             answer: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
+            filter,
             follow: Rc::new(Cell::new(false)),
         });
         // Follow the end only while the reader is at the end; never jump.

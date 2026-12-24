@@ -1615,6 +1615,17 @@ impl App {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
             return;
         }
+        // On a list with a filter of its own, that is what is searched.
+        if self.asked.borrow().is_none()
+            && self.triage.borrow().is_none()
+            && self
+                .w
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w.inspector.focus_filter())
+        {
+            return;
+        }
         self.asked.replace(None);
         self.triage.replace(None);
         if self.search.borrow().is_none() {
@@ -3934,6 +3945,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             "vivid" => app.act(Action::SetSetting(model::Setting::Vivid(true))),
+            s if s.starts_with("filter:") => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.inspector.set_filter(&s[7..]);
+                }
+            }
             "sidepos" => {
                 if let Some(w) = app.w.borrow().as_ref() {
                     eprintln!("sidepos {}", w.inspector.scroll_pos());

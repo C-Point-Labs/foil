@@ -682,6 +682,9 @@ window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
 .foil-inspector, .foil-inspector > viewport { background: none; }
 .foil-insp-head { padding: 16px 20px 10px 20px; }
 .foil-insp-search { padding: 16px 20px 6px 20px; }
+/* Over a long list: the field that filters it and its order. */
+.foil-listing { padding: 2px 20px 12px 20px; }
+.foil-seg.small > button { min-height: 22px; padding: 0 9px; font-size: 0.92em; }
 .foil-search-results { padding-top: 6px; }
 .foil-insp-body { padding: 4px 20px 16px 20px; }
 .foil-insp-foot { padding: 8px 20px 14px 20px; border-top: 1px solid @foil_hair; }
