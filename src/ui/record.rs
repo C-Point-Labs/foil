@@ -77,6 +77,39 @@ fn said(d: &Did) -> Said {
     }
 }
 
+/// The sign before a line of the record and the colour it is drawn in, so
+/// the kinds of thing that happened are told apart at a glance: a scan
+/// that found nothing, a first connection, something you did, the watch.
+/// Read from the sentence, which `activity` writes.
+pub fn mark_of(text: &str, tone: Tone) -> (super::glyph::Glyph, &'static str) {
+    use super::glyph::Glyph;
+    match tone {
+        Tone::Bad => return (Glyph::Threat, "bad"),
+        Tone::Warn => return (Glyph::Threat, "warn"),
+        Tone::Plain | Tone::Muted => {}
+    }
+    let has = |s: &str| text.contains(s);
+    if has("connected to the internet") {
+        (Glyph::Place, "net")
+    } else if has("opened port") {
+        (Glyph::Port, "net")
+    } else if text.starts_with("The background watch") {
+        (Glyph::Recentre, "quiet")
+    } else if has(" back in ") && text.starts_with("You put") {
+        (Glyph::Undo, "you")
+    } else if has("to quarantine") {
+        (Glyph::Flag, "you")
+    } else if has("from quarantine for good") {
+        (Glyph::Remove, "you")
+    } else if text.starts_with("You stopped") {
+        (Glyph::Removed, "you")
+    } else if text.starts_with("Checked") || text.starts_with("Scanned") {
+        (Glyph::Expected, "ok")
+    } else {
+        (Glyph::NotCounted, "quiet")
+    }
+}
+
 /// The record, a day at a time, newest first. What happened more than once
 /// in a day in the same words (the watch starting again) is one line, with
 /// the other times in its details.
@@ -573,6 +606,50 @@ fn programs_row(m: &Model) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_kind_of_line_has_its_sign() {
+        use super::super::glyph::Glyph;
+        let of = |t: &str| mark_of(t, Tone::Muted);
+        assert_eq!(
+            of("Scanned your folders: 12 files, no threats."),
+            (Glyph::Expected, "ok")
+        );
+        assert_eq!(
+            of("Checked a.pdf, new or changed in ~/Downloads: no threats."),
+            (Glyph::Expected, "ok")
+        );
+        assert_eq!(
+            of("brave connected to the internet, the first time Foil saw it do so."),
+            (Glyph::Place, "net")
+        );
+        assert_eq!(
+            of("node opened port 3000 to your network."),
+            (Glyph::Port, "net")
+        );
+        assert_eq!(
+            of("The background watch started, on 12 folders."),
+            (Glyph::Recentre, "quiet")
+        );
+        assert_eq!(
+            of("You moved t3 (moved by you) to quarantine."),
+            (Glyph::Flag, "you")
+        );
+        assert_eq!(of("You put t3 back in ~/Downloads."), (Glyph::Undo, "you"));
+        assert_eq!(
+            of("You deleted t3 from quarantine for good."),
+            (Glyph::Remove, "you")
+        );
+        // What went wrong is marked as that, whatever the words.
+        assert_eq!(
+            mark_of("Scanned x: 1 threat.", Tone::Bad),
+            (Glyph::Threat, "bad")
+        );
+        assert_eq!(
+            mark_of("A scan of your folders was stopped.", Tone::Warn),
+            (Glyph::Threat, "warn")
+        );
+    }
 
     #[test]
     fn the_running_programs_always_have_a_row() {

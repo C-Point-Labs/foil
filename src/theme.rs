@@ -758,7 +758,14 @@ button.foil-icon:hover { color: @foil_strong; background: none; }
 .foil-told button.foil-said-row { padding: 8px; min-height: 0; }
 .foil-told button.foil-said-row:hover { background-color: @foil_hover; }
 .foil-said-more { padding: 8px 8px 10px 20px; border-bottom: 1px solid @foil_hair; background-color: alpha(@foil_fg, 0.03); }
-.foil-said-more.dated { padding-left: 62px; }
+.foil-said-more.dated { padding-left: 90px; }
+/* The sign before a line of the record, in the colour of its kind. */
+.foil-rec.ok { color: @foil_ok; }
+.foil-rec.warn { color: @foil_warn; }
+.foil-rec.bad { color: @foil_bad; }
+.foil-rec.net { color: @foil_accent; }
+.foil-rec.you { color: @foil_strong; }
+.foil-rec.quiet { color: @foil_muted; }
 button.foil-row {
   min-height: 36px; padding: 0 8px; border-radius: 0; background: none; box-shadow: none;
   border-bottom: 1px solid @foil_hair; font-weight: 400; color: @foil_fg;

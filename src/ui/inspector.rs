@@ -3017,6 +3017,47 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
     })
 }
 
+/// "Copy path", "Copy PID": what a Copy control is called, from the name of
+/// the fact it copies. A fact named by what happened ("Could not be read")
+/// gets words that read as a thing to copy, and an abbreviation keeps its
+/// capitals.
+pub fn copy_words(fact: &str) -> String {
+    let what = match fact {
+        "Could not be read" => "the files that could not be read".to_string(),
+        "Forced into every program" => "the forced library".into(),
+        "Listens on" => "the address it listens on".into(),
+        "Runs as" => "user name".into(),
+        // "PID", "SHA-256": written as they are.
+        f if f
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(char::is_uppercase) =>
+        {
+            f.to_string()
+        }
+        f => f.to_lowercase(),
+    };
+    format!("Copy {what}")
+}
+
+#[cfg(test)]
+mod copy_words_tests {
+    use super::copy_words;
+
+    #[test]
+    fn a_copy_control_reads_as_a_thing_to_copy() {
+        assert_eq!(copy_words("Path"), "Copy path");
+        assert_eq!(copy_words("Command line"), "Copy command line");
+        assert_eq!(copy_words("PID"), "Copy PID");
+        assert_eq!(copy_words("SHA-256"), "Copy SHA-256");
+        assert_eq!(
+            copy_words("Could not be read"),
+            "Copy the files that could not be read"
+        );
+        assert_eq!(copy_words("message"), "Copy message");
+    }
+}
+
 /// The secondary-click menu for a thing: copy what can be copied, open it,
 /// and the actions its page offers.
 pub fn menu(m: &Model, t: &Target) -> Vec<(String, Cmd)> {
@@ -3039,7 +3080,7 @@ pub fn menu(m: &Model, t: &Target) -> Vec<(String, Cmd)> {
         .filter(|f| f.copy.is_some())
         .take(4)
     {
-        let label = format!("Copy {}", f.key.to_lowercase());
+        let label = copy_words(&f.key);
         if !out.iter().any(|(l, _)| *l == label) {
             out.push((label, Cmd::Copy(f.copy.clone().unwrap_or_default())));
         }
@@ -3124,7 +3165,7 @@ fn row_button(tall: bool) -> gtk::Button {
 /// A quiet Copy glyph: puts `text()` on the clipboard, shows "Copied" for
 /// a moment and says so in the notice. One for every copyable thing.
 pub fn copy_button(what: &str, text: impl Fn() -> String + 'static) -> gtk::Button {
-    let name = format!("Copy {}", what.to_lowercase());
+    let name = copy_words(what);
     let copy = glyph::button(Glyph::Copy, &name, None);
     copy.add_css_class("foil-copy");
     copy.set_valign(gtk::Align::Center);
@@ -3338,6 +3379,15 @@ fn told_group(group: &Told) -> gtk::Box {
                 Tone::Plain | Tone::Muted => head.add_css_class("foil-strong"),
             }
             words.append(&head);
+        }
+        if group.dated {
+            let (sign, colour) = super::record::mark_of(&s.text, s.tone);
+            let mark = glyph::image(sign);
+            mark.add_css_class("foil-rec");
+            mark.add_css_class(colour);
+            mark.set_valign(gtk::Align::Start);
+            mark.set_margin_top(2);
+            words.append(&mark);
         }
         let text = para(&s.text, if group.dated { &[] } else { &["foil-said"] });
         words.append(&text);
