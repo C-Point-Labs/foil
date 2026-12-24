@@ -8,6 +8,20 @@ bin/test     # fmt, clippy, unit tests, headless self-check, smoke run that open
 bin/shots OUT        # the real window offscreen, at several widths and states, as one contact sheet per width
 ```
 
+## Making a release
+
+People get a change when it is in a release, not when it is on `main`. A release is a tag named `vX.Y.Z`, and every Foil takes the one with the highest number at its next update.
+
+1. Write what is new under `## X.Y.Z` at the top of `CHANGELOG.md` and commit it.
+2. Run `bin/release X.Y.Z`. It puts the number in every file that carries it, checks that they agree, and prints the commands for the next step. It commits and pushes nothing itself.
+3. Run what it printed: commit, tag, push `main`, wait until CI is green, push the tag.
+
+Pushing the tag is the moment of release. GitHub then runs the checks again on the tag and makes a release page from the changelog. That page comes after the fact: a Foil that updates in the meantime already takes the tag. So wait for CI on `main` first.
+
+- **A trial**: `bin/release 0.2.0-rc.1`. Nobody is offered it. `FOIL_REF=v0.2.0-rc.1 foil --update` installs it.
+- **A fix for the last release**, without what is on `main`: `git switch -c fix v0.1.0`, commit the fix, then `bin/release 0.1.1`. CI runs on `main` and on pull requests, so open a pull request to have the fix checked before you push the tag. It also brings the fix to `main`.
+- **A bad release**: never move or reuse a tag. Make the next one. A Foil that already has the bad one is only offered a higher number.
+
 Overrides for testing:
 
 | Variable | Does |
@@ -79,7 +93,9 @@ Overrides for testing:
 | `src/ui/answer.rs` | An agent's answer as blocks, safe commands only |
 | `src/ui/text.rs` | Words and numbers as the window writes them |
 | `src/ui/demo.rs` | The design model and its variants |
-| `bin/get` | Installing from GitHub in one line: what building needs, the source, then `bin/install` |
+| `bin/get` | Installing from GitHub in one line: what building needs, the source of the newest release, then `bin/install` |
+| `bin/test-get` | Checks which Foil `bin/get` picks, on a repository of its own |
+| `bin/release` | Gets a release ready, and checks that the version is the same everywhere |
 | `design/` | The design sources: the Strata mock-up (`design/strata/`) and the coastline script |
 | `helper/` | `foil-helper`, the helper started through polkit that changes the firewall and sets up ClamAV and ufw (standard library only) |
 
