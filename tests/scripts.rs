@@ -226,6 +226,15 @@ fn pacmans_question_is_on_the_screen_before_the_answer() {
     let at = |what: &str| r.said.find(what).unwrap_or_else(|| panic!("{}", r.said));
     assert!(at("the list") < at("Proceed?"), "{}", r.said);
     assert!(at("Proceed?") < at("answered"), "{}", r.said);
+    // What it says there also tells a system that is behind from a no.
+    h.tool(
+        "pacman",
+        "echo \"installing openssl breaks dependency 'x' required by curl\" >&2\nexit 1",
+    );
+    let mut c = h.command("script");
+    c.args(["-qec", "cat ../get | bash", "/dev/null"]);
+    let r = said(&piped(c, b""));
+    assert!(r.said.contains("has to be updated first"), "{}", r.said);
 }
 
 #[test]
