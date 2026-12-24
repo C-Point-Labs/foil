@@ -26,6 +26,11 @@
 # them without asking. The installed Foil carries this script, so
 # `foil --uninstall` does the same with no source folder at all.
 set -euo pipefail
+# A folder given from where you are, before going anywhere else.
+full() { if [[ $1 == /* ]]; then printf '%s' "$1"; else printf '%s' "$PWD/$1"; fi; }
+src=$(full "${FOIL_SRC:-$HOME/.local/src/foil}")
+quarantine_usual="$HOME/.local/share/foil/quarantine"
+quarantine=$(full "${FOIL_QUARANTINE_DIR:-$quarantine_usual}")
 # In Foil's source when run from it. Removing Foil needs no source: the
 # installed Foil runs this script by itself (foil --uninstall).
 root=$(dirname "$0")/..
@@ -54,8 +59,29 @@ papercraft="$HOME/.config/omarchy/icons/papercraft/$app.svg.tpl"
 helper_staged="$data_home/foil/foil-helper"
 helper_installed=/usr/local/lib/foil/foil-helper
 
+# Whether the helper is there: yes, no, or closed when its folder is root's
+# alone (an older helper, installed under a strict umask, left it so) and
+# only root can tell.
+helper_there() {
+  local dir=${helper_installed%/*}
+  if [[ -e $helper_installed ]]; then
+    echo yes
+  elif [[ -d $dir && ! -x $dir ]]; then
+    echo closed
+  else
+    echo no
+  fi
+}
+
 remove_helper() {
-  if [[ -x $helper_installed ]]; then
+  local there
+  there=$(helper_there)
+  if [[ $there == closed ]]; then
+    # An empty folder goes at once; no answer is a password not given.
+    # shellcheck disable=SC2016
+    there=$(sudo /bin/sh -c 'if [ -e "$1" ]; then echo yes; else rmdir "${1%/*}" 2>/dev/null; echo no; fi' sh "$helper_installed") || return
+  fi
+  if [[ $there == yes ]]; then
     # Said only when it happened: called before "||", a failure here would
     # not stop the function by itself.
     sudo "$helper_installed" uninstall || return
@@ -73,10 +99,33 @@ ask() {
   [[ $answer == [yY] || $answer == [yY][eE][sS] ]]
 }
 
+# Whether everything in this folder is what Foil puts in its quarantine: its
+# index, and files named after the second they were moved.
+only_quarantine() {
+  local others
+  others=$(find "$1/" -mindepth 1 -maxdepth 1 \
+    ! \( -type f \( -name index.json -o -name '.index.json.*' -o -name '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*' \) \) \
+    -print -quit) && [[ -z $others ]]
+}
+
+# Whether nothing in the source is your own: no changed, new or ignored files
+# but what building makes, no commit on any branch that was not fetched, no
+# stash, no worktree elsewhere that lives off it. When git cannot tell, no.
+only_fetched() {
+  local changed own trees
+  changed=$(git -C "$1" status --porcelain --ignored 2>/dev/null) || return 1
+  ! grep -qvxE '(!! (helper/)?target/)?' <<<"$changed" || return 1
+  own=$(git -C "$1" rev-list --max-count=1 HEAD --branches --not --remotes --glob='refs/foil/*' 2>/dev/null) || return 1
+  [[ -z $own ]] || return 1
+  ! git -C "$1" rev-parse --quiet --verify refs/stash >/dev/null 2>&1 || return 1
+  trees=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
+  [[ $(grep -c '^worktree ' <<<"$trees") == 1 ]]
+}
+
 uninstall() {
   # The helper first: it is the one part that needs your password. Without
   # it nothing else is taken away, so Foil is still there to try again with.
-  if [[ -x $helper_installed ]]; then
+  if [[ $(helper_there) != no ]]; then
     echo "Removing Foil's firewall helper needs your password (it is the only part that runs as root):"
     if ! remove_helper; then
       echo "The firewall helper was not removed, so nothing else was either. Run foil --uninstall again." >&2
@@ -111,12 +160,20 @@ uninstall() {
   gtk-update-icon-cache -qtf "$icons" 2>/dev/null || true
   echo "Removed Foil, its launcher entry and icon."
 
-  local quarantine="$HOME/.local/share/foil/quarantine"
   local geoip="$data_home/foil/dbip-city-lite.mmdb"
   local -a what=() where=()
   [[ -e $config_home/foil ]] && what+=("your settings, folder list and expected ports") && where+=("$config_home/foil")
   [[ -e $state_home/foil ]] && what+=("the 24-hour history, the record of what Foil did and the last scan result") && where+=("$state_home/foil")
-  [[ -e $quarantine ]] && what+=("the quarantine (files Foil moved away as threats)") && where+=("$quarantine")
+  [[ -e $quarantine_usual ]] && what+=("the quarantine (files Foil moved away as threats)") && where+=("$quarantine_usual")
+  if [[ $quarantine != "$quarantine_usual" && -e $quarantine ]]; then
+    # A folder you chose: only when nothing but Foil's files is in it.
+    if only_quarantine "$quarantine"; then
+      what+=("the quarantine (files Foil moved away as threats)")
+      where+=("$quarantine")
+    else
+      echo "Kept the quarantine in $quarantine: the folder holds other files too."
+    fi
+  fi
   [[ -e $geoip ]] && what+=("the city database for the map") && where+=("$geoip")
   local i
   for i in "${!what[@]}"; do
@@ -133,18 +190,17 @@ uninstall() {
 
   # The source the one-line install fetched (bin/get), when nothing in it
   # is your own. Last: this script may be running from it.
-  local src=${FOIL_SRC:-$HOME/.local/src/foil}
   if [[ -d $src/.git && -f $src/bin/install && -f $src/data/$app.desktop ]]; then
-    if [[ -z $(git -C "$src" status --porcelain 2>/dev/null) ]]; then
+    if only_fetched "$src"; then
       cd / && rm -rf -- "$src"
       echo "Removed Foil's source ($src)."
     else
-      echo "Kept $src: it holds changes of your own."
+      echo "Kept Foil's source in $src: it may hold work of your own (changes, commits or stashes)."
     fi
   fi
 
   # Said plainly, so a half-done removal is never taken for a whole one.
-  if [[ -e $bin_dir/foil || -e $helper_installed || -e $icon || -L $icon ]]; then
+  if [[ -e $bin_dir/foil || $(helper_there) != no || -e $icon || -L $icon ]]; then
     echo "Foil is not fully removed: see above." >&2
     return 1
   fi

@@ -82,7 +82,7 @@ fn run(args: &[String], dry: bool) -> Result<(), String> {
                 return setup::install();
             }
             // Leave no block behind that nothing could remove any more.
-            for step in plan::plan(&Op::RemoveAll, &state()?, &guard::Facts::default())? {
+            for step in left_behind(Path::new("/"))? {
                 if let Step::Ufw(a) = step {
                     ufw(&a)?;
                 }
@@ -193,6 +193,22 @@ fn state_in(root: &Path) -> Result<State, String> {
     })
 }
 
+/// What has to go from the firewall before the helper does. Without ufw, or
+/// without rules of it that can be read, there is no block of Foil's to
+/// remove, and never a reason to keep the helper on the computer.
+fn left_behind(root: &Path) -> Result<Vec<Step>, String> {
+    if !root.join(UFW.trim_start_matches('/')).is_file() {
+        return Ok(Vec::new());
+    }
+    match state_in(root) {
+        Ok(state) => plan::plan(&Op::RemoveAll, &state, &guard::Facts::default()),
+        Err(why) => {
+            println!("{why} Foil removed no blocks from it.");
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// A command with nothing inherited: fixed path, empty environment.
 fn quiet(program: &str) -> Command {
     let mut c = Command::new(program);
@@ -296,5 +312,35 @@ mod tests {
         assert!(state_in(&root).unwrap_err().contains("user.rules"));
         fs::remove_dir_all(&root).unwrap();
         assert!(state_in(&root).unwrap_err().contains("not installed"));
+    }
+
+    #[test]
+    fn a_firewall_that_is_not_there_never_keeps_the_helper_from_going() {
+        // "foil:keep" on a block of 203.0.113.7, as ufw writes it.
+        let block =
+            "### tuple ### deny any any 203.0.113.7 any 0.0.0.0/0 out comment=666f696c3a6b656570\n";
+        // No ufw at all, and ufw's files left after ufw itself went.
+        let none = machine(&[("etc/hostname", "here\n")]);
+        assert_eq!(left_behind(&none), Ok(vec![]));
+        let gone = machine(&[
+            ("etc/ufw/ufw.conf", "ENABLED=yes\n"),
+            ("etc/ufw/user.rules", block),
+        ]);
+        assert_eq!(left_behind(&gone), Ok(vec![]));
+        // ufw is there, but its settings or its rules are not.
+        let bare = machine(&[("usr/bin/ufw", "")]);
+        assert_eq!(left_behind(&bare), Ok(vec![]));
+        let ruleless = machine(&[("usr/bin/ufw", ""), ("etc/ufw/ufw.conf", "ENABLED=yes\n")]);
+        assert_eq!(left_behind(&ruleless), Ok(vec![]));
+        // With ufw in order, Foil's block still goes first.
+        let whole = machine(&[
+            ("usr/bin/ufw", ""),
+            ("etc/ufw/ufw.conf", "ENABLED=yes\n"),
+            ("etc/ufw/user.rules", block),
+        ]);
+        assert_eq!(left_behind(&whole).unwrap().len(), 1);
+        for root in [none, gone, bare, ruleless, whole] {
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

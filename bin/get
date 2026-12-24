@@ -17,44 +17,57 @@
 # foil --update and foil --uninstall.
 #
 #   FOIL_SRC   where the source goes (default ~/.local/src/foil)
-#   FOIL_REPO  where it comes from (default the repository on GitHub)
+#   FOIL_REPO  where it comes from (default the repository on GitHub; for a
+#              source that is already here, where that one came from)
 #   FOIL_REF   the branch or tag to install (default main)
 set -euo pipefail
 
 # Install packages with pacman, or say in plain words why that did not work.
 install_missing() {
-  echo "Foil needs $* to build. Installing with pacman (asks for your password):"
+  # Under "curl | bash" the input is this script, not the person: pacman
+  # would take its end for a no. So it asks on the terminal itself.
+  if ! (exec </dev/tty) 2>/dev/null; then
+    echo "Foil needs $* to build, and there is no terminal here to ask for your password. Open a terminal and run this there: sudo pacman -S --needed $*. Then try again." >&2
+    return 1
+  fi
+  # A computer that was never updated has no list of available software
+  # yet. Fetching only the list would leave it half updated, so the whole
+  # update comes first.
+  if [[ ! -e ${FOIL_PACMAN_SYNC:-/var/lib/pacman/sync}/extra.db ]]; then
+    update_first
+    return 1
+  fi
+  echo "Foil needs $* to build. Pacman installs that now. It asks for your password and then for a yes:"
   if ! sudo -v; then
     echo "Without your password $* cannot be installed, and Foil cannot be built without it. Nothing was changed; run the same line again when you are ready." >&2
     return 1
   fi
-  # A computer that was never updated has no list of available software yet.
-  if [[ ! -e /var/lib/pacman/sync/extra.db ]]; then
-    sudo pacman -Sy || return 1
-  fi
-  # No questions: this script itself comes in where pacman would read the
-  # answer from (curl … | bash), so it would take silence for a no.
   local said
   said=$(mktemp)
-  if sudo env LC_ALL=C pacman -S --needed --noconfirm "$@" 2>"$said"; then
+  # shellcheck disable=SC2024 # the terminal is yours, not root's
+  if sudo env LC_ALL=C pacman -S --needed "$@" </dev/tty 2>"$said"; then
     rm -f "$said"
     return
   fi
+  cat "$said" >&2
   # What the software servers offer now does not fit beside what is
   # installed here (the same signs as in the helper, software.rs).
-  if grep -qE "returned error: 404|breaks dependency|(could not|unable to) satisfy dependenc|conflicting (dependencies|files)|exists in filesystem|are in conflict" "$said"; then
-    echo "This computer has to be updated first: what Foil needs to build no longer fits beside the software installed here. Nothing was installed." >&2
-    if command -v omarchy-update >/dev/null; then
-      echo "Run omarchy-update, restart when it asks, and then run the same line again." >&2
-    else
-      echo "Update it (sudo pacman -Syu), then run the same line again." >&2
-    fi
+  if grep -qE "returned error: 404|breaks dependency|(could not|unable to) satisfy dependenc|conflicting (dependencies|files)|exists in filesystem|are in conflict|target not found" "$said"; then
+    update_first
   else
-    cat "$said" >&2
-    echo "$* could not be installed; pacman says why above. Run the same line again to retry." >&2
+    echo "Foil was not installed: it needs $* to build, and pacman did not install that. Nothing else was changed; run the same line again to retry." >&2
   fi
   rm -f "$said"
   return 1
+}
+
+update_first() {
+  echo "This computer has to be updated first: what Foil needs to build does not fit beside the software installed here. Nothing was installed." >&2
+  if command -v omarchy-update >/dev/null; then
+    echo "Run omarchy-update, restart when it asks, and then run the same line again." >&2
+  else
+    echo "Update it (sudo pacman -Syu), then run the same line again." >&2
+  fi
 }
 
 # All of it in functions, called on the last line: a download that broke
@@ -136,13 +149,28 @@ main() {
 
   if [[ -d $src/.git ]]; then
     echo "Updating Foil's source in $src"
-    git -C "$src" fetch --quiet origin "$ref"
-    # Only ever forward: changes of your own in that folder stop the update
-    # instead of being thrown away.
-    if ! git -C "$src" merge --quiet --ff-only FETCH_HEAD; then
+    # Whether the commit that is here was fetched, or holds work of your own.
+    # Looked at before fetching, which can change what counts as fetched.
+    local own
+    own=$(git -C "$src" rev-list --max-count=1 HEAD --not --remotes --glob='refs/foil/*')
+    [[ -n $own ]] || git -C "$src" update-ref refs/foil/fetched HEAD
+    git -C "$src" fetch --quiet "${FOIL_REPO:-origin}" "$ref"
+    # Changes of your own in that folder stop the update instead of being
+    # thrown away. Without any, it follows GitHub also when the history
+    # there was written anew; --keep still stops for a file you changed.
+    local moved=0
+    if git -C "$src" merge-base --is-ancestor HEAD FETCH_HEAD ||
+      git -C "$src" merge-base --is-ancestor FETCH_HEAD HEAD; then
+      git -C "$src" merge --quiet --ff-only FETCH_HEAD && moved=1
+    elif [[ -z $own ]]; then
+      echo "The newest source does not continue from the one that is here, so it takes its place."
+      git -C "$src" reset --quiet --keep FETCH_HEAD && moved=1
+    fi
+    if ((!moved)); then
       echo "The source in $src has changes of its own, so it was not updated. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
       exit 1
     fi
+    [[ -n $own ]] || git -C "$src" update-ref refs/foil/fetched HEAD
   elif [[ -e $src ]]; then
     echo "$src exists and is not Foil's source. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
     exit 1
@@ -150,6 +178,8 @@ main() {
     echo "Getting Foil's source into $src"
     mkdir -p "$(dirname "$src")"
     git clone --quiet --depth 1 --branch "$ref" "$repo" "$src"
+    # What was fetched, so that removing Foil can tell it from your own work.
+    git -C "$src" update-ref refs/foil/fetched HEAD
   fi
 
   # Nothing new, and the Foil that is installed is built from exactly this:

@@ -8,7 +8,7 @@ Foil needs GTK 4.14+ and libadwaita 1.5+ (both in Omarchy / Arch) and Rust 1.89+
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
 ```
 
-[`bin/get`](../bin/get) installs what building needs and is missing (git, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it only ever moves the source forward, and stops when that folder holds changes of your own.
+[`bin/get`](../bin/get) installs what building needs and is missing (git, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it brings the source to the newest, and stops when that folder holds changes of your own.
 
 What follows `bash -s --` goes to `bin/install`:
 
@@ -33,7 +33,7 @@ foil --update
 The installed Foil carries the install script, so this needs nothing but Foil itself. It fetches the newest source into `~/.local/src/foil`, and:
 
 - when the Foil you have is built from exactly that source, it says so and builds nothing (`foil --version` names the commit; `--force` builds again all the same);
-- it only ever moves the source forward, and stops when that folder holds changes of your own;
+- it brings the source to the newest, and stops when that folder holds changes of your own;
 - it builds first and puts the new Foil in place in one move afterwards, so a build that fails leaves the Foil you have as it was;
 - it restarts the background watch on the new Foil and leaves your settings, history and quarantine alone.
 
@@ -51,7 +51,7 @@ This too needs nothing but Foil itself: no source folder, no download. In this o
 2. Foil's place in the desktop: the file manager's menu entry, the mark in the bar, the background watch.
 3. Foil itself, its launcher entry, icon and status file.
 4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
-5. The source in `~/.local/src/foil`, unless it holds changes of your own.
+5. The source in `~/.local/src/foil`, unless it may hold work of your own (changes, commits or stashes).
 
 It ends with **Foil is removed.**, or says what is still there. When Foil itself is already gone but something of it is left, the install line with `--uninstall` fetches the same script and finishes the job.
 
@@ -92,7 +92,7 @@ The virus scanner is set up from the window too, each from its own row on the ov
 
 Each first shows the exact steps it will take, then asks for your password once; the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails.
 
-On a computer that has not been updated since it was installed (a fresh Omarchy), two things come first. It has no list of available software yet, so the steps begin with downloading that list. And what the software servers offer today may not fit beside what the installer put there: then nothing is changed, the row says that the computer has to be updated first, and its button becomes **Update…**, which opens Omarchy's own update in its window (the same one as in Omarchy's menu). Foil never updates the system by itself. After the update, **Install…** is on the row again. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
+A computer that has not been updated since it was installed (a fresh Omarchy) has to be updated first: it has no list of available software yet, or what the software servers offer today does not fit beside what the installer put there. Then nothing is changed, Foil says so, and offers **Update system…** (on the row **Update…**), which opens Omarchy's own update in its window (the same one as in Omarchy's menu). Foil never updates the system by itself. After the update, **Install…** is on the row again. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
 
 ```sh
 sudo freshclam && sudo systemctl enable --now clamav-freshclam clamav-daemon

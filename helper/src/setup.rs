@@ -28,7 +28,11 @@ pub fn files() -> [&'static str; 3] {
 pub fn install() -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| format!("Cannot find this program: {e}."))?;
     let program = fs::read(&me).map_err(|e| format!("Cannot read this program: {e}."))?;
-    put(Path::new(BIN), &program, 0o755)?;
+    let bin = Path::new(BIN);
+    if let Some(dir) = bin.parent() {
+        own_folder(dir)?;
+    }
+    put(bin, &program, 0o755)?;
     put(Path::new(POLICY), POLICY_TEXT.as_bytes(), 0o644)?;
     put(Path::new(UNIT), UNIT_TEXT.as_bytes(), 0o644)?;
     systemctl(&["daemon-reload"])?;
@@ -46,6 +50,20 @@ pub fn uninstall() -> Result<(), String> {
     }
     let _ = fs::remove_dir("/usr/local/lib/foil");
     systemctl(&["daemon-reload"])
+}
+
+/// Foil's own folder, which everyone may look into: Foil runs as the user
+/// and has to find the helper there. The umask of whoever runs this must
+/// not decide that, and a folder an older helper made too closed is opened.
+fn own_folder(dir: &Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Could not set up {}: {e}.", dir.display());
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    fs::create_dir_all(dir).map_err(fail)?;
+    // The folders above it only when they were made here just now.
+    for made in missing.into_iter().chain([dir]) {
+        fs::set_permissions(made, fs::Permissions::from_mode(0o755)).map_err(fail)?;
+    }
+    Ok(())
 }
 
 /// Write a file whole or not at all: a new file beside it, then a rename.
@@ -149,6 +167,28 @@ mod tests {
         );
         assert!(!path.with_extension("foil-new").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn everyone_can_look_into_the_helpers_folder_whatever_the_umask() {
+        let root = std::env::temp_dir().join(format!("foil-helper-folder-{}", std::process::id()));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        set(&root, 0o700);
+        let dir = root.join("lib/foil");
+        own_folder(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&root.join("lib")), 0o755);
+        assert_eq!(mode(&root), 0o700, "a folder that was there stays as it is");
+        // What an older helper left behind under umask 077 is repaired, and
+        // so is one that others could write to.
+        for wrong in [0o700, 0o777] {
+            set(&dir, wrong);
+            own_folder(&dir).unwrap();
+            assert_eq!(mode(&dir), 0o755);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn tempfile_dir() -> std::path::PathBuf {
