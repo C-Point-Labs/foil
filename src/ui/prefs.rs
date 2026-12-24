@@ -437,7 +437,7 @@ impl Prefs {
         opacity.set_draw_value(false);
         opacity.set_hexpand(true);
         opacity.set_increments(5.0, 5.0);
-        for v in (OPACITY_MIN..=OPACITY_MAX).step_by(5) {
+        for v in (OPACITY_MIN..=OPACITY_MAX).step_by(10) {
             opacity.add_mark(v as f64, gtk::PositionType::Bottom, None);
         }
         opacity.update_property(&[gtk::accessible::Property::Label("Background opacity")]);
@@ -464,7 +464,7 @@ impl Prefs {
         slider.set_size_request(250, -1);
         body.append(&setting(
             "Opacity",
-            "How much of the desktop shows through the window.",
+            "How much of the desktop shows through the window: at 100% nothing, lower and the window turns to glass over it, with your desktop's blur.",
             &slider,
             true,
         ));

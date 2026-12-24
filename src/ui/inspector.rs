@@ -3170,6 +3170,7 @@ impl Inspector {
         // not widen the column.
         let root = gtk::ScrolledWindow::new();
         root.add_css_class("foil-inspector");
+        root.add_css_class("foil-frost");
         root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
         root.set_propagate_natural_width(false);
         // The search field sits above the pages, so typing never rebuilds

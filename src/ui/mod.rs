@@ -1044,8 +1044,16 @@ impl App {
         if w.opacity.get() != op {
             w.opacity.set(op);
             let a = op as f64 / 100.0;
+            // The stage is clear glass; where there is text to read (the
+            // verdict, the side panel, the 24 hours) the glass is frosted,
+            // so it stays readable over whatever is behind.
+            let frost = if op < 100 {
+                "window.foil-window .foil-frost { background-color: alpha(@window_bg_color, 0.55); }\n"
+            } else {
+                ""
+            };
             w.bg_css.load_from_string(&format!(
-                "window.foil-window {{ background-color: alpha(@window_bg_color, {a:.2}); }}\n"
+                "window.foil-window {{ background-color: alpha(@window_bg_color, {a:.2}); }}\n{frost}"
             ));
             for c in &w.canvases {
                 c.queue_draw();
@@ -2998,6 +3006,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     // The verdict line; its buttons drop below it when the window is narrow.
     let top_bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
     top_bar.add_css_class("foil-top");
+    top_bar.add_css_class("foil-frost");
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     top_bar.append(&top);
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 16);
@@ -3241,7 +3250,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     where_row.append(&credit);
     row.append(&where_row);
 
-    let time_panel = panel(&["rule-top"]);
+    let time_panel = panel(&["rule-top", "foil-frost"]);
     time_panel.set_vexpand(true);
     let (h, time_summary) = panel_header("Last 24 hours");
     time_panel.append(&h);

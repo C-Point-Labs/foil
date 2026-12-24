@@ -145,7 +145,9 @@ fn rise(cr: &cairo::Context, a: (f64, f64), b: (f64, f64)) {
 fn plate(cr: &cairo::Context, g: &Geo, z: f64, t: &Tones) {
     let c = g.corners(0.0, 0.0, g.w, D, z);
     poly(cr, &c);
-    pen::set_a(cr, t.bg.mix(t.fg, 0.07), 0.82);
+    // A pane of the same glass as the window: as the window lets more of
+    // the desktop through, so does the sheet.
+    pen::set_a(cr, t.bg.mix(t.fg, 0.07), 0.82 * pen::area_alpha());
     let _ = cr.fill_preserve();
     pen::set_a(cr, t.border, 0.9);
     cr.set_line_width(1.0);
@@ -825,7 +827,7 @@ impl Painter for Strata {
                 let (a, b) = (g.p(x0, 0.0, z0), g.p(x0, D, z0));
                 cr.move_to(a.0, a.1);
                 cr.line_to(b.0, b.1);
-                pen::set(cr, t.bg.mix(t.fg, 0.07));
+                pen::set_a(cr, t.bg.mix(t.fg, 0.07), pen::area_alpha());
                 cr.set_line_width(4.6);
                 let _ = cr.stroke_preserve();
                 pen::set_a(cr, t.fg, 0.6);

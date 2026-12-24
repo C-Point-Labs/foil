@@ -16,7 +16,7 @@ use std::sync::{OnceLock, RwLock};
 
 /// How long the network part of the model is reused, in seconds.
 pub const REFRESH_CHOICES: [u64; 4] = [2, 5, 10, 30];
-pub const OPACITY_MIN: u8 = 80;
+pub const OPACITY_MIN: u8 = 40;
 pub const OPACITY_MAX: u8 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,7 +125,7 @@ impl Language {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Window background opacity in percent, 80..=100. The interface applies it.
+    /// Window background opacity in percent, 40..=100. The interface applies it.
     pub background_opacity: u8,
     pub motion: Motion,
     /// Seconds between network readings: one of `REFRESH_CHOICES`.
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_refused_or_clamped() {
         let mut s = Settings::default();
-        assert!(s.set(Setting::BackgroundOpacity(50)).is_err());
+        assert!(s.set(Setting::BackgroundOpacity(30)).is_err());
         assert!(s.set(Setting::RefreshSecs(1)).is_err());
         s.set(Setting::BackgroundOpacity(85)).unwrap();
         assert_eq!(s.background_opacity, 85);
@@ -591,6 +591,6 @@ mod tests {
         let p = tmp.path().join("settings.json");
         std::fs::write(&p, r#"{"background_opacity": 10, "refresh_secs": 25}"#).unwrap();
         let (s, _) = Settings::load(&p);
-        assert_eq!((s.background_opacity, s.refresh_secs), (80, 30));
+        assert_eq!((s.background_opacity, s.refresh_secs), (40, 30));
     }
 }

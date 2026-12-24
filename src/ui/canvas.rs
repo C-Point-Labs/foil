@@ -504,6 +504,11 @@ pub mod pen {
         AREA_ALPHA.with(|c| c.set(a.clamp(0.0, 1.0)));
     }
 
+    /// How opaque the window's background is, 0 to 1.
+    pub fn area_alpha() -> f64 {
+        AREA_ALPHA.with(|a| a.get())
+    }
+
     /// A filled area: as opaque as the window's background.
     pub fn area(cr: &cairo::Context, c: Rgb) {
         cr.set_source_rgba(c.0, c.1, c.2, AREA_ALPHA.with(|a| a.get()));
