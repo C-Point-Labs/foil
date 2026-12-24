@@ -382,7 +382,7 @@ fn geoip_cli() -> std::process::ExitCode {
 }
 
 fn scan_cli(args: &[String]) -> std::process::ExitCode {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     // The same action as the window's "Scan now" / "Scan everything again".
     let action = model::Action::scan_from_args(args);
     let Some((paths, full)) = action.scan_request() else {
@@ -393,7 +393,7 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
         // The same folders as "Scan now" in the window.
         let (targets, problem) = headless::listed();
         if let Some(p) = problem {
-            eprintln!("foil: {p}");
+            headless::complain(&format!("foil: {p}"));
         }
         targets
     } else {
@@ -411,40 +411,39 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
         },
         &|p| {
             if tty {
-                print!("\r\x1b[2K{}", p.line());
-                let _ = std::io::stdout().flush();
+                headless::raw(&format!("\r\x1b[2K{}", p.line()));
             }
         },
         &std::sync::atomic::AtomicBool::new(false),
     );
     if tty {
-        print!("\r\x1b[2K");
+        headless::raw("\r\x1b[2K");
     }
     beacon::refresh();
     let report = done.report;
     if let Some(e) = done.save_error {
-        eprintln!("foil: could not save the result: {e}");
+        headless::complain(&format!("foil: could not save the result: {e}"));
     }
     for f in &report.findings {
-        println!("FOUND  {}  {}", f.signature, f.path);
+        headless::say(&[format!("FOUND  {}  {}", f.signature, f.path)]);
     }
     // By name, so nobody has to guess what was not looked at.
     let w = &report.warnings;
     for p in w.unreadable.iter().chain(&w.oversized) {
-        println!("NOT SCANNED  {p}");
+        headless::say(&[format!("NOT SCANNED  {p}")]);
     }
     let unnamed = w.left_out() - (w.unreadable.len() + w.oversized.len()) as u64;
     if unnamed > 0 {
-        println!("NOT SCANNED  {} more", scan::files(unnamed));
+        headless::say(&[format!("NOT SCANNED  {} more", scan::files(unnamed))]);
     }
     for e in &report.errors {
-        eprintln!("error  {e}");
+        headless::complain(&format!("error  {e}"));
     }
     for w in report.warnings.sentences() {
-        eprintln!("note   {w}");
+        headless::complain(&format!("note   {w}"));
     }
     let total: u64 = report.folders.iter().map(|f| f.files).sum();
-    println!(
+    headless::say(&[format!(
         "{:?} with {} in {:.1} s: {}{}{}, {} finding(s)",
         report.outcome,
         match report.engine.as_str() {
@@ -463,7 +462,7 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
             n => format!(", {} not scanned", scan::thousands(n)),
         },
         report.findings.len()
-    );
+    )]);
     match report.outcome {
         scan::Outcome::Clean => std::process::ExitCode::SUCCESS,
         scan::Outcome::Infected => std::process::ExitCode::from(1),

@@ -257,7 +257,7 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     write(&status);
     // Often read by a script that wants one line of it (`| head -1`).
     if args.iter().any(|a| a == "--json") {
-        crate::headless::say(&[serde_json::to_string_pretty(&status).unwrap_or_default()]);
+        crate::headless::say_json(&status);
     } else {
         crate::headless::say(&lines(&status, crate::scan::can_scan()));
     }
