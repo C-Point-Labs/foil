@@ -43,6 +43,7 @@ Overrides for testing:
 | `src/net.rs` | `/proc/net` parsing and socket → process mapping |
 | `src/procs.rs` | The running programs and their signs of malware; `--processes` |
 | `src/firewall.rs` | Reading ufw; Foil's own rules; the helper's digest |
+| `src/unit.rs` | The systemd service a program runs in |
 | `src/protect.rs` | Blocking, closing, pausing and stopping: what each does, then doing it |
 | `src/uninstall.rs` | The package a program came from, and the terminal that removes it |
 | `src/geo.rs` | Offline GeoIP places, home from the time zone; the city database download |

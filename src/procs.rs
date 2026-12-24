@@ -19,6 +19,7 @@
 //! everyone in this process (the window, the bar's status, the background
 //! watch).
 
+use crate::quarantine::Held;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,9 @@ pub enum Weight {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Sign {
+    /// Foil moved its program file to quarantine (and perhaps deleted it
+    /// there) while it ran, and it still runs.
+    Quarantined { held: Held },
     /// Runs from a program file that was deleted and not replaced.
     Deleted { path: String, strong: bool },
     /// Runs from memory only: there is no program file at all.
@@ -70,6 +74,9 @@ pub enum Sign {
 impl Sign {
     pub fn weight(&self) -> Weight {
         let strong = match self {
+            // Flagged by the scanner and still running; moved by the
+            // user's own choice, it says nothing about malware.
+            Sign::Quarantined { held } => held.flagged.is_some(),
             Sign::Deleted { strong, .. }
             | Sign::Temporary { strong, .. }
             | Sign::Fetches { strong, .. }
@@ -91,6 +98,7 @@ impl Sign {
     /// A short name for it: "Runs from memory".
     pub fn title(&self) -> String {
         match self {
+            Sign::Quarantined { .. } => "Still runs, though Foil took its file away".into(),
             Sign::Deleted { .. } => "Its program file was deleted".into(),
             Sign::Memory { .. } => "Runs from memory only".into(),
             Sign::Temporary { .. } => "Runs from a temporary folder".into(),
@@ -109,6 +117,36 @@ impl Sign {
     /// One or two plain sentences: what Foil saw and why it matters.
     pub fn why(&self) -> String {
         match self {
+            Sign::Quarantined { held } => {
+                let file = held
+                    .original
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(" ({p})"));
+                let did = match (held.by_hand, held.deleted) {
+                    (true, false) => {
+                        format!("You moved its program file{file} to quarantine while it ran.")
+                    }
+                    (true, true) => format!(
+                        "You moved its program file{file} to quarantine while it ran, and the file was deleted there."
+                    ),
+                    (false, false) => format!("Its program file{file} is in Foil's quarantine."),
+                    (false, true) => format!(
+                        "Its program file{file} was in Foil's quarantine and was deleted there."
+                    ),
+                };
+                let means = match &held.flagged {
+                    Some(sig) => format!(
+                        "The scanner flagged that file as {sig}, and the program started from it is still active: stop it."
+                    ),
+                    None if held.by_hand => {
+                        "No scan flagged it, so this is no sign of malware.".into()
+                    }
+                    None => "Foil no longer knows why it was moved there.".into(),
+                };
+                format!(
+                    "{did} That does not stop a program that already runs: it goes on until you stop it. {means}"
+                )
+            }
             Sign::Deleted { path, .. } => format!(
                 "It still runs, but its program file ({path}) was deleted and nothing took its place. Malware often deletes itself after it starts, so nothing is left to find on disk. A program that was uninstalled while it ran looks the same."
             ),
@@ -151,6 +189,7 @@ impl Sign {
     /// The part of it that comes from the machine: a path, an address.
     pub fn detail(&self) -> String {
         match self {
+            Sign::Quarantined { held } => held.original.clone().unwrap_or_else(|| held.id.clone()),
             Sign::Deleted { path, .. }
             | Sign::Temporary { path, .. }
             | Sign::Unpackaged { path } => path.clone(),
@@ -190,8 +229,25 @@ pub fn standing(signs: &[Sign]) -> Option<Standing> {
     }
 }
 
+/// A program started by another one, directly or further down.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Child {
+    pub name: String,
+    pub pid: u32,
+    /// Remote addresses it is connected to over TCP.
+    pub remotes: Vec<String>,
+    /// Ports it listens on: "tcp 127.0.0.1:3773".
+    pub ports: Vec<String>,
+    /// UDP sockets it holds. Where those go cannot be read from `/proc`.
+    pub udp: usize,
+}
+
+/// Most of the programs below one that are listed.
+const MAX_CHILDREN: usize = 20;
+
 /// A running program (one process), with the signs Foil found in it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Program {
     /// "4242@81234": its id and start time, so a new process that reuses
@@ -214,6 +270,16 @@ pub struct Program {
     pub parents: Vec<String>,
     /// Remote addresses it is connected to: "203.0.113.9:4444".
     pub remotes: Vec<String>,
+    /// Ports it listens on: "tcp 127.0.0.1:3773".
+    pub ports: Vec<String>,
+    /// UDP sockets it holds. Where those go cannot be read from `/proc`.
+    pub udp: usize,
+    /// The programs it started, and those they started.
+    pub children: Vec<Child>,
+    /// The systemd service it runs in.
+    pub service: Option<crate::unit::Service>,
+    /// Its program file is in Foil's quarantine, or was deleted there.
+    pub held: Option<Held>,
     /// Memory in use (resident), in KiB.
     pub memory_kb: u64,
     /// Processor use since it started, in percent of one core.
@@ -237,7 +303,7 @@ impl Program {
     /// What "This is expected" remembers: the program file, or the name for
     /// a program whose file Foil cannot see.
     pub fn identity(&self) -> String {
-        identity(self.exe.as_deref(), &self.name)
+        held_identity(self.held.as_ref(), self.exe.as_deref(), &self.name)
     }
 
     /// The command line as one line, for the window (never sent as it is:
@@ -255,12 +321,22 @@ impl Program {
 
     /// Its program file is still there to scan or show.
     pub fn file_present(&self) -> bool {
-        self.path()
-            .is_some_and(|p| p.starts_with('/') && Path::new(p).is_file())
+        self.held.is_none()
+            && self
+                .path()
+                .is_some_and(|p| p.starts_with('/') && Path::new(p).is_file())
             && !self
                 .signs
                 .iter()
                 .any(|s| matches!(s, Sign::Deleted { .. } | Sign::Memory { .. }))
+    }
+}
+
+/// A program whose file Foil moved is still the one at its old place.
+fn held_identity(held: Option<&Held>, exe: Option<&str>, name: &str) -> String {
+    match held.and_then(|h| h.original.as_deref()) {
+        Some(p) => identity(Some(p), name),
+        None => identity(exe, name),
     }
 }
 
@@ -332,6 +408,8 @@ pub struct Raw {
     /// A file is at the program's path now (one replaced while it runs, by
     /// an update).
     pub exe_replaced: bool,
+    /// What Foil itself did with that file.
+    pub held: Option<Held>,
     /// It sees another set of folders than Foil (a container, a Flatpak):
     /// its paths do not mean what they mean here.
     pub elsewhere: bool,
@@ -457,7 +535,9 @@ fn path_signs(r: &Raw, exe: &str, names: &[&str], cx: &Ctx, out: &mut Vec<Sign>)
     let path = exe.strip_suffix(DELETED).unwrap_or(exe);
     let temp = temporary(path);
     let hidden = basename(path).starts_with('.');
-    if deleted && !r.exe_replaced {
+    if let Some(held) = &r.held {
+        out.push(Sign::Quarantined { held: held.clone() });
+    } else if deleted && !r.exe_replaced {
         out.push(Sign::Deleted {
             path: path.to_string(),
             strong: temp.is_some() || hidden,
@@ -840,6 +920,7 @@ pub fn read(proc: &Path, pid: u32, own_ns: Option<&str>) -> Option<Raw> {
         args,
         exe,
         exe_replaced,
+        held: None,
         elsewhere,
         tracer,
         preload,
@@ -896,6 +977,53 @@ fn remotes(proc: &Path) -> HashMap<u64, String> {
                 out.insert(s.inode, crate::net::fmt_addr(&ip, s.remote_port));
             }
         }
+    }
+    out
+}
+
+/// What a process has open to the network, by socket inode.
+enum Open {
+    /// Listens: "tcp 127.0.0.1:3773".
+    Port(String),
+    Udp,
+}
+
+fn open_sockets(proc: &Path) -> HashMap<u64, Open> {
+    use crate::net::Proto;
+    let mut out = HashMap::new();
+    for (file, proto) in [
+        ("tcp", Proto::Tcp),
+        ("tcp6", Proto::Tcp),
+        ("udp", Proto::Udp),
+        ("udp6", Proto::Udp),
+    ] {
+        let text = std::fs::read_to_string(proc.join("net").join(file)).unwrap_or_default();
+        for s in crate::net::parse_proc_net(&text, proto) {
+            if s.is_listening() {
+                let at = crate::net::fmt_addr(&s.local, s.local_port);
+                let port = format!("{} {at}", proto.label().to_lowercase());
+                out.insert(s.inode, Open::Port(port));
+            } else if proto == Proto::Udp {
+                out.insert(s.inode, Open::Udp);
+            }
+        }
+    }
+    out
+}
+
+/// The processes below `pid`, nearest first.
+pub fn below(pid: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut from = vec![pid];
+    while !from.is_empty() {
+        let mut next: Vec<u32> = parents
+            .iter()
+            .filter(|(p, up)| from.contains(up) && **p != pid && !out.contains(p))
+            .map(|(p, _)| *p)
+            .collect();
+        next.sort_unstable();
+        out.extend(&next);
+        from = next;
     }
     out
 }
@@ -985,6 +1113,8 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
     let has = |p: &str| packages.as_ref().is_some_and(|k| k.has(p));
     let packaged: Option<&dyn Fn(&str) -> bool> = packages.as_ref().map(|_| &has as _);
     let remote = remotes(proc);
+    let open = open_sockets(proc);
+    let quarantine = crate::quarantine::Quarantine::default().lookup();
     let home = crate::headless::home();
     let cx = Ctx {
         uptime,
@@ -998,7 +1128,10 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if let Some(r) = read(proc, pid, own_ns.as_deref()) {
+        if let Some(mut r) = read(proc, pid, own_ns.as_deref()) {
+            if !r.elsewhere && !r.exe_replaced {
+                r.held = r.exe.as_deref().and_then(|e| quarantine.held(e));
+            }
             raws.insert(pid, r);
         }
     }
@@ -1019,10 +1152,23 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             parents.push(format!("{} ({})", p.name, p.pid));
             up = p.ppid;
         }
-        let mut remotes: Vec<String> = sockets_of(proc, r.pid)
-            .into_iter()
-            .filter_map(|i| remote.get(&i).cloned())
+        let sockets = sockets_of(proc, r.pid);
+        let mut remotes: Vec<String> = sockets
+            .iter()
+            .filter_map(|i| remote.get(i).cloned())
             .collect();
+        let mut ports = Vec::new();
+        let mut udp = 0;
+        for i in &sockets {
+            match open.get(i) {
+                Some(Open::Port(p)) => ports.push(p.clone()),
+                Some(Open::Udp) => udp += 1,
+                None => {}
+            }
+        }
+        ports.sort();
+        ports.dedup();
+        ports.truncate(20);
         remotes.sort();
         remotes.dedup();
         remotes.truncate(20);
@@ -1038,7 +1184,7 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             key: format!("{}@{}", r.pid, r.start_ticks),
             pid: r.pid,
             start_ticks: r.start_ticks,
-            expected: expected.contains(&identity(r.exe.as_deref(), &r.name)),
+            expected: expected.contains(&held_identity(r.held.as_ref(), r.exe.as_deref(), &r.name)),
             name: r.name.clone(),
             exe: r.exe.clone(),
             args: r.args.clone(),
@@ -1047,10 +1193,40 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             started: boot + r.start_ticks / TICKS,
             parents,
             remotes,
+            ports,
+            udp,
+            children: Vec::new(),
+            service: crate::unit::of(proc, r.pid),
+            held: r.held.clone(),
             signs,
             standing,
             paused: r.stopped,
         });
+    }
+    let up: HashMap<u32, u32> = raws.values().map(|r| (r.pid, r.ppid)).collect();
+    let child: HashMap<u32, Child> = programs
+        .iter()
+        .map(|p| {
+            let c = Child {
+                name: p.name.clone(),
+                pid: p.pid,
+                remotes: p.remotes.clone(),
+                ports: p.ports.clone(),
+                udp: p.udp,
+            };
+            (p.pid, c)
+        })
+        .collect();
+    for p in &mut programs {
+        // Everything is below the user's systemd: that says nothing.
+        if p.name == "systemd" {
+            continue;
+        }
+        p.children = below(p.pid, &up)
+            .iter()
+            .filter_map(|c| child.get(c).cloned())
+            .take(MAX_CHILDREN)
+            .collect();
     }
     programs.sort_by(|a, b| {
         (b.counts(), b.standing)
@@ -1095,6 +1271,7 @@ pub fn sample(now: u64) -> Vec<Program> {
         expected: false,
         standing: None,
         paused: false,
+        ..Program::default()
     };
     let mut v = vec![
         one(
@@ -1567,6 +1744,60 @@ mod tests {
     }
 
     #[test]
+    fn a_file_foil_took_away_is_not_taken_for_malware_that_hides() {
+        let none = HashMap::new();
+        let c = cx(&none, None);
+        let held = |flagged: Option<&str>, deleted| Held {
+            id: "1798122949-t3".into(),
+            original: Some("/home/me/.t3/t3".into()),
+            flagged: flagged.map(String::from),
+            by_hand: flagged.is_none(),
+            moved: 1_798_122_949,
+            deleted,
+            deleted_at: None,
+        };
+        let look = |h: Held| {
+            let exe = "/home/me/.local/share/foil/quarantine/1798122949-t3 (deleted)";
+            signs(
+                &Raw {
+                    held: Some(h),
+                    ..raw("t3", exe, &["t3", "serve"])
+                },
+                &c,
+            )
+        };
+        // Moved and deleted by the user: one notable sign that says so.
+        let s = look(held(None, true));
+        assert_eq!(kinds(&s), ["Quarantined"]);
+        assert_eq!(standing(&s), Some(Standing::Unusual));
+        let why = s[0].why();
+        assert!(why.starts_with("You moved its program file (/home/me/.t3/t3)"));
+        assert!(why.contains("deleted there") && why.contains("until you stop it"));
+        assert!(why.contains("no sign of malware"), "{why}");
+        // Flagged by the scanner and still active: enough by itself.
+        let s = look(held(Some("Unix.Trojan.X"), false));
+        assert_eq!(standing(&s), Some(Standing::Suspicious));
+        assert!(s[0].why().contains("Unix.Trojan.X"));
+        // "This is expected" still means the program at its old place.
+        let p = Program {
+            exe: Some("/q/1798122949-t3".into()),
+            held: Some(held(None, false)),
+            ..Program::default()
+        };
+        assert_eq!(p.identity(), "exe:/home/me/.t3/t3");
+        assert!(!p.file_present());
+    }
+
+    #[test]
+    fn everything_a_program_started_is_below_it() {
+        let up = HashMap::from([(10, 1), (11, 10), (12, 10), (13, 11), (20, 1)]);
+        assert_eq!(below(10, &up), [11, 12, 13]);
+        assert!(below(20, &up).is_empty());
+        // Numbers that point at each other end too.
+        assert_eq!(below(1, &HashMap::from([(1, 2), (2, 1)])), [2]);
+    }
+
+    #[test]
     fn memory_kernel_names_and_miners_are_strong() {
         let none = HashMap::new();
         let c = cx(&none, None);
@@ -1844,7 +2075,7 @@ mod tests {
             memory_kb: 0,
             cpu: 0.0,
             standing: Some(Standing::Suspicious),
-            paused: false,
+            ..Program::default()
         };
         assert!(s.counts());
         assert_eq!(s.identity(), "exe:/tmp/x");

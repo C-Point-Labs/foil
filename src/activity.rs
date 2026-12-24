@@ -366,6 +366,13 @@ pub enum What {
     Deleted {
         name: String,
     },
+    /// You had Foil stop a program: it was gone when this was written.
+    Stopped {
+        program: String,
+        /// The services stopped with it, which would have started it again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        services: Vec<String>,
+    },
     /// The background watch started: how many folders it watches, and
     /// whether there were more than it takes on.
     Watching {
@@ -427,6 +434,12 @@ impl Entry {
                     .map_or_else(|| "its folder".into(), |d| tilde(d, home))
             ),
             What::Deleted { name } => format!("You deleted {name} from quarantine for good."),
+            What::Stopped { program, services } if services.is_empty() => {
+                format!("You stopped {program}.")
+            }
+            What::Stopped { program, services } => {
+                format!("You stopped {program}, with {}.", services.join(" and "))
+            }
             What::Watching {
                 folders,
                 capped: false,
@@ -792,6 +805,24 @@ mod tests {
             }),
             "You put eicar.com back in ~/Downloads."
         );
+        assert_eq!(
+            e(What::Stopped {
+                program: "lerd".into(),
+                services: vec![]
+            }),
+            "You stopped lerd."
+        );
+        let stopped = What::Stopped {
+            program: "t3".into(),
+            services: vec!["t3code.service".into()],
+        };
+        assert_eq!(e(stopped.clone()), "You stopped t3, with t3code.service.");
+        let line = serde_json::to_string(&Entry {
+            t: 1,
+            what: stopped.clone(),
+        })
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Entry>(&line).unwrap().what, stopped);
         assert_eq!(
             e(What::Watching {
                 folders: 412,

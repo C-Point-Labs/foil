@@ -227,6 +227,7 @@ fn suspicious_programs(m: &mut Model) {
             expected: false,
             standing: Some(Standing::Suspicious),
             paused: false,
+            ..Default::default()
         },
         Program {
             key: "3120@120044".into(),
@@ -248,8 +249,24 @@ fn suspicious_programs(m: &mut Model) {
             expected: false,
             standing: Some(Standing::Unusual),
             paused: false,
+            ..Default::default()
         },
     ];
+    // A program that runs as a service and started a helper: stopping it
+    // takes both.
+    if let Some(p) = m.processes.programs.iter_mut().find(|p| p.name == "deno") {
+        p.service = Some(crate::unit::Service {
+            name: "deno-notes.service".into(),
+            user: true,
+        });
+        p.ports = vec!["tcp 127.0.0.1:8000".into()];
+        p.children = vec![crate::procs::Child {
+            name: "cloudflared".into(),
+            pid: 7844,
+            udp: 4,
+            ..Default::default()
+        }];
+    }
     flagged.append(&mut m.processes.programs);
     m.processes.programs = flagged;
 }
@@ -543,6 +560,24 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 ));
             };
             let id = format!("{}-{}", m.now, super::attention::file_name(path));
+            let now = m.now;
+            for p in &mut m.processes.programs {
+                if p.path() == Some(path.as_str()) {
+                    let by_hand = t.signature == crate::quarantine::BY_HAND;
+                    let held = crate::quarantine::Held {
+                        id: id.clone(),
+                        original: Some(path.clone()),
+                        flagged: (!by_hand).then(|| t.signature.clone()),
+                        by_hand,
+                        moved: now,
+                        deleted: false,
+                        deleted_at: None,
+                    };
+                    p.signs = vec![crate::procs::Sign::Quarantined { held: held.clone() }];
+                    p.standing = crate::procs::standing(&p.signs);
+                    p.held = Some(held);
+                }
+            }
             m.quarantine.insert(
                 0,
                 Quarantined {
@@ -556,6 +591,14 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 },
             );
             answer = Ok(Some(id));
+        }
+        Action::StopHeld { id } => {
+            let before = m.processes.programs.len();
+            m.processes
+                .programs
+                .retain(|p| p.held.as_ref().is_none_or(|h| h.id != *id));
+            let name = crate::quarantine::name_in(id);
+            answer = Ok((m.processes.programs.len() < before).then(|| format!("Stopped {name}.")));
         }
         Action::Restore { id } => {
             let Some(i) = m.quarantine.iter().position(|q| q.id == *id) else {
@@ -990,9 +1033,50 @@ pub fn run_scan(weak: Weak<App>) {
     });
 }
 
+/// What runs from a file in the demo (`protect::from_file`).
+pub fn from_file(m: &Model, path: &str) -> Option<crate::protect::FromFile> {
+    let found: Vec<_> = m
+        .processes
+        .programs
+        .iter()
+        .filter(|p| p.held.is_none() && p.path() == Some(path))
+        .collect();
+    let mut services: Vec<String> = found
+        .iter()
+        .filter_map(|p| Some(p.service.as_ref()?.name.clone()))
+        .collect();
+    services.dedup();
+    (!found.is_empty()).then(|| crate::protect::FromFile {
+        copies: found.len(),
+        services,
+        others: found
+            .iter()
+            .flat_map(|p| p.children.iter().map(|c| c.name.clone()))
+            .collect(),
+        desktop: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_demo_program_goes_with_its_file_when_asked() {
+        let mut m = model("");
+        m.processes.programs[0].exe = Some("/home/demo/bin/tool".into());
+        let path = "/home/demo/bin/tool".to_string();
+        assert_eq!(from_file(&m, &path).unwrap().copies, 1);
+        let id = apply(&mut m, &Action::Quarantine { path: path.clone() })
+            .unwrap()
+            .unwrap();
+        assert!(from_file(&m, &path).is_none());
+        assert!(m.processes.programs.iter().any(|p| p.held.is_some()));
+        let said = apply(&mut m, &Action::StopHeld { id: id.clone() }).unwrap();
+        assert_eq!(said.as_deref(), Some("Stopped tool."));
+        assert!(m.processes.programs.iter().all(|p| p.held.is_none()));
+        assert_eq!(apply(&mut m, &Action::StopHeld { id }), Ok(None));
+    }
 
     #[test]
     fn a_quarantined_demo_file_can_be_put_back_and_one_that_is_in_the_way_cannot() {

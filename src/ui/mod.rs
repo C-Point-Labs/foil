@@ -1736,7 +1736,7 @@ impl App {
             .is_some_and(|t| t.current().is_some());
         match cmd {
             Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
-                self.ask_own(inspector::Ask::Quarantine { path });
+                self.ask_quarantine(path, true);
             }
             Cmd::RemoveFoil => self.ask_own(inspector::Ask::RemoveFoil),
             Cmd::Uninstall(path) => {
@@ -1825,6 +1825,19 @@ impl App {
                 }
             }
             Cmd::Keep(keep) => {
+                // On a file for quarantine: let the program run on, or not.
+                let path = match self.asked.borrow().as_ref() {
+                    Some(inspector::Asked {
+                        act: inspector::Ask::Quarantine { path, .. },
+                        busy: false,
+                        ..
+                    }) => Some(path.clone()),
+                    _ => None,
+                };
+                if let Some(path) = path {
+                    self.ask_quarantine(path, !keep);
+                    return;
+                }
                 let act = match self.asked.borrow().as_ref() {
                     Some(inspector::Asked {
                         act: inspector::Ask::Protect(crate::protect::Act::Block { targets, .. }),
@@ -1901,7 +1914,45 @@ impl App {
         });
     }
 
-    /// Ask before one of the window's own actions (quarantine, quit): the
+    /// Ask before a file goes to quarantine. What runs from it is looked up
+    /// first: moving the file alone does not stop that.
+    fn ask_quarantine(&self, path: String, stop: bool) {
+        if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        let known = self
+            .demo
+            .then(|| demo::from_file(&self.model.borrow(), &path));
+        let weak = self.self_weak();
+        glib::spawn_future_local(async move {
+            let running = match known {
+                Some(r) => r,
+                None => {
+                    let path = path.clone();
+                    gio::spawn_blocking(move || crate::protect::from_file(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+            };
+            let Some(app) = weak.upgrade() else { return };
+            // Answered or asked something else meanwhile.
+            if app.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+                return;
+            }
+            let confirm = Ok(inspector::quarantine_confirm(&path, running.as_ref(), stop));
+            let stop = running.filter(|r| !r.desktop).map(|_| stop);
+            app.notice.replace(None);
+            app.asked.replace(Some(inspector::Asked {
+                act: inspector::Ask::Quarantine { path, stop },
+                confirm,
+                busy: false,
+            }));
+            app.drawer.set(true);
+            app.render();
+        });
+    }
+
+    /// Ask before one of the window's own actions (quit, putting back): the
     /// same page as a firewall change, worded by the window itself.
     fn ask_own(&self, act: inspector::Ask) {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
@@ -1912,24 +1963,26 @@ impl App {
             let held = |id: &str| m.quarantine.iter().find(|q| q.id == id).cloned();
             let gone = || "That file is no longer in the quarantine.".to_string();
             match &act {
-                inspector::Ask::Quarantine { path } => Ok(inspector::quarantine_confirm(
-                    path,
-                    m.processes
-                        .programs
-                        .iter()
-                        .any(|p| p.path() == Some(path.as_str())),
-                )),
                 inspector::Ask::Quit => Ok(inspector::quit_confirm()),
                 inspector::Ask::RemoveFoil => Ok(inspector::remove_foil_confirm()),
                 inspector::Ask::Uninstall { package } => Ok(inspector::uninstall_confirm(package)),
                 inspector::Ask::Restore { id } => {
                     held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
                 }
-                inspector::Ask::Delete { id } => {
-                    held(id).map_or_else(|| Err(gone()), |q| Ok(inspector::delete_confirm(&q)))
-                }
+                inspector::Ask::Delete { id } => held(id).map_or_else(
+                    || Err(gone()),
+                    |q| {
+                        let running = m
+                            .processes
+                            .programs
+                            .iter()
+                            .any(|p| p.held.as_ref().is_some_and(|h| h.id == q.id));
+                        Ok(inspector::delete_confirm(&q, running))
+                    },
+                ),
                 inspector::Ask::DeleteAll => Ok(inspector::delete_all_confirm(m.quarantine.len())),
-                inspector::Ask::Protect(_) => return,
+                // These look at the machine first: `ask`, `ask_quarantine`.
+                inspector::Ask::Protect(_) | inspector::Ask::Quarantine { .. } => return,
             }
         };
         self.notice.replace(None);
@@ -2040,7 +2093,7 @@ impl App {
                 self.delete_quarantined(None);
                 return;
             }
-            inspector::Ask::Quarantine { path } => {
+            inspector::Ask::Quarantine { path, stop } => {
                 let reviewing = self
                     .triage
                     .borrow()
@@ -2053,22 +2106,59 @@ impl App {
                 self.act_then(
                     Action::Quarantine { path: path.clone() },
                     Some(Box::new(move |app: &App, r| {
-                        app.asked.replace(None);
                         match r {
-                            // Undo puts it back at once.
                             Ok(id) => {
-                                if reviewing {
-                                    app.decide(Decision::Quarantined(path.clone()));
-                                }
-                                app.tell(
-                                    format!(
-                                        "Moved {name} to quarantine, where it cannot run. It is listed under Quarantine in the overview."
+                                let id = id.unwrap_or_default();
+                                // Undo puts it back at once.
+                                let undo = Some(Cmd::Restore(id.clone()));
+                                let end = move |app: &App, text: String, tone| {
+                                    app.asked.replace(None);
+                                    if reviewing {
+                                        app.decide(Decision::Quarantined(path.clone()));
+                                    }
+                                    app.tell(text, tone, undo);
+                                };
+                                match stop {
+                                    None => end(
+                                        app,
+                                        format!(
+                                            "Moved {name} to quarantine, where it cannot be started. It is listed under Quarantine in the overview."
+                                        ),
+                                        Tone::Plain,
                                     ),
-                                    Tone::Plain,
-                                    id.map(Cmd::Restore),
-                                );
+                                    Some(false) => end(
+                                        app,
+                                        format!(
+                                            "Moved {name} to quarantine. The program still runs, until you stop it."
+                                        ),
+                                        Tone::Warn,
+                                    ),
+                                    Some(true) => app.act_then(
+                                        Action::StopHeld { id },
+                                        Some(Box::new(move |app: &App, r| match r {
+                                            Ok(said) => end(
+                                                app,
+                                                format!(
+                                                    "Moved {name} to quarantine. {}",
+                                                    said.unwrap_or_else(
+                                                        || "Nothing runs from it any more.".into()
+                                                    )
+                                                ),
+                                                Tone::Plain,
+                                            ),
+                                            Err(e) => end(
+                                                app,
+                                                format!("Moved {name} to quarantine, but {e}"),
+                                                Tone::Warn,
+                                            ),
+                                        })),
+                                    ),
+                                }
                             }
-                            Err(e) => app.tell(e, Tone::Warn, None),
+                            Err(e) => {
+                                app.asked.replace(None);
+                                app.tell(e, Tone::Warn, None);
+                            }
                         }
                     })),
                 );
@@ -3700,7 +3790,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
-/// `sig`, `quarantine:<n>`, `quarantine-fold`, `focus:<same forms>`,
+/// `sig`, `quarantine:<n>`, `quarantine-fold`, `quarantine-file:<path>`, `focus:<same forms>`,
 /// `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
@@ -3937,6 +4027,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     app.run(a.cmd);
                 }
             }
+            // Ask to move this file to quarantine: the demo's program files
+            // are not on disk, so their page has no row for it.
+            s if s.starts_with("quarantine-file:") => {
+                app.run(Cmd::Quarantine(s["quarantine-file:".len()..].to_string()));
+            }
             // Search with these words typed.
             s if s.starts_with("search:") => {
                 app.open_search();
@@ -4169,7 +4264,7 @@ const KEYS: &[Binding] = {
             cmd: KeyCmd::Keep,
             keys: &[(K::k, false), (K::K, false)],
             shown: "k",
-            what: "keep a block until you remove it, or only until restart",
+            what: "keep a block until you remove it, or let a program run on",
         },
         Binding {
             cmd: KeyCmd::Yes,

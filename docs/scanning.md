@@ -11,7 +11,7 @@ A scan lists the folders first, then hands the files to ClamAV's scanner service
 
 ## Quarantine
 
-**Quarantine** moves a flagged file to `~/.local/share/foil/quarantine`, read-only and not executable, where it cannot run. The overview lists what is there under **Quarantine (n)**; each file's page has its name, old folder, when it moved, signature, size and SHA-256, all copyable, and:
+**Quarantine** moves a flagged file to `~/.local/share/foil/quarantine`, read-only and not executable, where it cannot be started. A program that already runs from it is stopped too, unless you choose **Let it run on** (see [Running programs](programs.md)). When a notification or **Quarantine threats on arrival** moved the file, nothing is stopped by itself: Foil then tells you that it still runs. The overview lists what is there under **Quarantine (n)**; each file's page has its name, old folder, when it moved, signature, size and SHA-256, all copyable, and:
 
 - **Put it back**: to where it was, with its old permissions. Foil says first that the scanner will flag it again, and refuses when something else is at that place now or the folder is gone.
 - **Delete for good**, and **Delete all**: cannot be undone, and Foil says so before it acts.

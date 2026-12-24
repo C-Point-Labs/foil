@@ -17,8 +17,8 @@ Every action first shows what will happen in plain words, with the exact firewal
 | Close a port to other computers | an open port | **Remove**, or by itself at restart | yes |
 | Turn the firewall on | the firewall check | no (Foil never turns it off) | yes |
 | Pause, resume | a running program of your own | **Resume** | no |
-| Stop | a running program of your own | no | no |
-| Quarantine a program file | a program file of your own, outside the system's folders | **Put it back** | no |
+| Stop | a running program of your own, with its service when it has one | no | no |
+| Quarantine a program file | a program file of your own, outside the system's folders | **Put it back** (a program stopped with it stays stopped) | no |
 | Uninstall | a program from a package | install it again | in the terminal |
 | Move to quarantine | a file the scanner flagged | **Put it back** | no |
 | Delete for good | a file in quarantine | no | no |

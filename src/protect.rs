@@ -13,6 +13,7 @@ use crate::firewall::{self, Life, Request, Status, Target};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
@@ -122,7 +123,7 @@ pub fn sample(act: &Act) -> Confirm {
         (
             None,
             Act::StopProgram { name } | Act::Stop { name, .. } | Act::StopProcess { name, .. },
-        ) => stop_words(name, 1),
+        ) => stop_words(name, 1, &[]),
         (None, Act::PauseProcess { name, .. }) => pause_words(name),
         (None, Act::ResumeProcess { name, .. }) => resume_words(name),
         (None, _) => Confirm::default(),
@@ -198,8 +199,10 @@ pub fn confirm(act: &Act) -> Result<Confirm, String> {
         }
         None => {
             if let Act::StopProcess { name, pid, start } = act {
-                exactly(Path::new("/proc"), name, *pid, *start)?;
-                return Ok(stop_words(name, 1));
+                let proc = Path::new("/proc");
+                let p = exactly(proc, name, *pid, *start)?;
+                let plan = plan(proc, &[p], &crate::unit::info);
+                return Ok(stop_words(name, 1, &plan.services));
             }
             if let Act::PauseProcess { name, pid, start } = act {
                 exactly(Path::new("/proc"), name, *pid, *start)?;
@@ -210,8 +213,10 @@ pub fn confirm(act: &Act) -> Result<Confirm, String> {
                 return Ok(resume_words(name));
             }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
-            let procs = running(Path::new("/proc"), name, pids, &holders(name))?;
-            Ok(stop_words(name, procs.len()))
+            let proc = Path::new("/proc");
+            let procs = running(proc, name, pids, &holders(name))?;
+            let plan = plan(proc, &procs, &crate::unit::info);
+            Ok(stop_words(name, procs.len(), &plan.services))
         }
     }
 }
@@ -267,8 +272,7 @@ pub fn perform(act: &Act) -> Result<Option<String>, String> {
             if let Act::StopProcess { name, pid, start } = act {
                 let proc = Path::new("/proc");
                 let p = exactly(proc, name, *pid, *start)?;
-                return report(name, &signal(proc, &[p], std::time::Duration::from_secs(3)))
-                    .map(|()| None);
+                return stop_all(proc, name, &[p]);
             }
             if let Act::PauseProcess { name, pid, start }
             | Act::ResumeProcess { name, pid, start } = act
@@ -279,7 +283,9 @@ pub fn perform(act: &Act) -> Result<Option<String>, String> {
                 return hold(proc, name, p, pause).map(|()| None);
             }
             let (name, pids) = stopping(act).ok_or("Nothing to do.")?;
-            stop(name, pids).map(|()| None)
+            let proc = Path::new("/proc");
+            let procs = running(proc, name, pids, &holders(name))?;
+            stop_all(proc, name, &procs)
         }
     }
 }
@@ -481,19 +487,40 @@ fn software_words(job: crate::firewall::software::Job, steps: &[Step], c: &mut C
     }
 }
 
-fn stop_words(name: &str, copies: usize) -> Confirm {
+fn stop_words(name: &str, copies: usize, services: &[Part]) -> Confirm {
     Confirm {
         question: format!("Stop {name}?"),
         consequences: vec![
-            if copies == 1 {
+            if !services.is_empty() {
+                let n: usize = services.iter().map(|s| s.members.len()).sum();
+                format!(
+                    "{name} runs as {}, which could start it again by itself. So Foil stops the whole service: {} now, with {} connections.",
+                    service_names(services),
+                    if n == 1 {
+                        "its one program closes".to_string()
+                    } else {
+                        format!("all {n} programs in it close")
+                    },
+                    if n == 1 { "its" } else { "their" },
+                )
+            } else if copies == 1 {
                 format!("{name} closes now, with its connections.")
             } else {
                 format!("All {copies} running parts of {name} close now, with their connections.")
             },
             "Anything not saved in it is lost.".into(),
-            "It may start again by itself or at the next login. Foil cannot undo this; start the program again to get it back.".into(),
+            if services.is_empty() {
+                "It may start again by itself or at the next login. Foil cannot undo this; start the program again to get it back.".into()
+            } else if services.iter().any(|s| s.enabled) {
+                "The service starts again at the next login. Foil cannot undo this; start the service again to get it back.".into()
+            } else {
+                "The service does not start at login; another program can still start it. Foil cannot undo this; start the service again to get it back.".into()
+            },
         ],
-        commands: Vec::new(),
+        commands: services
+            .iter()
+            .map(|s| crate::unit::stop_command(&s.name))
+            .collect(),
         confirm: format!("Stop {name}"),
         password: false,
         irreversible: true,
@@ -545,7 +572,7 @@ fn hold(proc: &Path, name: &str, p: Proc, pause: bool) -> Result<(), String> {
         return Err(format!("Could not {verb} {name} (process {}).", p.pid));
     }
     // The kernel changes its state at once; give it a moment all the same.
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let until = Instant::now() + Duration::from_millis(500);
     loop {
         match stat(proc, p.pid) {
             Some((_, state, start)) if start == p.start => {
@@ -555,10 +582,10 @@ fn hold(proc: &Path, name: &str, p: Proc, pause: bool) -> Result<(), String> {
             }
             _ => return Err(format!("{name} is not running any more.")),
         }
-        if std::time::Instant::now() >= until {
+        if Instant::now() >= until {
             return Err(format!("{name} (process {}) did not {verb}.", p.pid));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -761,16 +788,10 @@ fn signal(proc: &Path, procs: &[Proc], wait: std::time::Duration) -> Stopped {
             out.gone.push(p.pid);
             continue;
         }
-        let ok = Command::new("/usr/bin/kill")
-            .arg("-TERM")
-            .arg("--")
-            .arg(p.pid.to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let ok = kill("-TERM", p);
         if ok {
+            // A paused program only gets to it once it runs again.
+            kill("-CONT", p);
             sent.push(p);
         } else if alive(proc, p) {
             out.refused.push(p.pid);
@@ -778,12 +799,9 @@ fn signal(proc: &Path, procs: &[Proc], wait: std::time::Duration) -> Stopped {
             out.gone.push(p.pid);
         }
     }
-    let until = std::time::Instant::now() + wait;
-    while sent.iter().any(|p| alive(proc, *p)) && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    let left = wait_gone(proc, &sent, wait);
     for p in sent {
-        if alive(proc, p) {
+        if left.contains(&p) {
             out.running.push(p.pid);
         } else {
             out.gone.push(p.pid);
@@ -791,6 +809,407 @@ fn signal(proc: &Path, procs: &[Proc], wait: std::time::Duration) -> Stopped {
     }
     out.gone.sort_unstable();
     out
+}
+
+/// Send one signal to a process.
+fn kill(signal: &str, p: Proc) -> bool {
+    Command::new("/usr/bin/kill")
+        .arg(signal)
+        .arg("--")
+        .arg(p.pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Wait up to `wait` for these to go; the ones that did not.
+fn wait_gone(proc: &Path, procs: &[Proc], wait: Duration) -> Vec<Proc> {
+    let until = Instant::now() + wait;
+    loop {
+        let left: Vec<Proc> = procs.iter().copied().filter(|p| alive(proc, *p)).collect();
+        if left.is_empty() || Instant::now() >= until {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A service to stop whole, because it would start the program again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Part {
+    name: String,
+    /// It starts at login.
+    enabled: bool,
+    /// Every process in it.
+    members: Vec<Proc>,
+    /// Those of them the stop was about.
+    asked: Vec<Proc>,
+}
+
+/// How to stop some processes: some with their service, the rest one by
+/// one.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    services: Vec<Part>,
+    loose: Vec<Proc>,
+}
+
+fn service_names(services: &[Part]) -> String {
+    let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
+    match names.as_slice() {
+        [one] => format!("the service {one}"),
+        many => format!("the services {}", many.join(" and ")),
+    }
+}
+
+/// Every process number under `proc`.
+fn pids(proc: &Path) -> Vec<u32> {
+    std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+        .collect()
+}
+
+/// The file a process runs from, however it is called by now.
+fn program_file(proc: &Path, pid: u32) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(proc.join(pid.to_string()).join("exe")).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+/// Which of `procs` have to be stopped through their service. That is so
+/// for one of the user's services when the process is its main program (or
+/// runs from the same file as that); a program somewhere inside another
+/// one's service (a shell in a terminal that runs as a service) is stopped
+/// by itself. A service with a part of the desktop or Foil in it is never
+/// stopped.
+fn plan(proc: &Path, procs: &[Proc], info: &dyn Fn(&str) -> Option<crate::unit::Info>) -> Plan {
+    let mut out = Plan::default();
+    for &p in procs {
+        let service = crate::unit::of(proc, p.pid).filter(|s| s.user);
+        let Some(service) = service else {
+            out.loose.push(p);
+            continue;
+        };
+        if let Some(s) = out.services.iter_mut().find(|s| s.name == service.name) {
+            s.asked.push(p);
+            continue;
+        }
+        let Some(i) = info(&service.name).filter(|i| {
+            i.main != 0
+                && (i.main == p.pid
+                    || program_file(proc, p.pid)
+                        .is_some_and(|f| program_file(proc, i.main) == Some(f)))
+        }) else {
+            out.loose.push(p);
+            continue;
+        };
+        let mut desktop = false;
+        let mut members = Vec::new();
+        for pid in pids(proc) {
+            if crate::unit::of(proc, pid).as_ref() != Some(&service) {
+                continue;
+            }
+            if let Some((name, state, start)) = stat(proc, pid) {
+                desktop |= session(&name) || pid == std::process::id();
+                if state != 'Z' {
+                    members.push(Proc { pid, start });
+                }
+            }
+        }
+        if desktop {
+            out.loose.push(p);
+            continue;
+        }
+        members.sort_unstable_by_key(|p| p.pid);
+        out.services.push(Part {
+            name: service.name,
+            enabled: i.enabled,
+            members,
+            asked: vec![p],
+        });
+    }
+    // Met before its service was: that stop covers it.
+    let services = &out.services;
+    out.loose
+        .retain(|p| !services.iter().any(|s| s.members.contains(p)));
+    out
+}
+
+/// Stop what `plan` says and wait for it to be gone; `force` ends what does
+/// not go when asked.
+fn carry_out(proc: &Path, plan: &Plan, force: bool) -> Stopped {
+    let mut loose = plan.loose.clone();
+    let mut waiting: Vec<Proc> = Vec::new();
+    for s in &plan.services {
+        if crate::unit::stop(&s.name) {
+            waiting.extend(&s.members);
+        } else {
+            // systemd would not: ask the program itself.
+            loose.extend(&s.asked);
+        }
+    }
+    let mut out = signal(proc, &loose, Duration::from_secs(3));
+    // A service gets longer: it may have work to finish.
+    let left = wait_gone(proc, &waiting, Duration::from_secs(10));
+    for p in waiting {
+        if left.contains(&p) {
+            out.running.push(p.pid);
+        } else {
+            out.gone.push(p.pid);
+        }
+    }
+    if force && !out.running.is_empty() {
+        let all: Vec<Proc> = plan
+            .services
+            .iter()
+            .flat_map(|s| s.members.iter())
+            .chain(&plan.loose)
+            .copied()
+            .collect();
+        let hard: Vec<Proc> = all
+            .into_iter()
+            .filter(|p| out.running.contains(&p.pid) && alive(proc, *p))
+            .collect();
+        for p in &hard {
+            kill("-KILL", *p);
+        }
+        let left = wait_gone(proc, &hard, Duration::from_secs(2));
+        let (still, gone) = out
+            .running
+            .iter()
+            .partition(|n| left.iter().any(|p| p.pid == **n));
+        out.running = still;
+        let gone: Vec<u32> = gone;
+        out.gone.extend(gone);
+    }
+    out.gone.sort_unstable();
+    out.gone.dedup();
+    out
+}
+
+/// Stop these processes of `name`, with their service when they have one,
+/// and write it down once they are gone. The answer is what to say when
+/// there is more to it than "Stopped".
+fn stop_all(proc: &Path, name: &str, procs: &[Proc]) -> Result<Option<String>, String> {
+    let plan = plan(proc, procs, &crate::unit::info);
+    report(name, &carry_out(proc, &plan, false))?;
+    noted(name, &plan);
+    Ok((!plan.services.is_empty()).then(|| {
+        format!(
+            "Stopped {name} and {}.{}",
+            service_names(&plan.services),
+            again(&plan)
+        )
+    }))
+}
+
+fn again(plan: &Plan) -> &'static str {
+    if plan.services.iter().any(|s| s.enabled) {
+        " It starts again at the next login."
+    } else {
+        ""
+    }
+}
+
+fn noted(name: &str, plan: &Plan) {
+    // A test stops its own children; that is not what the user did.
+    if cfg!(test) {
+        return;
+    }
+    crate::activity::record(crate::activity::What::Stopped {
+        program: name.to_string(),
+        services: plan.services.iter().map(|s| s.name.clone()).collect(),
+    });
+}
+
+/// The user's programs that run from one file, for the question before it
+/// goes to quarantine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FromFile {
+    /// How many processes run from it.
+    pub copies: usize,
+    /// The services that would be stopped with them.
+    pub services: Vec<String>,
+    /// The other programs that would be stopped with them: those they
+    /// started, and those in the same service.
+    pub others: Vec<String>,
+    /// It is part of the desktop, or Foil itself: Foil does not stop it.
+    pub desktop: bool,
+}
+
+/// What runs from the file at `path` now; `None` when nothing does.
+pub fn from_file(path: &str) -> Option<FromFile> {
+    let proc = Path::new("/proc");
+    let real = std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+    let found = running_from(proc, &|exe| exe == real);
+    (!found.is_empty()).then(|| describe(proc, &found, &crate::unit::info))
+}
+
+fn describe(
+    proc: &Path,
+    found: &[Proc],
+    info: &dyn Fn(&str) -> Option<crate::unit::Info>,
+) -> FromFile {
+    let desktop = found.iter().any(|p| untouchable(proc, *p));
+    if desktop {
+        return FromFile {
+            copies: found.len(),
+            desktop,
+            ..FromFile::default()
+        };
+    }
+    let plan = with_started(proc, found, info);
+    let mut others: Vec<String> = plan
+        .services
+        .iter()
+        .flat_map(|s| &s.members)
+        .chain(&plan.loose)
+        .filter(|p| !found.contains(p))
+        .filter_map(|p| Some(stat(proc, p.pid)?.0))
+        .collect();
+    others.sort();
+    others.dedup();
+    FromFile {
+        copies: found.len(),
+        services: plan.services.into_iter().map(|s| s.name).collect(),
+        others,
+        desktop,
+    }
+}
+
+/// The user's own processes whose program file is one `is` picks.
+fn running_from(proc: &Path, is: &dyn Fn(&str) -> bool) -> Vec<Proc> {
+    let me = std::fs::metadata(proc.join("self")).map(|m| m.uid()).ok();
+    let mut out: Vec<Proc> = pids(proc)
+        .into_iter()
+        .filter(|pid| {
+            let dir = proc.join(pid.to_string());
+            std::fs::metadata(&dir).map(|m| m.uid()).ok() == me
+                && std::fs::read_link(dir.join("exe")).is_ok_and(|e| is(&e.to_string_lossy()))
+        })
+        .filter_map(|pid| {
+            let (_, state, start) = stat(proc, pid)?;
+            (state != 'Z').then_some(Proc { pid, start })
+        })
+        .collect();
+    out.sort_unstable_by_key(|p| p.pid);
+    out
+}
+
+fn untouchable(proc: &Path, p: Proc) -> bool {
+    p.pid <= 1
+        || p.pid == std::process::id()
+        || stat(proc, p.pid).is_none_or(|(name, _, _)| session(&name))
+}
+
+/// The plan for `found` and every program they started.
+fn with_started(
+    proc: &Path,
+    found: &[Proc],
+    info: &dyn Fn(&str) -> Option<crate::unit::Info>,
+) -> Plan {
+    let mut parents = std::collections::HashMap::new();
+    for pid in pids(proc) {
+        if let Some(up) = parent(proc, pid) {
+            parents.insert(pid, up);
+        }
+    }
+    let me = std::fs::metadata(proc.join("self")).map(|m| m.uid()).ok();
+    let mut all = found.to_vec();
+    for p in found {
+        for pid in crate::procs::below(p.pid, &parents) {
+            let mine = std::fs::metadata(proc.join(pid.to_string()))
+                .map(|m| m.uid())
+                .ok()
+                == me;
+            if let Some((_, state, start)) = stat(proc, pid)
+                && mine
+                && state != 'Z'
+                && !all.iter().any(|x| x.pid == pid)
+                && !untouchable(proc, Proc { pid, start })
+            {
+                all.push(Proc { pid, start });
+            }
+        }
+    }
+    plan(proc, &all, info)
+}
+
+fn parent(proc: &Path, pid: u32) -> Option<u32> {
+    let text = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?;
+    let rest = text.get(text.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Something still runs from a file in the quarantine.
+pub fn still_runs(q: &crate::quarantine::Quarantine, id: &str) -> bool {
+    let look = q.lookup();
+    !running_from(Path::new("/proc"), &|exe| {
+        look.held(exe).is_some_and(|h| h.id == id)
+    })
+    .is_empty()
+}
+
+/// Stop everything that still runs from a file Foil moved to quarantine,
+/// with its service and the programs it started, by force when it does not
+/// go when asked; then look again. `Ok(None)`: nothing ran from it.
+/// `Err` when something still does, in a sentence.
+pub fn stop_held(q: &crate::quarantine::Quarantine, id: &str) -> Result<Option<String>, String> {
+    let proc = Path::new("/proc");
+    let look = q.lookup();
+    let find = || running_from(proc, &|exe| look.held(exe).is_some_and(|h| h.id == id));
+    let name = crate::quarantine::name_in(id);
+    let mut plans: Vec<Plan> = Vec::new();
+    // Twice: a program may start another copy of itself as it goes.
+    for _ in 0..2 {
+        let found = find();
+        if found.is_empty() {
+            break;
+        }
+        if found.iter().any(|p| untouchable(proc, *p)) {
+            return Err(format!(
+                "{name} is part of the desktop itself, or Foil. Stopping it could end your session, so Foil leaves it running."
+            ));
+        }
+        let plan = with_started(proc, &found, &crate::unit::info);
+        carry_out(proc, &plan, true);
+        plans.push(plan);
+    }
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let left: Vec<Proc> = plans
+        .iter()
+        .flat_map(|p| p.services.iter().flat_map(|s| &s.members).chain(&p.loose))
+        .copied()
+        .chain(find())
+        .filter(|p| alive(proc, *p))
+        .collect();
+    if !left.is_empty() {
+        let mut pids: Vec<String> = left.iter().map(|p| p.pid.to_string()).collect();
+        pids.sort();
+        pids.dedup();
+        return Err(format!(
+            "{name} is still running (process {}).",
+            pids.join(", ")
+        ));
+    }
+    let services: Vec<Part> = plans.iter().flat_map(|p| p.services.clone()).collect();
+    let all = Plan {
+        services,
+        loose: Vec::new(),
+    };
+    noted(name, &all);
+    Ok(Some(if all.services.is_empty() {
+        format!("Stopped {name}.")
+    } else {
+        format!("Stopped {name} and {}.", service_names(&all.services))
+    }))
 }
 
 /// The outcome in plain words: `Ok` only when every process is gone.
@@ -821,15 +1240,6 @@ fn report(name: &str, s: &Stopped) -> Result<(), String> {
         said.insert(0, format!("Stopped process {}.", list(&s.gone)));
     }
     Err(said.join(" "))
-}
-
-fn stop(name: &str, pids: Option<&[u32]>) -> Result<(), String> {
-    let proc = Path::new("/proc");
-    let procs = running(proc, name, pids, &holders(name))?;
-    report(
-        name,
-        &signal(proc, &procs, std::time::Duration::from_secs(3)),
-    )
 }
 
 #[cfg(test)]
@@ -889,6 +1299,232 @@ mod tests {
         child.wait().unwrap();
         // Gone: there is nothing to hold any more.
         assert!(hold(proc, &name, p, true).is_err());
+    }
+
+    /// A process as `/proc` shows it, in a service or not.
+    fn fake(proc: &Path, pid: u32, name: &str, ppid: u32, service: Option<&str>) {
+        let dir = proc.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let rest = "0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0";
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} ({name}) S {ppid} {rest} {} 0 0", pid * 10),
+        )
+        .unwrap();
+        let below = service.unwrap_or("app-x-1.scope");
+        std::fs::write(
+            dir.join("cgroup"),
+            format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{below}\n"),
+        )
+        .unwrap();
+        let file = proc.join(name);
+        std::fs::write(&file, name).unwrap();
+        std::os::unix::fs::symlink(&file, dir.join("exe")).unwrap();
+    }
+
+    #[test]
+    fn a_program_its_service_would_start_again_is_stopped_with_the_service() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc = tmp.path();
+        // As T3 Code runs: a launcher, the same program below it, a helper.
+        fake(proc, 100, "t3", 1, Some("t3code.service"));
+        fake(proc, 101, "t3", 100, Some("t3code.service"));
+        fake(proc, 102, "cloudflared", 101, Some("t3code.service"));
+        // A shell in a terminal that is a service, and a plain program.
+        fake(proc, 200, "foot", 1, Some("foot-server.service"));
+        fake(proc, 201, "bash", 200, Some("foot-server.service"));
+        fake(proc, 300, "tool", 1, None);
+        // The desktop's own service, with a program of it.
+        fake(proc, 400, "tray", 1, Some("wm.service"));
+        fake(proc, 401, "Hyprland", 400, Some("wm.service"));
+        let info = |name: &str| {
+            Some(crate::unit::Info {
+                main: match name {
+                    "t3code.service" => 100,
+                    "foot-server.service" => 200,
+                    _ => 400,
+                },
+                enabled: name == "t3code.service",
+            })
+        };
+        let p = |pid: u32| Proc {
+            pid,
+            start: u64::from(pid) * 10,
+        };
+        // The child: systemd would start it again, so the service goes.
+        let t3 = plan(proc, &[p(101)], &info);
+        assert!(t3.loose.is_empty());
+        assert_eq!(t3.services.len(), 1);
+        assert_eq!(t3.services[0].members, [p(100), p(101), p(102)]);
+        let c = stop_words("t3", 1, &t3.services);
+        assert!(c.consequences[0].contains("the service t3code.service"));
+        assert!(c.consequences[0].contains("all 3 programs"));
+        assert!(c.consequences[2].contains("next login"));
+        assert_eq!(c.commands, ["systemctl --user stop t3code.service"]);
+        // Only what the stop is about, and never the desktop's service.
+        for pid in [201, 300, 400] {
+            let one = plan(proc, &[p(pid)], &info);
+            assert!(one.services.is_empty(), "{pid}");
+            assert_eq!(one.loose, [p(pid)]);
+        }
+        // The helper first, its service after: it is not stopped twice.
+        let both = plan(proc, &[p(102), p(100)], &info);
+        assert_eq!((both.services.len(), both.loose.len()), (1, 0));
+        // systemd does not answer: each by itself.
+        assert_eq!(plan(proc, &[p(101)], &|_| None).loose, [p(101)]);
+        // What goes with a file in quarantine, for the question.
+        std::os::unix::fs::symlink("/proc/self", proc.join("self")).unwrap();
+        let d = describe(proc, &[p(100), p(101)], &info);
+        assert_eq!(d.copies, 2);
+        assert_eq!(d.services, ["t3code.service"]);
+        assert_eq!(d.others, ["cloudflared"]);
+        assert!(describe(proc, &[p(401)], &info).desktop);
+    }
+
+    #[test]
+    fn a_paused_program_can_be_stopped() {
+        let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let proc = Path::new("/proc");
+        let (name, _, start) = stat(proc, child.id()).unwrap();
+        let p = exactly(proc, &name, child.id(), start).unwrap();
+        hold(proc, &name, p, true).unwrap();
+        let s = signal(proc, &[p], Duration::from_secs(3));
+        assert_eq!((s.gone.len(), s.running.len()), (1, 0));
+        child.wait().unwrap();
+    }
+
+    /// A program of its own in a new folder: a copy of bash, running `script`.
+    fn own_program(dir: &Path, script: &str) -> (String, std::process::Child) {
+        let path = dir.join("foil-test-tool");
+        std::fs::copy("/usr/bin/bash", &path).unwrap();
+        let mut child = loop {
+            // Another test's fork may still hold the copy open for writing.
+            match Command::new(&path).args(["-c", script]).spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                r => break r.unwrap(),
+            }
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "it runs");
+        (path.to_string_lossy().into_owned(), child)
+    }
+
+    #[test]
+    fn a_program_that_will_not_close_is_gone_after_its_file_went_to_quarantine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = crate::quarantine::Quarantine::at(tmp.path().join("q"));
+        // Ignores the request to stop, and started a program itself.
+        let (path, mut child) = own_program(
+            tmp.path(),
+            "trap '' TERM; sleep 60 & while :; do wait; done",
+        );
+        let r = from_file(&path).unwrap();
+        assert_eq!(r.copies, 1);
+        assert!(
+            !r.desktop && r.others.contains(&"sleep".to_string()),
+            "{r:?}"
+        );
+        let e = crate::scan::quarantine_own_in(&q, Path::new(&path)).unwrap();
+        // The move alone stops nothing, and Foil knows it.
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(from_file(&path).is_none() && still_runs(&q, &e.id));
+        let sleeper = pids(Path::new("/proc"))
+            .into_iter()
+            .find(|p| parent(Path::new("/proc"), *p) == Some(child.id()))
+            .unwrap();
+        assert_eq!(
+            stop_held(&q, &e.id).unwrap().as_deref(),
+            Some("Stopped foil-test-tool.")
+        );
+        child.wait().unwrap();
+        assert!(!still_runs(&q, &e.id));
+        assert!(stat(Path::new("/proc"), sleeper).is_none_or(|(_, s, _)| s == 'Z'));
+        assert_eq!(stop_held(&q, &e.id), Ok(None), "nothing left to stop");
+    }
+
+    #[test]
+    fn a_file_deleted_from_quarantine_under_a_running_program_is_remembered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = crate::quarantine::Quarantine::at(tmp.path().join("q"));
+        let (path, mut child) = own_program(tmp.path(), "while :; do sleep 60; done");
+        let e = crate::scan::quarantine_own_in(&q, Path::new(&path)).unwrap();
+        let exe = || {
+            std::fs::read_link(format!("/proc/{}/exe", child.id()))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let h = q.lookup().held(&exe()).unwrap();
+        assert!(h.by_hand && !h.deleted);
+        assert_eq!(h.original.as_deref(), Some(path.as_str()));
+        q.delete(&e.id).unwrap();
+        assert!(exe().ends_with(" (deleted)"));
+        let h = q.lookup().held(&exe()).unwrap();
+        assert!(h.deleted && h.deleted_at.is_some() && h.by_hand);
+        assert_eq!(h.original.as_deref(), Some(path.as_str()));
+        assert!(q.list().is_empty(), "it is not listed as a file any more");
+        // It can still be stopped after that.
+        assert!(stop_held(&q, &e.id).unwrap().is_some());
+        child.wait().unwrap();
+    }
+
+    /// With a real service, on a computer that has a user's systemd:
+    /// `cargo test -- --ignored a_real_service`.
+    #[test]
+    #[ignore]
+    fn a_real_service_does_not_come_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = crate::quarantine::Quarantine::at(tmp.path().join("q"));
+        let tool = tmp.path().join("foil-test-tool");
+        std::fs::copy("/usr/bin/sleep", &tool).unwrap();
+        let unit = format!("foil-test-{}.service", std::process::id());
+        let start = || {
+            let ok = Command::new("systemd-run")
+                .args(["--user", "--quiet", "--collect", "-p", "Restart=always"])
+                .args(["-p", "RestartSec=1", "--unit", &unit])
+                .arg(&tool)
+                .arg("600")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let main = || crate::unit::info(&unit).map_or(0, |i| i.main);
+        let proc = Path::new("/proc");
+        start();
+        // What Foil did before: it is back within two seconds.
+        let first = main();
+        let (name, _, ticks) = stat(proc, first).unwrap();
+        let p = exactly(proc, &name, first, ticks).unwrap();
+        signal(proc, &[p], Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(2));
+        let second = main();
+        assert!(second != 0 && second != first, "systemd started it again");
+        // Stop now takes the service.
+        let (name, _, start_ticks) = stat(proc, second).unwrap();
+        let act = Act::StopProcess {
+            name,
+            pid: second,
+            start: start_ticks,
+        };
+        assert_eq!(
+            confirm(&act).unwrap().commands,
+            [crate::unit::stop_command(&unit)]
+        );
+        assert!(perform(&act).unwrap().unwrap().contains(&unit));
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(main(), 0, "it stays stopped");
+        // And so does quarantine.
+        start();
+        let r = from_file(&tool.to_string_lossy()).unwrap();
+        assert_eq!(r.services, std::slice::from_ref(&unit));
+        let e = crate::scan::quarantine_own_in(&q, &tool).unwrap();
+        assert!(stop_held(&q, &e.id).unwrap().unwrap().contains(&unit));
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(main(), 0);
     }
 
     #[test]
@@ -988,10 +1624,10 @@ mod tests {
 
     #[test]
     fn stopping_says_it_cannot_be_undone() {
-        let c = stop_words("lerd", 1);
+        let c = stop_words("lerd", 1, &[]);
         assert!(c.irreversible && !c.password);
         assert!(c.consequences.iter().any(|s| s.contains("cannot undo")));
-        assert!(stop_words("steam", 3).consequences[0].contains("All 3"));
+        assert!(stop_words("steam", 3, &[]).consequences[0].contains("All 3"));
     }
 
     #[test]
@@ -1167,7 +1803,7 @@ mod tests {
         let s = signal(
             proc,
             &[Proc { pid, start: 1 }, alive_one],
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
         );
         child.wait().unwrap();
         let mut both = vec![pid, alive_one.pid];
@@ -1192,7 +1828,7 @@ mod tests {
                 start: p.start + 1,
                 ..p
             }],
-            std::time::Duration::from_millis(10),
+            Duration::from_millis(10),
         );
         assert_eq!(s.gone, [p.pid]);
         assert!(

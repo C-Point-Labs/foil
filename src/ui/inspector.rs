@@ -118,7 +118,9 @@ pub enum Ask {
     /// A change to the firewall, or stopping a program.
     Protect(Act_),
     /// Move a file found by the scan into quarantine.
-    Quarantine { path: String },
+    /// `stop`: whether to stop what runs from it too; `None` when nothing
+    /// does, or when Foil may not stop it.
+    Quarantine { path: String, stop: Option<bool> },
     /// Quit while a scan runs.
     Quit,
     /// Put a quarantined file back where it was.
@@ -178,7 +180,12 @@ pub fn uninstall_confirm(package: &str) -> Confirm {
 }
 
 /// What quarantining `path` does, in the confirmation's words.
-pub fn quarantine_confirm(path: &str, running: bool) -> Confirm {
+/// `running`: what runs from it now, and `stop`: whether that is stopped.
+pub fn quarantine_confirm(
+    path: &str,
+    running: Option<&crate::protect::FromFile>,
+    stop: bool,
+) -> Confirm {
     let name = file_name(path);
     let folder = path
         .rsplit_once('/')
@@ -187,23 +194,79 @@ pub fn quarantine_confirm(path: &str, running: bool) -> Confirm {
         });
     Confirm {
         question: format!("Move {name} to quarantine?"),
-        consequences: vec![
-            format!(
-                "Foil moves it out of {folder} into its quarantine folder, {}, where it cannot run.",
-                quarantine_dir()
-            ),
-            "Nothing is deleted: the file can be put back from that folder.".into(),
-        ]
-        .into_iter()
-        .chain(running.then(|| {
-            "The program running from it now keeps running until you stop it; it cannot be started again while its file is in quarantine.".to_string()
-        }))
+        // What stops comes before what does not change: it has to be read
+        // without scrolling.
+        consequences: std::iter::once(format!(
+            "Foil moves it out of {folder} into its quarantine folder, {}, where it cannot be started.",
+            quarantine_dir()
+        ))
+        .chain(running.map(|r| running_words(r, stop)))
+        .chain(std::iter::once(
+            if running.is_some_and(|r| !r.desktop) && stop {
+                "Nothing is deleted: the file can be put back from that folder. That does not start the program again."
+            } else {
+                "Nothing is deleted: the file can be put back from that folder."
+            }
+            .to_string(),
+        ))
         .collect(),
         commands: Vec::new(),
-        confirm: "Move to quarantine".into(),
+        confirm: if running.is_some_and(|r| !r.desktop) && stop {
+            "Quarantine and stop it"
+        } else {
+            "Move to quarantine"
+        }
+        .into(),
         password: false,
         irreversible: false,
     }
+}
+
+/// What becomes of the program that runs from a file on its way to
+/// quarantine.
+fn running_words(r: &crate::protect::FromFile, stop: bool) -> String {
+    if r.desktop {
+        return "A program runs from it now that is part of the desktop, or Foil itself. Foil does not stop it: it keeps running, and cannot be started again while its file is in quarantine.".into();
+    }
+    if !stop {
+        return "The program running from it now keeps running until you stop it; it cannot be started again while its file is in quarantine.".into();
+    }
+    let mut with = Vec::new();
+    match r.services.as_slice() {
+        [] => {}
+        [one] => with.push(format!("its service {one}")),
+        many => with.push(format!("its services {}", many.join(" and "))),
+    }
+    if !r.others.is_empty() {
+        let shown: Vec<&str> = r.others.iter().take(6).map(String::as_str).collect();
+        let more = r.others.len() - shown.len();
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        with.push(format!(
+            "the programs that belong to it ({}{more})",
+            shown.join(", ")
+        ));
+    }
+    let with = if with.is_empty() {
+        String::new()
+    } else {
+        format!(", with {}", with.join(" and "))
+    };
+    format!(
+        "Foil also stops the program that runs from it{with}, by force if needed, and checks that it is gone. Unsaved work in it is lost."
+    )
+}
+
+/// Programs that still run from a file in quarantine.
+fn still_running<'a>(m: &'a Model, id: &str) -> Vec<&'a Program> {
+    m.processes
+        .programs
+        .iter()
+        .filter(|p| p.held.as_ref().is_some_and(|h| h.id == id))
+        .collect()
 }
 
 /// What putting a quarantined file back does, or the sentence why Foil
@@ -248,12 +311,18 @@ pub fn restore_confirm(q: &Quarantined) -> Result<Confirm, String> {
 }
 
 /// What deleting a quarantined file does: gone for good.
-pub fn delete_confirm(q: &Quarantined) -> Confirm {
+/// `running`: a program still runs from it.
+pub fn delete_confirm(q: &Quarantined, running: bool) -> Confirm {
     Confirm {
         question: format!("Delete {} for good?", q.name()),
         consequences: vec![
-            "Foil removes it from its quarantine folder. It cannot be brought back, by Foil or otherwise.".into(),
-        ],
+            "Foil removes it from its quarantine folder. It cannot be brought back, by Foil or otherwise.".to_string(),
+        ]
+        .into_iter()
+        .chain(running.then(|| {
+            "A program still runs from it. Deleting the file does not stop that: stop the program first.".to_string()
+        }))
+        .collect(),
         commands: Vec::new(),
         confirm: "Delete for good".into(),
         password: false,
@@ -916,6 +985,23 @@ fn quarantine_page(m: &Model, id: &str) -> Option<Detail> {
         facts.push(copyable("SHA-256", h.clone()));
     }
     let mut actions = Vec::new();
+    let running = still_running(m, id);
+    if let Some(p) = running.first() {
+        facts.push(fact(
+            "Still running",
+            running
+                .iter()
+                .map(|p| format!("{} ({})", p.name, p.pid))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+        actions.push(Act {
+            label: format!("Show {}, which still runs", p.name),
+            key: "",
+            tone: Tone::Warn,
+            cmd: Cmd::Show(Target::Process(p.key.clone())),
+        });
+    }
     actions.push(Act {
         label: "Put it back…".into(),
         key: "p",
@@ -931,15 +1017,25 @@ fn quarantine_page(m: &Model, id: &str) -> Option<Detail> {
     actions.push(explain(Subject::Quarantined { id: q.id.clone() }));
     Some(Detail {
         kind: "In quarantine".into(),
-        tone: Tone::Muted,
+        tone: if running.is_empty() {
+            Tone::Muted
+        } else {
+            Tone::Warn
+        },
         title: name,
-        text: match q.signature.as_str() {
-            "" | crate::quarantine::BY_HAND => {
-                "Foil moved this file here, where it cannot run.".into()
+        text: {
+            let mut text: String = match q.signature.as_str() {
+                "" | crate::quarantine::BY_HAND => {
+                    "Foil moved this file here, where it cannot be started.".into()
+                }
+                sig => format!(
+                    "Foil moved this file here, where it cannot be started, because the scanner flagged it as {sig}."
+                ),
+            };
+            if !running.is_empty() {
+                text.push_str(" A program that started from it before that still runs: it goes on until you stop it.");
             }
-            sig => format!(
-                "Foil moved this file here, where it cannot run, because the scanner flagged it as {sig}."
-            ),
+            text
         },
         note: q.blocked.clone(),
         facts,
@@ -1605,10 +1701,21 @@ pub fn stopped_page(m: &Model, s: &Program) -> Detail {
     let mut d = program_page(m, s);
     d.kind = "Stopped program".into();
     d.tone = Tone::Muted;
-    d.text = format!(
-        "It no longer runs. This is what Foil last saw of it. {}",
-        d.text
-    );
+    // The sign that Foil took its file away says that it still runs.
+    let ours = !s.signs.is_empty()
+        && s.signs
+            .iter()
+            .all(|g| matches!(g, crate::procs::Sign::Quarantined { .. }));
+    d.text = if ours {
+        "It no longer runs, and its program file was moved to quarantine. This is what Foil last saw of it.".into()
+    } else {
+        format!(
+            "It no longer runs. This is what Foil last saw of it. {}",
+            d.text
+        )
+    };
+    // About a program that keeps running.
+    d.note = None;
     d.facts
         .retain(|f| !matches!(f.key.as_str(), "Uses" | "Running for" | "State"));
     d.actions.retain(|a| {
@@ -1618,6 +1725,28 @@ pub fn stopped_page(m: &Model, s: &Program) -> Detail {
         )
     });
     d
+}
+
+/// What Foil did with a running program's file, and when.
+fn held_words(h: &crate::quarantine::Held) -> String {
+    let mut v = Vec::new();
+    let by = match (&h.flagged, h.by_hand) {
+        (Some(sig), _) => format!(", flagged as {sig}"),
+        (None, true) => ", by you".into(),
+        (None, false) => String::new(),
+    };
+    v.push(if h.moved > 0 {
+        format!("Moved there {}{by}", date(h.moved))
+    } else {
+        format!("Moved there{by}")
+    });
+    if h.deleted {
+        v.push(match h.deleted_at {
+            Some(t) => format!("Deleted there {}", date(t)),
+            None => "Deleted there since".into(),
+        });
+    }
+    v.join("\n")
 }
 
 fn program_page(m: &Model, s: &Program) -> Detail {
@@ -1637,6 +1766,29 @@ fn program_page(m: &Model, s: &Program) -> Detail {
     facts.push(fact("Uses", usage(s)));
     if !s.parents.is_empty() {
         facts.push(fact("Started by", s.parents.join(" ← ")));
+    }
+    if let Some(v) = &s.service {
+        facts.push(copyable("Service", v.name.clone()));
+    }
+    if !s.children.is_empty() {
+        let shown: Vec<String> = s
+            .children
+            .iter()
+            .take(5)
+            .map(|c| format!("{} ({})", c.name, c.pid))
+            .collect();
+        let more = s.children.len() - shown.len();
+        let mut value = shown.join("\n");
+        if more > 0 {
+            value.push_str(&format!("\nand {more} more"));
+        }
+        facts.push(fact("Started", value));
+    }
+    if let Some(h) = &s.held {
+        facts.push(fact("Quarantine", held_words(h)));
+    }
+    if !s.ports.is_empty() {
+        facts.push(copyable("Listens on", s.ports.join("\n")));
     }
     // Every address it talks to in one fact, a line each.
     if !s.remotes.is_empty() {
@@ -1744,7 +1896,7 @@ fn program_page(m: &Model, s: &Program) -> Detail {
         });
         // What a package installed is the package manager's to remove. A
         // program file from anywhere else (a home folder, `/tmp`) can go
-        // where it cannot run, when it is the user's own.
+        // where it cannot be started, when it is the user's own.
         let packaged = ["/usr/", "/opt/", "/bin/", "/sbin/", "/lib/", "/lib64/"]
             .iter()
             .any(|d| path.starts_with(d));
@@ -1763,6 +1915,14 @@ fn program_page(m: &Model, s: &Program) -> Detail {
                 cmd: Cmd::Uninstall(path.to_string()),
             });
         }
+    }
+    if let Some(h) = s.held.as_ref().filter(|h| !h.deleted) {
+        actions.push(Act {
+            label: "Show its file in quarantine".into(),
+            key: "",
+            tone: Tone::Plain,
+            cmd: Cmd::Show(Target::Quarantined(h.id.clone())),
+        });
     }
     if s.standing.is_some() || s.expected {
         actions.push(Act {
@@ -1991,6 +2151,21 @@ pub fn confirmation(p: &Asked) -> Detail {
                 cmd: Cmd::Keep(!keep),
             });
         }
+        if let Ask::Quarantine {
+            stop: Some(stop), ..
+        } = &p.act
+        {
+            actions.push(Act {
+                label: if *stop {
+                    "Let it run on".into()
+                } else {
+                    "Stop it too".into()
+                },
+                key: "k",
+                tone: Tone::Plain,
+                cmd: Cmd::Keep(*stop),
+            });
+        }
         actions.push(Act {
             label: if actions.is_empty() {
                 "Back".into()
@@ -2072,7 +2247,9 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                 text: format!(
                     "This file in {top} matches a known virus signature ({signature}). Opening it could harm this machine."
                 ),
-                note: Some("Quarantine moves it where it cannot run. Nothing is deleted.".into()),
+                note: Some(
+                    "Quarantine moves it where it cannot be started. Nothing is deleted.".into(),
+                ),
                 facts: match &threat {
                     Some(x) => threat_facts(x),
                     None => vec![copyable("Path", path.clone())],
@@ -4372,7 +4549,7 @@ impl Inspector {
                 app,
                 &format!("Quarantine ({})", o.quarantine.len()),
                 o.quarantine_open,
-                "Files Foil moved where they cannot run. Each can be put back or deleted.",
+                "Files Foil moved where they cannot be started. Each can be put back or deleted.",
                 Cmd::ToggleQuarantine,
             ));
             if o.quarantine_open {
@@ -4580,6 +4757,9 @@ fn code_head(code: &[String]) -> &'static str {
         "/usr/bin/freshclam",
         "/usr/bin/systemctl ",
     ];
+    if code.iter().any(|c| c.starts_with("systemctl --user ")) {
+        return "The exact command, run as you";
+    }
     if code
         .iter()
         .any(|c| software.iter().any(|s| c.starts_with(s)))
@@ -5077,8 +5257,11 @@ mod tests {
     fn quarantine_asks_first_and_says_where_the_file_goes_and_that_it_comes_back() {
         let path = "/home/demo/Downloads/installers/invoice.pdf.exe";
         let asked = Asked {
-            act: Ask::Quarantine { path: path.into() },
-            confirm: Ok(quarantine_confirm(path, false)),
+            act: Ask::Quarantine {
+                path: path.into(),
+                stop: None,
+            },
+            confirm: Ok(quarantine_confirm(path, None, false)),
             busy: false,
         };
         let d = confirmation(&asked);
@@ -5198,6 +5381,93 @@ mod tests {
             );
             assert!(d.actions.iter().any(|a| a.key == "n"));
         }
+    }
+
+    #[test]
+    fn a_running_program_is_stopped_with_its_file_unless_the_user_says_no() {
+        let path = "/home/demo/.t3/t3";
+        let running = crate::protect::FromFile {
+            copies: 2,
+            services: vec!["t3code.service".into()],
+            others: vec!["cloudflared".into()],
+            desktop: false,
+        };
+        let page = |running: &crate::protect::FromFile, stop: Option<bool>| {
+            confirmation(&Asked {
+                act: Ask::Quarantine {
+                    path: path.into(),
+                    stop,
+                },
+                confirm: Ok(quarantine_confirm(
+                    path,
+                    Some(running),
+                    stop.unwrap_or(false),
+                )),
+                busy: false,
+            })
+        };
+        let d = page(&running, Some(true));
+        assert_eq!(d.actions[0].label, "Quarantine and stop it");
+        assert!(d.text.contains("its service t3code.service"), "{}", d.text);
+        assert!(d.text.contains("cloudflared") && d.text.contains("checks that it is gone"));
+        assert_eq!(d.actions[1].label, "Let it run on");
+        let d = page(&running, Some(false));
+        assert_eq!(d.actions[0].label, "Move to quarantine");
+        assert!(d.text.contains("keeps running until you stop it"));
+        assert_eq!(d.actions[1].label, "Stop it too");
+        // A part of the desktop is never stopped, and that is said.
+        let shell = crate::protect::FromFile {
+            desktop: true,
+            ..Default::default()
+        };
+        let d = page(&shell, None);
+        assert!(d.text.contains("Foil does not stop it"));
+        assert_eq!(d.actions.len(), 2, "yes and no");
+    }
+
+    #[test]
+    fn a_program_whose_file_foil_took_away_says_so_on_both_pages() {
+        let mut m = super::super::demo::model("1");
+        let q = m.quarantine[0].clone();
+        let held = crate::quarantine::Held {
+            id: q.id.clone(),
+            original: Some(q.original.clone()),
+            flagged: None,
+            by_hand: true,
+            moved: q.time,
+            deleted: false,
+            deleted_at: None,
+        };
+        let p = &mut m.processes.programs[0];
+        p.signs = vec![crate::procs::Sign::Quarantined { held: held.clone() }];
+        p.standing = crate::procs::standing(&p.signs);
+        p.held = Some(held);
+        p.service = Some(crate::unit::Service {
+            name: "t3code.service".into(),
+            user: true,
+        });
+        let p = p.clone();
+        let d = program_page(&m, &p);
+        assert!(d.text.contains("You moved its program file"), "{}", d.text);
+        assert!(!d.text.contains("Malware often"), "{}", d.text);
+        let value =
+            |d: &Detail, k: &str| d.facts.iter().find(|f| f.key == k).map(|f| f.value.clone());
+        assert_eq!(value(&d, "Service").unwrap(), "t3code.service");
+        assert!(value(&d, "Quarantine").unwrap().contains("by you"));
+        let gone = stopped_page(&m, &p);
+        assert!(gone.text.contains("no longer runs") && !gone.text.contains("until you stop it"));
+        assert_eq!(gone.note, None);
+        // Its file is not there to move or scan again.
+        assert!(
+            !d.actions
+                .iter()
+                .any(|a| matches!(a.cmd, Cmd::Quarantine(_)))
+        );
+        let d = quarantine_page(&m, &q.id).unwrap();
+        assert!(d.text.contains("still runs"), "{}", d.text);
+        assert_eq!(d.tone, Tone::Warn);
+        assert!(value(&d, "Still running").unwrap().contains(&p.name));
+        assert!(delete_confirm(&q, true).consequences[1].contains("does not stop"));
     }
 
     #[test]
@@ -5639,6 +5909,10 @@ mod asker_tests {
             code_head(&["ufw prepend deny out to 203.0.113.7".into()]),
             "The exact change to the firewall"
         );
+        assert_eq!(
+            code_head(&[crate::unit::stop_command("t3code.service")]),
+            "The exact command, run as you"
+        );
         let c = uninstall_confirm("firefox");
         assert_eq!(
             code_head(&c.commands),
@@ -5786,7 +6060,7 @@ mod quarantine_tests {
             act: Ask::Delete {
                 id: m.quarantine[0].id.clone(),
             },
-            confirm: Ok(delete_confirm(&m.quarantine[0])),
+            confirm: Ok(delete_confirm(&m.quarantine[0], false)),
             busy: false,
         });
         assert_eq!((d.kind.as_str(), d.tone), ("Cannot be undone", Tone::Bad));

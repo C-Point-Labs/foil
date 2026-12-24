@@ -429,14 +429,7 @@ impl Quarantined {
     pub fn name(&self) -> &str {
         match self.original.rsplit('/').next() {
             Some(n) if !n.is_empty() => n,
-            _ => {
-                let rest = self.id.split_once('-').map_or(self.id.as_str(), |x| x.1);
-                // `{time}-{n}-{name}` when two had one name in one second.
-                match rest.split_once('-') {
-                    Some((n, name)) if n.chars().all(|c| c.is_ascii_digit()) => name,
-                    _ => rest,
-                }
-            }
+            _ => crate::quarantine::name_in(&self.id),
         }
     }
 }
@@ -527,6 +520,11 @@ pub enum Action {
     },
     Quarantine {
         path: String,
+    },
+    /// Stop everything that still runs from a file in the quarantine, by
+    /// its id, and check that it is gone (`protect::stop_held`).
+    StopHeld {
+        id: String,
     },
     Explain(Subject),
     /// Stop the question Claude is answering.

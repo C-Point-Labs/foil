@@ -677,8 +677,23 @@ fn folder_of(path: &str, home: &Path) -> String {
 
 /// Threats a background check found: `moved` when Foil quarantined them
 /// itself (the setting), `left` otherwise.
-pub fn threat_note(new: &[scan::Finding], moved: bool, home: &Path) -> Option<Note<Click>> {
+/// `runs`: a program started from one of the files it moved still runs.
+pub fn threat_note(
+    new: &[scan::Finding],
+    moved: bool,
+    runs: bool,
+    home: &Path,
+) -> Option<Note<Click>> {
     let first = new.first()?;
+    if moved && runs {
+        return Some(Note {
+            title: format!("Threat still running: {}", name_of(&first.path)),
+            body: "Foil moved what it found to quarantine, but a program that started from it still runs. Open Foil to stop it.".into(),
+            urgency: Urgency::Critical,
+            open: Click::Show("programs".into()),
+            buttons: Vec::new(),
+        });
+    }
     let page = |path: &str| {
         Click::Show(format!(
             "folder:{}",
@@ -740,6 +755,26 @@ pub fn threat_note(new: &[scan::Finding], moved: bool, home: &Path) -> Option<No
             buttons: Vec::new(),
         },
     })
+}
+
+/// After **Move to quarantine** on a notification.
+fn moved_note(name: &str, runs: bool) -> Note<Click> {
+    Note {
+        title: format!("{name} is in quarantine"),
+        body: if runs {
+            "But a program that started from it still runs. Open Foil to stop it."
+        } else {
+            "It cannot be started there. You can put it back or delete it for good from Foil."
+        }
+        .into(),
+        urgency: if runs {
+            Urgency::Critical
+        } else {
+            Urgency::Low
+        },
+        open: Click::Show(if runs { "programs" } else { "" }.into()),
+        buttons: Vec::new(),
+    }
 }
 
 /// How the check of a game went, when it found nothing: the good news,
@@ -1533,15 +1568,20 @@ impl Watcher {
             .cloned()
             .collect();
         let mut moved = false;
+        let mut runs = false;
         if settings.quarantine_new && !new.is_empty() {
             moved = true;
             for f in &new {
                 match scan::quarantine_finding(&f.path) {
-                    Ok(_) => activity::record(What::Quarantined {
-                        path: f.path.clone(),
-                        signature: f.signature.clone(),
-                        by_watch: true,
-                    }),
+                    Ok(e) => {
+                        activity::record(What::Quarantined {
+                            path: f.path.clone(),
+                            signature: f.signature.clone(),
+                            by_watch: true,
+                        });
+                        let q = crate::quarantine::Quarantine::default();
+                        runs |= crate::protect::still_runs(&q, &e.id);
+                    }
                     Err(_) => moved = false,
                 }
             }
@@ -1556,7 +1596,7 @@ impl Watcher {
         if !settings.notifications {
             return;
         }
-        let note = threat_note(&new, moved, &self.home).or_else(|| match &job {
+        let note = threat_note(&new, moved, runs, &self.home).or_else(|| match &job {
             Job::Game(g) => game_note(&g.name, &done.entry),
             _ => None,
         });
@@ -1580,13 +1620,8 @@ impl Watcher {
                             signature: e.signature,
                             by_watch: false,
                         });
-                        Note {
-                            title: format!("{name} is in quarantine"),
-                            body: "It can do no harm there. You can put it back or delete it for good from Foil.".into(),
-                            urgency: Urgency::Low,
-                            open: Click::Show(String::new()),
-                            buttons: Vec::new(),
-                        }
+                        let q = crate::quarantine::Quarantine::default();
+                        moved_note(&name, crate::protect::still_runs(&q, &e.id))
                     }
                     Err(e) => Note {
                         title: format!("Could not quarantine {name}"),
@@ -2056,9 +2091,9 @@ mod tests {
     #[test]
     fn a_threat_is_told_with_where_it_is_and_what_can_be_done() {
         let home = Path::new("/home/u");
-        assert_eq!(threat_note(&[], false, home), None);
+        assert_eq!(threat_note(&[], false, false, home), None);
         let one = [finding("/home/u/Downloads/eicar.com")];
-        let n = threat_note(&one, false, home).unwrap();
+        let n = threat_note(&one, false, false, home).unwrap();
         assert_eq!(n.title, "Threat found: eicar.com");
         assert_eq!(
             n.body,
@@ -2074,7 +2109,7 @@ mod tests {
             )]
         );
         // Moved by Foil itself (the setting): said so, nothing left to press.
-        let n = threat_note(&one, true, home).unwrap();
+        let n = threat_note(&one, true, false, home).unwrap();
         assert!(n.body.contains("Foil moved it to quarantine"), "{}", n.body);
         assert!(n.buttons.is_empty());
         let three = [
@@ -2082,7 +2117,13 @@ mod tests {
             finding("/mnt/usb/b.exe"),
             finding("/mnt/usb/c.exe"),
         ];
-        let n = threat_note(&three, false, home).unwrap();
+        // Moved, but what started from it is not gone: that is the news.
+        let n = threat_note(&one, true, true, home).unwrap();
+        assert!(n.title.starts_with("Threat still running"));
+        assert_eq!(n.open, Click::Show("programs".into()));
+        assert!(moved_note("x", true).body.contains("still runs"));
+        assert!(!moved_note("x", false).body.contains("still runs"));
+        let n = threat_note(&three, false, false, home).unwrap();
         assert_eq!(n.title, "3 threats found");
         assert!(n.body.starts_with("a.exe and 2 more."), "{}", n.body);
         assert!(n.buttons.is_empty(), "one button cannot mean three files");

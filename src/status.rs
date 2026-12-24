@@ -746,6 +746,7 @@ mod tests {
             expected,
             standing: Some(standing),
             paused: false,
+            ..Default::default()
         };
         let mut r = Report::default();
         assert!(programs_check(&r).is_none(), "never looked: no claim");

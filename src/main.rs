@@ -30,6 +30,7 @@ mod steam;
 mod theme;
 mod ui;
 mod uninstall;
+mod unit;
 mod update;
 mod watch;
 

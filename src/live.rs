@@ -335,6 +335,13 @@ impl Live {
                     Some(e.id)
                 })
                 .map_err(|e| format!("Could not quarantine {path}: {e}")),
+            Action::StopHeld { id } => {
+                let done =
+                    crate::protect::stop_held(&crate::quarantine::Quarantine::default(), &id);
+                *lock(&self.net) = None;
+                crate::beacon::refresh();
+                done
+            }
             Action::Restore { id } => scan::restore_quarantined(&id)
                 .map(|p| {
                     let path = p.display().to_string();

@@ -57,6 +57,106 @@ impl Entry {
 struct Index {
     #[serde(default)]
     entries: Vec<Entry>,
+    /// Files deleted from here while a program still ran from them: without
+    /// this Foil would take its own deletion for a program that hides.
+    /// Forgotten once nothing runs from them any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<Gone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Gone {
+    entry: Entry,
+    /// Unix seconds when it was deleted.
+    deleted: u64,
+}
+
+/// What Foil itself did with the program file of a program that still runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    /// Its name inside the quarantine.
+    pub id: String,
+    /// Where it came from; `None` when Foil does not know any more.
+    pub original: Option<String>,
+    /// What the scanner flagged it as; `None` when no scan did.
+    pub flagged: Option<String>,
+    /// The user moved it here from the program's page. False together with
+    /// no `flagged`: Foil does not know any more why it is here.
+    pub by_hand: bool,
+    /// Unix seconds when it was moved; 0 when not known.
+    pub moved: u64,
+    /// It was deleted from the quarantine since.
+    pub deleted: bool,
+    /// Unix seconds when, if Foil knows.
+    pub deleted_at: Option<u64>,
+}
+
+impl Held {
+    fn of(e: &Entry, deleted: bool, deleted_at: Option<u64>) -> Held {
+        let by_hand = e.signature == BY_HAND;
+        Held {
+            id: e.id.clone(),
+            original: (!e.original.is_empty()).then(|| e.original.clone()),
+            flagged: (!by_hand && !e.signature.is_empty()).then(|| e.signature.clone()),
+            by_hand,
+            moved: e.time,
+            deleted,
+            deleted_at,
+        }
+    }
+}
+
+/// The quarantine's index, read once to look up many programs.
+#[derive(Debug, Default)]
+pub struct Lookup {
+    dirs: Vec<PathBuf>,
+    index: Index,
+}
+
+impl Lookup {
+    /// What Foil did with the file behind `exe` (`/proc/<pid>/exe` as the
+    /// kernel reads it, " (deleted)" included); `None` for any other
+    /// program.
+    pub fn held(&self, exe: &str) -> Option<Held> {
+        let (path, deleted) = match exe.strip_suffix(" (deleted)") {
+            Some(p) => (p, true),
+            None => (exe, false),
+        };
+        // Moved within one filesystem, the kernel follows the file here.
+        let inside = self
+            .dirs
+            .iter()
+            .find_map(|d| Path::new(path).strip_prefix(d).ok()?.to_str())
+            .filter(|id| plain_id(id));
+        let is = |e: &Entry| match inside {
+            Some(id) => e.id == id,
+            // Copied here from another filesystem, the program runs from
+            // the original, which that move deleted.
+            None => deleted && e.original == path,
+        };
+        if let Some(e) = self.index.entries.iter().rev().find(|e| is(e)) {
+            return Some(Held::of(e, deleted && inside.is_some(), None));
+        }
+        if let Some(g) = self.index.gone.iter().rev().find(|g| is(&g.entry)) {
+            return Some(Held::of(&g.entry, true, Some(g.deleted)));
+        }
+        // Deleted by a Foil that kept no note of it: its name still says
+        // that it was here, and since when.
+        let id = inside?;
+        Some(Held {
+            id: id.to_string(),
+            original: None,
+            flagged: None,
+            by_hand: false,
+            moved: id
+                .split_once('-')
+                .and_then(|(t, _)| t.parse().ok())
+                .unwrap_or(0),
+            deleted,
+            deleted_at: None,
+        })
+    }
 }
 
 /// The quarantine folder.
@@ -119,6 +219,14 @@ impl Quarantine {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    /// The index, to look up which running programs' files are here.
+    pub fn lookup(&self) -> Lookup {
+        Lookup {
+            dirs: self.skip_paths(),
+            index: self.load(),
+        }
     }
 
     fn save(&self, index: &Index) -> std::io::Result<()> {
@@ -327,7 +435,8 @@ impl Quarantine {
         Ok(ids.len())
     }
 
-    /// Delete a quarantined file for good.
+    /// Delete a quarantined file for good. A program that still runs from it
+    /// is remembered, so Foil can say what became of its file.
     pub fn delete(&self, id: &str) -> std::io::Result<()> {
         if !plain_id(id) {
             return Err(std::io::Error::other("That file is not in the quarantine."));
@@ -335,6 +444,13 @@ impl Quarantine {
         crate::expected::with_lock(&self.index_path(), || {
             let mut index = self.load();
             let known = index.entries.iter().any(|e| e.id == id);
+            let exes = running_exes(Path::new("/proc"));
+            let look = self.lookup();
+            let runs = |id: &str| {
+                exes.iter()
+                    .any(|x| look.held(x).is_some_and(|h| h.id == id))
+            };
+            let still = runs(id);
             match std::fs::remove_file(self.dir.join(id)) {
                 Err(e) if e.kind() == ErrorKind::NotFound && !known => {
                     return Err(std::io::Error::other("That file is not in the quarantine."));
@@ -343,12 +459,35 @@ impl Quarantine {
                 _ => {}
             }
             if known {
+                index.gone.retain(|g| runs(&g.entry.id));
+                if still && let Some(e) = index.entries.iter().find(|e| e.id == id) {
+                    index.gone.push(Gone {
+                        entry: e.clone(),
+                        deleted: crate::scan::now(),
+                    });
+                }
                 index.entries.retain(|e| e.id != id);
                 self.save(&index)?;
             }
             Ok(())
         })
     }
+}
+
+/// The program file of every process Foil may read, as the kernel has it.
+fn running_exes(proc: &Path) -> Vec<String> {
+    std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(|c: char| c.is_ascii_digit())
+        })
+        .filter_map(|e| std::fs::read_link(e.path().join("exe")).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 const UNKNOWN_ORIGIN: &str =
@@ -372,6 +511,16 @@ fn already_there(original: &Path) -> String {
 /// its lock or a temporary file).
 fn plain_id(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_digit()) && !id.contains('/')
+}
+
+/// The file name in a quarantined file's name: "t3" of "1798122949-t3".
+pub fn name_in(id: &str) -> &str {
+    let rest = id.split_once('-').map_or(id, |x| x.1);
+    // `{time}-{n}-{name}` when two had one name in one second.
+    match rest.split_once('-') {
+        Some((n, name)) if n.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => rest,
+    }
 }
 
 /// Claim a new name `{time}-{name}` (or `{time}-{n}-{name}` when taken) in
