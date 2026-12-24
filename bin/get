@@ -123,7 +123,7 @@ main() {
       tmp=$(mktemp -d)
       # shellcheck disable=SC2064
       trap "rm -rf -- '$tmp'" EXIT
-      git clone --quiet --depth 1 --branch "$ref" "$repo" "$tmp/foil"
+      fresh "$tmp/foil"
       FOIL_SRC=$src "$tmp/foil/bin/install" "$@" <"$tty"
     fi
     return
@@ -202,7 +202,7 @@ main() {
   else
     echo "Getting Foil's source into $src"
     mkdir -p "$(dirname "$src")"
-    git clone --quiet --depth 1 --branch "$ref" "$repo" "$src"
+    fresh "$src"
     # What was fetched, so that removing Foil can tell it from your own work.
     git -C "$src" update-ref refs/foil/fetched HEAD
   fi
@@ -278,6 +278,22 @@ exactly() {
     exit 1
   fi
   git -C "$1" update-ref refs/foil/fetched HEAD
+}
+
+# The newest commit of $ref from $repo, into the new folder $1. A release
+# is a tag with a message of its own, and cloning one makes git warn that
+# the tag "is not a commit" and explain at length what a detached HEAD is:
+# nothing anyone installing Foil has to read. Fetching the tag and going to
+# its commit leaves the same source without a word.
+fresh() {
+  if [[ $tags$'\n' != *$'\t'"refs/tags/$ref"$'\n'* ]]; then
+    git clone --quiet --depth 1 --branch "$ref" "$repo" "$1"
+    return
+  fi
+  git -c init.defaultBranch=main init --quiet "$1"
+  git -C "$1" remote add origin "$repo"
+  git -C "$1" fetch --quiet --depth 1 origin "refs/tags/$ref:refs/tags/$ref"
+  git -C "$1" -c advice.detachedHead=false checkout --quiet "refs/tags/$ref^{commit}"
 }
 
 main "$@"
