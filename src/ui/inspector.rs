@@ -2999,6 +2999,9 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
             "Foil has not looked in here yet. Scan it to count and check its files.".into(),
             Vec::new(),
         ),
+        [] if m.scan == ScanState::Never => {
+            ("Foil has not checked these files yet.".into(), Vec::new())
+        }
         [] => ("Nothing found here in the last scan.".into(), Vec::new()),
         all => {
             let many = all.len() > 1;
@@ -5607,6 +5610,17 @@ mod tests {
         let m = demo();
         let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
         assert!(d.facts.iter().any(|f| f.key == "Last scan"));
+        // Before the first scan nothing is claimed about its files.
+        let mut new = demo();
+        new.scan = ScanState::Never;
+        let docs = new
+            .folders
+            .iter()
+            .find(|f| !has_threat(f) && f.counted)
+            .unwrap();
+        let d = detail(&new, &Target::Folder(docs.path.clone())).unwrap();
+        assert_eq!(d.text, "Foil has not checked these files yet.");
+        let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
         let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
         assert!(labels.contains(&"Scan only this folder"));
         assert!(labels.contains(&"Scan every file here again"));

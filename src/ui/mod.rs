@@ -910,10 +910,17 @@ impl App {
                     {
                         app.notify(note);
                     }
+                    let failed = matches!(
+                        crate::setup::Task::finished(&result),
+                        crate::setup::Task::Failed(_)
+                    );
                     match (done, result) {
                         (Some(done), r) => done(&app, r),
                         (None, Ok(Some(line))) => app.tell(line, Tone::Plain, None),
-                        // A failure stays on its row, in its own words.
+                        // A failure stays on its row; said here too, because
+                        // that row may be scrolled out of view.
+                        // Cancelled or stopped on purpose needs no words.
+                        (None, Err(e)) if failed => app.tell(e, Tone::Warn, None),
                         (None, _) => {}
                     }
                 });
