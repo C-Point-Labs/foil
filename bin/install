@@ -258,7 +258,7 @@ if ((build)); then
   FOIL_COMMIT=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
   export FOIL_COMMIT
   # When that commit was made (seconds since 1970): the build's date, which
-  # tells one Foil from the next while the version number stays.
+  # the window shows beside it.
   FOIL_BUILT=$(git show -s --format=%ct HEAD 2>/dev/null || true)
   export FOIL_BUILT
   step "2/3  Building Foil (a first build takes a few minutes; later ones are quick)"

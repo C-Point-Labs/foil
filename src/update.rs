@@ -6,6 +6,7 @@
 //! firewall helper, when it changed) is left out when nobody can be asked,
 //! and Foil sets it up from its window the first time it is needed.
 
+use std::cmp::Ordering;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -30,16 +31,14 @@ pub fn built() -> Option<u64> {
 }
 
 /// The build's date in this computer's time: "24 Dec 00:41", with the year
-/// in place of the time when it is not this year's ("24 Dec 2025"), or
-/// always with both when `full`. Empty when the time cannot be told.
-pub fn date(built: u64, now: u64, full: bool) -> String {
+/// in place of the time when it is not this year's ("24 Dec 2025"). Empty
+/// when the time cannot be told.
+pub fn date(built: u64, now: u64) -> String {
     let local = |secs: u64| gtk::glib::DateTime::from_unix_local(secs as i64).ok();
     let (Some(at), Some(today)) = (local(built), local(now)) else {
         return String::new();
     };
-    let format = if full {
-        "%-e %b %Y %H:%M"
-    } else if at.year() == today.year() {
+    let format = if at.year() == today.year() {
         "%-e %b %H:%M"
     } else {
         "%-e %b %Y"
@@ -47,14 +46,17 @@ pub fn date(built: u64, now: u64, full: bool) -> String {
     at.format(format).map(|s| s.to_string()).unwrap_or_default()
 }
 
-/// This Foil's version, as people see it: the date of its build ("24 Dec
-/// 2026 15:36"). The number in Cargo.toml stays the same from one push to
-/// the next and says nothing, so it is only what a Foil built by hand has.
+/// This Foil's version number: "0.1.0".
+pub const NUMBER: &str = env!("CARGO_PKG_VERSION");
+
+/// This Foil in one line: the number, then the commit it was built from in
+/// brackets: "0.1.0 (2b7f918e7252)". `bin/get` looks for that commit, in
+/// those brackets, to know that there is nothing to build.
 pub fn version() -> String {
-    built()
-        .map(|t| date(t, crate::scan::now(), true))
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| format!("{} (built by hand)", env!("CARGO_PKG_VERSION")))
+    match commit() {
+        Some(c) => format!("{NUMBER} ({c})"),
+        None => format!("{NUMBER} (built by hand)"),
+    }
 }
 
 /// What the foot says when this Foil is the newest.
@@ -62,22 +64,23 @@ pub fn newest_line() -> String {
     "Up to date".into()
 }
 
-/// This Foil's name in the foot of Settings: "Foil · 24 Dec 15:41".
+/// This Foil's name in the foot of Settings: "Foil 0.1.0".
 pub fn name_line() -> String {
-    match built()
-        .map(|t| date(t, crate::scan::now(), false))
-        .filter(|d| !d.is_empty())
-    {
-        Some(when) => format!("Foil · {when}"),
-        None => "Foil".into(),
-    }
+    format!("Foil {NUMBER}")
 }
 
-/// Under the name, until something was asked: "build 8ff9f79".
+/// Under the name, until something was asked: "build 8ff9f79 · 24 Dec 15:41".
 pub fn build_line() -> String {
-    match commit() {
-        Some(c) => format!("build {}", &c[..c.len().min(7)]),
-        None => "built by hand".into(),
+    let Some(c) = commit() else {
+        return "built by hand".into();
+    };
+    let build = format!("build {}", &c[..c.len().min(7)]);
+    match built()
+        .map(|t| date(t, crate::scan::now()))
+        .filter(|d| !d.is_empty())
+    {
+        Some(when) => format!("{build} · {when}"),
+        None => build,
     }
 }
 
@@ -98,45 +101,227 @@ pub fn progress(step: &str, secs_in_step: f64) -> f64 {
     from + (to - from) * (1.0 - (-secs_in_step.max(0.0) / usual).exp())
 }
 
-/// The newest commit of `listing` (what `git ls-remote` printed), when it
-/// is another than `have`: a newer Foil is there to get.
-pub fn newer(listing: &str, have: Option<&str>) -> Result<Option<String>, String> {
-    let head: String = listing
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(12)
-        .collect();
-    if head.len() < 12 || !head.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("GitHub did not say which Foil is the newest.".into());
-    }
-    Ok((have != Some(head.as_str())).then_some(head))
+/// A version number as releases carry it: 0.2.0, or 0.2.0-rc.1 for a trial.
+/// Ordered as semver orders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    number: [u64; 3],
+    trial: Option<String>,
 }
 
-/// Ask GitHub which Foil is the newest: one anonymous question, only when
-/// the person asks. `Some` holds the commit of a newer one.
-pub fn check() -> Result<Option<String>, String> {
-    let repo = std::env::var("FOIL_REPO")
-        .unwrap_or_else(|_| "https://github.com/C-Point-Labs/foil.git".into());
-    let branch = std::env::var("FOIL_REF").unwrap_or_else(|_| "main".into());
-    let out = Command::new("timeout")
-        .args([
-            "20",
-            "git",
-            "ls-remote",
-            &repo,
-            &format!("refs/heads/{branch}"),
-        ])
+impl Version {
+    /// `None` for anything that is not three plain numbers, with or without
+    /// a trial's name behind them.
+    pub fn parse(text: &str) -> Option<Version> {
+        let (number, trial) = match text.split_once('-') {
+            Some((_, "")) => return None,
+            Some((n, t)) => (n, Some(t.to_string())),
+            None => (text, None),
+        };
+        let mut parts = number.split('.').map(|p| {
+            p.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| p.parse::<u64>().ok())
+                .flatten()
+        });
+        let number = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(Version { number, trial })
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Within a trial's name: numbers by their value and before words,
+        // and the shorter of two that start the same comes first.
+        let trials = |a: &str, b: &str| {
+            let (mut a, mut b) = (a.split('.'), b.split('.'));
+            loop {
+                let order = match (a.next(), b.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, _) => Ordering::Less,
+                    (_, None) => Ordering::Greater,
+                    (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                        (Ok(x), Ok(y)) => x.cmp(&y),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => x.cmp(y),
+                    },
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        };
+        self.number
+            .cmp(&other.number)
+            .then_with(|| match (&self.trial, &other.trial) {
+                (None, None) => Ordering::Equal,
+                (None, _) => Ordering::Greater,
+                (_, None) => Ordering::Less,
+                (Some(a), Some(b)) => trials(a, b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A Foil that can be had: its commit, and its number when it is a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub number: Option<String>,
+    pub commit: String,
+}
+
+impl Offer {
+    /// "Foil 0.2.0 is out", for the foot of Settings.
+    pub fn line(&self) -> String {
+        match &self.number {
+            Some(n) => format!("Foil {n} is out"),
+            None => "A newer Foil is out".into(),
+        }
+    }
+}
+
+/// How a listing's newest Foil stands to this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Standing {
+    /// This one is it, or is past it.
+    Newest,
+    Newer(Offer),
+    /// The same number and another commit: a development version from
+    /// before that release or from after it. Only the source can tell.
+    Unsure(Offer),
+}
+
+/// Read `listing` (what `git ls-remote` printed) for a Foil with this
+/// `number` and `commit`. `asked` is the branch or tag somebody named
+/// (`FOIL_REF`): then only that one counts, by its commit. Otherwise it is
+/// the highest release (`bin/get` picks the same one), and main while there
+/// is no release.
+fn standing(
+    listing: &str,
+    asked: Option<&str>,
+    number: &str,
+    commit: Option<&str>,
+) -> Result<Standing, String> {
+    let refs: Vec<(&str, &str)> = listing
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(c, _)| c.len() >= 12 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    let find = |name: &str| refs.iter().find(|(_, n)| *n == name).map(|(c, _)| *c);
+    // A tag with a message is an object of its own; the commit it stands
+    // for is listed under its name with ^{} behind it.
+    let tag = |name: &str| {
+        let name = format!("refs/tags/{name}");
+        find(&format!("{name}^{{}}")).or_else(|| find(&name))
+    };
+    let offer = |c: &str, number: Option<String>| Offer {
+        number,
+        commit: c[..12].to_string(),
+    };
+    let release = match asked {
+        Some(_) => None,
+        None => refs
+            .iter()
+            .filter_map(|(_, n)| n.strip_prefix("refs/tags/v"))
+            .filter_map(|n| Some((Version::parse(n)?, n)))
+            .filter(|(v, _)| v.trial.is_none())
+            .max_by(|a, b| a.0.cmp(&b.0)),
+    };
+    if let Some((newest, name)) = release {
+        let c = tag(&format!("v{name}")).ok_or(UNSAID)?;
+        let offer = offer(c, Some(name.to_string()));
+        if commit == Some(offer.commit.as_str()) {
+            return Ok(Standing::Newest);
+        }
+        return Ok(match Version::parse(number).map(|have| newest.cmp(&have)) {
+            Some(Ordering::Less) => Standing::Newest,
+            Some(Ordering::Equal) => Standing::Unsure(offer),
+            Some(Ordering::Greater) | None => Standing::Newer(offer),
+        });
+    }
+    let name = asked.unwrap_or("main");
+    let c = tag(name)
+        .filter(|_| asked.is_some())
+        .or_else(|| find(&format!("refs/heads/{name}")))
+        .ok_or(UNSAID)?;
+    let offer = offer(c, None);
+    Ok(if commit == Some(offer.commit.as_str()) {
+        Standing::Newest
+    } else {
+        Standing::Newer(offer)
+    })
+}
+
+const UNSAID: &str = "GitHub did not say which Foil is the newest.";
+
+/// git, never asking anything, for at most 20 seconds.
+fn git(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("timeout")
+        .args(["20", "git"])
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| "Foil could not ask GitHub: git is not on this computer.".to_string())?;
+}
+
+/// Whether the source in `src` shows that the release `offer` lies behind
+/// `commit`, or on another line, and so has nothing for a Foil built from
+/// it. A release that cannot be compared is worth offering: `bin/get`
+/// looks again before it changes anything.
+fn past(src: &std::path::Path, offer: &Offer, commit: &str) -> bool {
+    let Some(src) = src.to_str() else {
+        return false;
+    };
+    let name = format!("refs/tags/v{}", offer.number.as_deref().unwrap_or_default());
+    let ok = |args: &[&str]| git(&[&["-C", src], args].concat()).is_ok_and(|o| o.status.success());
+    ok(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+        && ok(&["fetch", "--quiet", "--no-write-fetch-head", "origin", &name])
+        && !ok(&["merge-base", "--is-ancestor", commit, &offer.commit])
+}
+
+/// Ask GitHub which Foil is the newest: one anonymous question, only when
+/// the person asks. `Some` holds a newer one.
+pub fn check() -> Result<Option<Offer>, String> {
+    let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let repo =
+        var("FOIL_REPO").unwrap_or_else(|| "https://github.com/C-Point-Labs/foil.git".into());
+    let asked = var("FOIL_REF");
+    let name = asked.as_deref().unwrap_or("main");
+    let out = git(&[
+        "ls-remote",
+        &repo,
+        &format!("refs/heads/{name}"),
+        &format!("refs/tags/{name}"),
+        &format!("refs/tags/{name}^{{}}"),
+        "refs/tags/v*",
+    ])
+    .map_err(|_| "Foil could not ask GitHub: git is not on this computer.".to_string())?;
     if !out.status.success() {
         return Err("GitHub could not be reached. Check the connection and try again.".into());
     }
-    newer(&String::from_utf8_lossy(&out.stdout), commit())
+    let listing = String::from_utf8_lossy(&out.stdout);
+    Ok(
+        match standing(&listing, asked.as_deref(), NUMBER, commit())? {
+            Standing::Newest => None,
+            Standing::Newer(offer) => Some(offer),
+            Standing::Unsure(offer) => {
+                let src = var("FOIL_SRC").map(PathBuf::from).or_else(|| {
+                    var("HOME").map(|home| PathBuf::from(home).join(".local/src/foil"))
+                });
+                let past = src
+                    .zip(commit())
+                    .is_some_and(|(src, commit)| past(&src, &offer, commit));
+                (!past).then_some(offer)
+            }
+        },
+    )
 }
 
 /// What a line of the update's output means for the person waiting.
@@ -308,27 +493,193 @@ mod tests {
         // 24 December 2026, 12:00 UTC: the same day in every time zone
         // but the far ones, so only the parts that hold everywhere.
         let (built, now) = (1_798_113_600, 1_798_200_000);
-        let short = date(built, now, false);
+        let short = date(built, now);
         assert!(short.contains("Dec") && !short.contains("2026"), "{short}");
-        assert!(date(built, now, true).contains("Dec 2026"));
         // Another year: the year, not the time.
         let later = now + 400 * 86_400;
-        let old = date(built, later, false);
+        let old = date(built, later);
         assert!(old.ends_with("2026") && !old.contains(':'), "{old}");
     }
 
+    fn v(text: &str) -> Version {
+        Version::parse(text).unwrap_or_else(|| panic!("{text} is a version"))
+    }
+
     #[test]
-    fn a_newer_foil_is_one_with_another_commit() {
-        let listing = "f08bbb4d4ac9860454920c311a7a0c76cb0e8604\trefs/heads/main\n";
-        assert_eq!(newer(listing, Some("f08bbb4d4ac9")), Ok(None));
+    fn versions_are_ordered_by_number_and_trials_come_first() {
+        let rising = [
+            "0.1.0",
+            "0.2.0-alpha",
+            "0.2.0-alpha.1",
+            "0.2.0-beta",
+            "0.2.0-rc.2",
+            "0.2.0-rc.10",
+            "0.2.0",
+            "0.2.9",
+            "0.2.10",
+            "0.10.0",
+            "1.0.0",
+            "10.0.0",
+        ];
+        for pair in rising.windows(2) {
+            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+        }
+        for bad in [
+            "", "1", "1.2", "1.2.3.4", "1.2.x", "1..3", "+1.2.3", "1.2.3-",
+        ] {
+            assert_eq!(Version::parse(bad), None, "{bad:?}");
+        }
+        // The number this Foil carries is one that can be compared.
+        v(NUMBER);
+    }
+
+    const MAIN: &str = "aaaaaaaaaaaa0000000000000000000000000000\trefs/heads/main\n";
+
+    /// `git ls-remote` with main and these tags, each with a message: the
+    /// tag's own object, then the commit it stands for.
+    fn listing(tags: &[(&str, char)]) -> String {
+        let mut out = MAIN.to_string();
+        for (name, c) in tags {
+            let commit = c.to_string().repeat(40);
+            out += &format!("{}\trefs/tags/{name}\n", "e".repeat(40));
+            out += &format!("{commit}\trefs/tags/{name}^{{}}\n");
+        }
+        out
+    }
+
+    fn offer(number: Option<&str>, c: char) -> Offer {
+        Offer {
+            number: number.map(str::to_string),
+            commit: c.to_string().repeat(12),
+        }
+    }
+
+    #[test]
+    fn the_newest_release_is_the_highest_number_that_is_no_trial() {
+        let l = listing(&[
+            ("v0.9.0", '1'),
+            ("v0.10.0", '2'),
+            ("v0.11.0-rc.1", '3'),
+            ("vnext", '4'),
+            ("v1", '5'),
+        ]);
+        let newest = Standing::Newer(offer(Some("0.10.0"), '2'));
         assert_eq!(
-            newer(listing, Some("2a1acaa6cf8b")),
-            Ok(Some("f08bbb4d4ac9".into()))
+            standing(&l, None, "0.9.0", Some("111111111111")),
+            Ok(newest)
         );
-        // A Foil that does not know its own commit can always be updated.
-        assert_eq!(newer(listing, None), Ok(Some("f08bbb4d4ac9".into())));
-        assert!(newer("", Some("f08bbb4d4ac9")).is_err());
-        assert!(newer("not a commit at all\n", None).is_err());
+        // The release itself, and a Foil past it.
+        for (number, commit) in [
+            ("0.10.0", "222222222222"),
+            ("0.11.0-rc.1", "333333333333"),
+            ("0.11.0", "999999999999"),
+        ] {
+            assert_eq!(
+                standing(&l, None, number, Some(commit)),
+                Ok(Standing::Newest),
+                "{number}"
+            );
+        }
+        // A trial is followed by its release.
+        assert_eq!(
+            standing(&l, None, "0.10.0-rc.1", Some("999999999999")),
+            Ok(Standing::Newer(offer(Some("0.10.0"), '2')))
+        );
+        // The same number from another commit, or from nobody knows which.
+        for commit in [Some("999999999999"), None] {
+            assert_eq!(
+                standing(&l, None, "0.10.0", commit),
+                Ok(Standing::Unsure(offer(Some("0.10.0"), '2')))
+            );
+        }
+        // A tag without a message has only its commit.
+        let plain = format!("{MAIN}{}\trefs/tags/v0.2.0\n", "7".repeat(40));
+        assert_eq!(
+            standing(&plain, None, "0.1.0", None),
+            Ok(Standing::Newer(offer(Some("0.2.0"), '7')))
+        );
+    }
+
+    #[test]
+    fn without_a_release_main_is_the_newest() {
+        for l in [listing(&[]), listing(&[("v0.1.0-rc.1", '1')])] {
+            assert_eq!(
+                standing(&l, None, "0.1.0", Some("aaaaaaaaaaaa")),
+                Ok(Standing::Newest)
+            );
+            for commit in [Some("999999999999"), None] {
+                assert_eq!(
+                    standing(&l, None, "0.1.0", commit),
+                    Ok(Standing::Newer(offer(None, 'a')))
+                );
+            }
+        }
+        assert!(standing("", None, "0.1.0", None).is_err());
+        assert!(standing("not a commit\trefs/heads/main\n", None, "0.1.0", None).is_err());
+    }
+
+    #[test]
+    fn a_branch_or_tag_asked_for_by_name_is_the_one_that_counts() {
+        let l = listing(&[("v0.1.0", '1'), ("v0.2.0", '2')]);
+        let ask = |name| standing(&l, Some(name), "0.2.0", Some("222222222222"));
+        assert_eq!(ask("main"), Ok(Standing::Newer(offer(None, 'a'))));
+        assert_eq!(ask("v0.1.0"), Ok(Standing::Newer(offer(None, '1'))));
+        assert_eq!(ask("v0.2.0"), Ok(Standing::Newest));
+        assert!(ask("gone").is_err());
+    }
+
+    #[test]
+    fn what_the_foot_says_names_the_release() {
+        assert_eq!(offer(Some("0.2.0"), '1').line(), "Foil 0.2.0 is out");
+        assert_eq!(offer(None, '1').line(), "A newer Foil is out");
+        assert_eq!(name_line(), format!("Foil {NUMBER}"));
+        assert!(version().starts_with(NUMBER), "{}", version());
+    }
+
+    #[test]
+    fn the_source_tells_a_foil_from_before_a_release_from_one_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (theirs, src) = (tmp.path().join("theirs"), tmp.path().join("src"));
+        let run = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |note: &str| {
+            run(&theirs, &["commit", "-q", "--allow-empty", "-m", note]);
+            run(&theirs, &["rev-parse", "HEAD"])[..12].to_string()
+        };
+        std::fs::create_dir(&theirs).unwrap();
+        run(&theirs, &["init", "-q", "-b", "main"]);
+        // The source as bin/get leaves it: the last commit and no more.
+        let url = format!("file://{}", theirs.display());
+        let get = || {
+            let _ = std::fs::remove_dir_all(&src);
+            let to = src.to_str().unwrap();
+            run(tmp.path(), &["clone", "-q", "--depth", "1", &url, to]);
+        };
+        commit("first");
+        let before = commit("before");
+        get();
+        let release = Offer {
+            number: Some("0.1.0".into()),
+            commit: commit("release"),
+        };
+        run(&theirs, &["tag", "-a", "v0.1.0", "-m", "v0.1.0"]);
+        assert!(!past(&src, &release, &before));
+        let after = commit("after");
+        get();
+        assert!(past(&src, &release, &after));
+        // Without the source, or without this commit in it: worth offering.
+        assert!(!past(&src, &release, "123456789012"));
+        assert!(!past(&tmp.path().join("gone"), &release, &after));
     }
 
     #[test]

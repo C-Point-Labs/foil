@@ -822,7 +822,7 @@ impl Prefs {
                         state.replace(Stage::Busy);
                         btn.set_sensitive(false);
                         status.set_label("Checking…");
-                        let shared: Shared<Result<Option<String>, String>> = Default::default();
+                        let shared: Shared<Result<Option<crate::update::Offer>, String>> = Default::default();
                         {
                             let shared = shared.clone();
                             std::thread::spawn(move || {
@@ -846,8 +846,7 @@ impl Prefs {
                                 }
                                 Ok(Some(new)) => {
                                     state.replace(Stage::Available);
-                                    let _ = new;
-                                    status.set_label("A newer Foil is out");
+                                    status.set_label(&new.line());
                                     btn.set_label("Update");
                                     btn.add_css_class("pri");
                                     btn.set_tooltip_text(Some(

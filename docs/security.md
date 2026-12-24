@@ -5,7 +5,8 @@
 - The three software requests take no arguments at all. The helper decides their steps itself from what it reads on the machine (is ClamAV installed, are there signatures, are its services running, is ufw installed) and runs only fixed programs at absolute paths with fixed words: `/usr/bin/pacman -S --needed --noconfirm clamav` (or `ufw`), `/usr/bin/freshclam`, `/usr/bin/systemctl enable --now` for ClamAV's two services or `ufw.service`, and `/usr/bin/ufw --force enable`. Each runs with an empty environment, no input, a time limit, and only the end of its output kept; `foil-helper --dry-run <request>` prints the exact steps, which is what the confirmation shows. On a computer that has no list of available software yet (installed and never updated) the helper installs nothing and says that the system has to be updated first: fetching only that list would leave a half-updated system. Each has its own polkit action and message. The city database for the map is downloaded by Foil itself, as you, without a password.
 - Foil's rules carry a label (`foil:…`) in ufw's own files. Foil lists and removes only rules with that label and of the exact shape it writes; your rules and Omarchy's are never touched.
 - Blocks "until restart" are taken out at start-up by `foil-expire.service`, which runs the helper with no input.
-- `foil` carries the SHA-256 of the helper it was built with (`bin/install` sets it). It only ever offers to set up a helper copy with exactly that digest, checked again right before the password prompt; a plain `cargo build` never offers to set one up.
+- `foil` carries the SHA-256 of the helper it was built with (`bin/install` sets it). It only ever offers to set up a helper copy with exactly that digest, checked again right before the password prompt; a plain `cargo build` never offers to set one up. This guards against a stale or mismatched copy. It does not guard against a program that runs as you: such a program can write both the copy and the `foil` that carries the digest, so it could replace the two together.
+- Installing and updating trust the GitHub repository; see "What an update trusts" below.
 - Scans use `clamdscan --fdpass`, so the daemon only sees files you can read.
 - Quarantine moves a file to `~/.local/share/foil/quarantine` (directory `0700`), read-only and non-executable. Symlinks are refused.
 - The network view reads `/proc/net`. Processes of other users (system services) show as "system", because Foil does not ask for privileges to inspect them.
@@ -18,6 +19,16 @@
 - The background watch is a service of your own user, with no more rights than the window. The file manager entries and the bar's mark run this Foil by its full path with a fixed list of words; the mark starts nothing until it is clicked, and shows text from Foil's status file as plain text only.
 - Folder counts are taken during a scan, never follow symbolic links and stop at 250,000 files.
 - No secrets are stored by Foil; the API key file is only read, and only when it is private.
+
+## What an update trusts
+
+`foil --update` and the button in the window ask `github.com/C-Point-Labs/foil` for its newest release tag, fetch the source of that tag with git over HTTPS, and build it on this computer. The Rust packages it needs come from crates.io. While there is no release yet, the source is the `main` branch. An update only happens when you ask for it.
+
+- **Checked:** the connection to GitHub (HTTPS), that the source is complete (git's own checksums), and that every Rust package is exactly the one named in `Cargo.lock`.
+- **Not checked:** who made the release. Tags are not signed with a key that Foil knows, so whoever can push a tag to the repository decides what your next update builds. The first install trusts GitHub in the same way, and the script in that one line comes from `main`.
+- **What that means for root:** the firewall helper is built from the same source. When it changed, the new one becomes root's at the next password prompt you accept, during an update in a terminal or the first time the window needs it.
+
+To read a release before you take it, look at its tag on GitHub, or run `bin/install` from a copy of the source that you have read.
 
 ## What Foil remembers
 

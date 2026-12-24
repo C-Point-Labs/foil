@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Get a release of Foil ready:
+#
+#   bin/release 0.2.0          put that number everywhere it is written, check
+#                              that all places agree, and print the commands
+#                              that make it a release (it runs none of them)
+#   bin/release --check [TAG]  only check that all places agree, with each
+#                              other and with TAG (bin/test and CI)
+#   bin/release --notes 0.2.0  that version's part of CHANGELOG.md
+#
+# A release is a tag named vX.Y.Z. From the moment the tag is on GitHub,
+# every Foil gets it at its next update.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+metainfo=data/com.cpointlabs.Foil.metainfo.xml
+manifest=integrations/omarchy/com.cpointlabs.foil/manifest.json
+files=(Cargo.toml Cargo.lock helper/Cargo.toml helper/Cargo.lock "$manifest" "$metainfo")
+pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+
+# The version each file carries, one line per file: "VERSION FILE".
+versions() {
+  local f
+  for f in Cargo.toml helper/Cargo.toml; do
+    echo "$(sed -n '/^\[package\]/,/^\[[^p]/s/^version = "\(.*\)"$/\1/p' "$f") $f"
+  done
+  echo "$(sed -n '/^name = "foil"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock) Cargo.lock"
+  echo "$(sed -n '/^name = "foil-helper"$/{n;s/^version = "\(.*\)"$/\1/p}' helper/Cargo.lock) helper/Cargo.lock"
+  echo "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$manifest") $manifest"
+  # The newest release, which is the first one listed.
+  echo "$(sed -n 's/^ *<release version="\([^"]*\)".*/\1/p' "$metainfo" | sed 1q) $metainfo"
+}
+
+check() {
+  local want=${1:-} version file bad=0
+  want=${want#v}
+  while read -r version file; do
+    [[ -n $want ]] || want=$version
+    if [[ $version != "$want" || ! $version =~ $pattern ]]; then
+      echo "$file says ${version:-nothing}, not $want" >&2
+      bad=1
+    fi
+  done < <(versions)
+  ((!bad)) || { echo "The version numbers do not agree. bin/release X.Y.Z sets them all." >&2; return 1; }
+  echo "Every version number is $want."
+}
+
+notes() {
+  [[ -f CHANGELOG.md ]] || return 0
+  awk -v v="$1" '/^## / { on = ($2 == v); next } on' CHANGELOG.md
+}
+
+case ${1:-} in
+  --check) check "${2:-}"; exit ;;
+  --notes) notes "${2:?which version}"; exit ;;
+esac
+
+new=${1:-}
+if [[ $# != 1 || ! $new =~ $pattern ]]; then
+  echo "usage: bin/release X.Y.Z | --check [vX.Y.Z] | --notes X.Y.Z" >&2
+  exit 2
+fi
+now=$(sed -n '/^\[package\]/,/^\[[^p]/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+if [[ $new != "$now" && $(printf '%s\n' "${new/-/\~}" "${now/-/\~}" | sort -V | tail -n 1) != "${new/-/\~}" ]]; then
+  echo "$new is lower than $now. Nobody would ever be offered it." >&2
+  exit 1
+fi
+[[ ! -f CHANGELOG.md ]] || files+=(CHANGELOG.md)
+if [[ -n $(git status --porcelain -- "${files[@]}") ]]; then
+  echo "Commit your own changes to these files first:" >&2
+  git status --short -- "${files[@]}" >&2
+  exit 1
+fi
+if ! taken=$(git ls-remote --tags origin "refs/tags/v$new"); then
+  echo "Could not ask GitHub whether v$new exists already." >&2
+  exit 1
+fi
+if [[ -n $taken ]] || git rev-parse --quiet --verify "refs/tags/v$new" >/dev/null; then
+  echo "v$new exists already. A release never changes: take the next number." >&2
+  exit 1
+fi
+
+today=$(date +%F)
+sed -i '/^\[package\]/,/^\[[^p]/s/^version = ".*"$/version = "'"$new"'"/' Cargo.toml helper/Cargo.toml
+sed -i '/^name = "foil"$/{n;s/^version = ".*"$/version = "'"$new"'"/}' Cargo.lock
+sed -i '/^name = "foil-helper"$/{n;s/^version = ".*"$/version = "'"$new"'"/}' helper/Cargo.lock
+sed -i 's/^  "version": ".*",$/  "version": "'"$new"'",/' "$manifest"
+if grep -qF "<release version=\"$new\"" "$metainfo"; then
+  sed -i "s/<release version=\"${new//./\\.}\" date=\"[^\"]*\"/<release version=\"$new\" date=\"$today\"/" "$metainfo"
+else
+  sed -i "s/^  <releases>\$/&\n    <release version=\"$new\" date=\"$today\"\/>/" "$metainfo"
+fi
+if [[ -f CHANGELOG.md ]]; then
+  sed -i "s/^## ${new//./\\.}\( .*\)\?\$/## $new ($today)/" CHANGELOG.md
+fi
+check "v$new"
+if [[ -z $(notes "$new") ]]; then
+  echo "Note: CHANGELOG.md has no \"## $new\" with text under it. Write it before you commit." >&2
+fi
+
+branch=$(git branch --show-current)
+who="every Foil gets it at its next update."
+[[ $new != *-* ]] || who="a trial, for who asks for it with FOIL_REF=v$new."
+echo
+echo "Look at it with git diff, then:"
+echo
+if [[ -n $(git status --porcelain -- "${files[@]}") ]]; then
+  echo "  git commit -m \"Foil $new\" -- ${files[*]}"
+fi
+cat <<END
+  git tag -a v$new -m "Foil $new"
+  git push origin ${branch:-HEAD:main}
+
+Wait until CI is green for that commit. The next command is the release:
+$who
+
+  git push origin v$new
+END

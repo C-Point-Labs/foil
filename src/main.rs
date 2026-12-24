@@ -119,8 +119,11 @@ fn main() -> std::process::ExitCode {
                 println!("newest");
                 std::process::ExitCode::SUCCESS
             }
-            Ok(Some(commit)) => {
-                println!("newer: {commit}");
+            Ok(Some(new)) => {
+                match new.number {
+                    Some(n) => println!("newer: {n} ({})", new.commit),
+                    None => println!("newer: {}", new.commit),
+                }
                 std::process::ExitCode::SUCCESS
             }
             Err(e) => {
@@ -153,14 +156,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// "foil 24 Dec 2026 00:41 (commit)": when the commit `bin/install` built
-/// this Foil from was made, and that commit. An update compares the commit
-/// in brackets.
+/// "foil 0.1.0 (2b7f918e7252)": the version number, and the commit
+/// `bin/install` built this Foil from. An update compares the commit in
+/// brackets.
 pub fn version() -> String {
-    match update::commit() {
-        Some(c) => format!("foil {} ({c})", update::version()),
-        None => format!("foil {}", update::version()),
-    }
+    format!("foil {}", update::version())
 }
 
 /// Run one of the install scripts this Foil carries (`bin/get` to update,

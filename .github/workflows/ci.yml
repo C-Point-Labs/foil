@@ -3,15 +3,38 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs the same checks on a tag.
+  workflow_call:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
       - run: bin/test
+
+  # What Foil's users have: Arch, with today's GTK, libadwaita and Rust.
+  # No display, so bin/test leaves out the run that opens the window.
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      # Everything up to date first: Arch does not support half an update.
+      - run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rust
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # As a user, the way Foil runs: bin/get refuses root, and root can
+      # read files the tests expect to be closed.
+      - run: |
+          useradd --create-home foil
+          chown -R foil: .
+          runuser -u foil -- env HOME=/home/foil bin/test

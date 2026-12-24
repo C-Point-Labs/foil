@@ -8,11 +8,15 @@
 # and runs bin/install there, which builds Foil and installs it into your
 # home folder. Run the same line again to update.
 #
+# It installs the newest release: the highest tag named vX.Y.Z. A tag with
+# more behind it (v0.2.0-rc.1) is a trial and is only installed when asked
+# for by name. While there is no release at all, it installs main.
+#
 # Everything after "bash -s --" goes to bin/install: --geoip, --no-helper,
 # --no-menu, --no-bar, --no-watch, and --uninstall to remove Foil again
 # (the source folder goes with it; --purge also deletes your settings,
 # history and quarantine without asking). When the Foil that is installed
-# is already built from the newest source, nothing is built; --force builds
+# is already built from the newest release, nothing is built; --force builds
 # it again all the same. An installed Foil does both by itself:
 # foil --update and foil --uninstall.
 #
@@ -20,6 +24,8 @@
 #   FOIL_REPO  where it comes from (default the repository on GitHub; for a
 #              source that is already here, where that one came from)
 #   FOIL_REF   the branch or tag to install (default main)
+#              From the first release on, the default is the newest release
+#              and FOIL_REF=main is the development version.
 set -euo pipefail
 
 # Install packages with pacman, or say in plain words why that did not work.
@@ -74,7 +80,7 @@ update_first() {
 # off half way runs nothing.
 main() {
   local repo=${FOIL_REPO:-https://github.com/C-Point-Labs/foil.git}
-  local ref=${FOIL_REF:-main}
+  local ref=${FOIL_REF:-} auto=0 tags=""
   local src=${FOIL_SRC:-$HOME/.local/src/foil}
 
   if ((EUID == 0)); then
@@ -107,6 +113,7 @@ main() {
       # Neither Foil nor its source is here: fetch the script that removes
       # what an install leaves behind, run it, and take it away again.
       command -v git >/dev/null || { echo "git is needed to fetch Foil's uninstaller." >&2; exit 1; }
+      choose
       local tmp
       tmp=$(mktemp -d)
       # shellcheck disable=SC2064
@@ -147,7 +154,10 @@ main() {
     exit 1
   fi
 
-  if [[ -d $src/.git ]]; then
+  choose
+  if ((auto)) && [[ -d $src/.git ]] && past_release "$src" "$ref"; then
+    echo "The source in $src is already past the newest release, $ref."
+  elif [[ -d $src/.git ]]; then
     echo "Updating Foil's source in $src"
     # Whether the commit that is here was fetched, or holds work of your own.
     # Looked at before fetching, which can change what counts as fetched.
@@ -185,6 +195,7 @@ main() {
   # Nothing new, and the Foil that is installed is built from exactly this:
   # leave it. --force builds again all the same.
   local head installed=""
+  ((auto)) || exactly "$src" "$ref" "${own:-}"
   head=$(git -C "$src" rev-parse --short=12 HEAD)
   [[ -x $HOME/.local/bin/foil ]] && installed=$("$HOME/.local/bin/foil" --version 2>/dev/null || true)
   if ((!force)) && ((${#pass[@]} == 0)) && [[ $installed == *"($head)"* ]]; then
@@ -194,6 +205,57 @@ main() {
 
   "$src/bin/install" "${pass[@]}"
   echo "Now installed: $("$HOME/.local/bin/foil" --version 2>/dev/null || echo "see above")"
+}
+
+# Which Foil to install (main's ref), asked of the repository itself. No
+# answer stops here: it must never pass for "there is no release".
+# src/update.rs picks the same one for "Check for updates".
+choose() {
+  local _ name
+  if ! tags=$(git ls-remote --tags --sort=-v:refname "$repo"); then
+    echo "Could not ask $repo which Foil is the newest. Check the connection and run this again." >&2
+    exit 1
+  fi
+  [[ -z $ref ]] || return 0
+  ref=main
+  while read -r _ name; do
+    if [[ $name =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+      ref=${BASH_REMATCH[1]} auto=1
+      return
+    fi
+  done <<<"$tags"
+}
+
+# Whether version $1 is higher than $2. A trial (0.2.0-rc.1) comes before
+# its release, which is how sort reads a "~".
+higher() {
+  local a=${1/-/\~} b=${2/-/\~}
+  [[ $a != "$b" && $(printf '%s\n' "$a" "$b" | sort -V | tail -n 1) == "$a" ]]
+}
+
+# Whether the source in $1 has nothing to gain from the release $2: it does
+# not lead up to that release, and its version number is not lower. That is
+# a development version. (A release that is no continuation but has a higher
+# number is a fix made for an older one, and is worth having.)
+past_release() {
+  local version
+  git -C "$1" fetch --quiet "${FOIL_REPO:-origin}" "refs/tags/$2" || exit 1
+  if git -C "$1" merge-base --is-ancestor HEAD FETCH_HEAD; then return 1; fi
+  version=$(git -C "$1" show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p')
+  ! higher "${2#v}" "${version%%$'\n'*}"
+}
+
+# A tag asked for by name ($2) is exactly that one, also when it is older
+# than what the source in $1 holds. $3 is set when that is work of your own.
+exactly() {
+  [[ $tags$'\n' == *$'\t'"refs/tags/$2"$'\n'* ]] || return 0
+  git -C "$1" fetch --quiet "${FOIL_REPO:-origin}" "refs/tags/$2"
+  [[ $(git -C "$1" rev-parse HEAD) != $(git -C "$1" rev-parse 'FETCH_HEAD^{commit}') ]] || return 0
+  if [[ -n $3 ]] || ! git -C "$1" reset --quiet --keep FETCH_HEAD; then
+    echo "The source in $1 has changes of its own, so it was not taken to $2. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
+    exit 1
+  fi
+  git -C "$1" update-ref refs/foil/fetched HEAD
 }
 
 main "$@"

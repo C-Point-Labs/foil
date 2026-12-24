@@ -22,6 +22,16 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 
 `FOIL_SRC` puts the source somewhere else, and `FOIL_REF` installs another branch or a tag.
 
+## Which version you get
+
+A release is a tag such as `v0.1.0`, and you get the one with the highest number. While there is no release yet, you get the `main` branch. `FOIL_REF` gets another tag or a branch, also with `foil --update`. `FOIL_REF=main` gets the development version:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | FOIL_REF=main bash
+```
+
+It counts for that one time. A plain `foil --update` afterwards leaves the development version as it is until a newer release is out. `FOIL_REF=v0.1.0 foil --update` goes back to that release.
+
 ## Updating
 
 From the window: the gear, then **Check for updates** at the foot of the panel. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when the firewall helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
@@ -30,7 +40,7 @@ From the window: the gear, then **Check for updates** at the foot of the panel. 
 foil --update
 ```
 
-The installed Foil carries the install script, so this needs nothing but Foil itself. It fetches the newest source into `~/.local/src/foil`, and:
+The installed Foil carries the install script, so this needs nothing but Foil itself. It fetches the newest release into `~/.local/src/foil`, and:
 
 - when the Foil you have is built from exactly that source, it says so and builds nothing (`foil --version` names the commit; `--force` builds again all the same);
 - it brings the source to the newest, and stops when that folder holds changes of your own;
