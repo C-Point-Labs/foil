@@ -24,6 +24,54 @@ pub fn commit() -> Option<&'static str> {
     option_env!("FOIL_COMMIT").filter(|c| !c.is_empty())
 }
 
+/// When that commit was made, in seconds since 1970.
+pub fn built() -> Option<u64> {
+    option_env!("FOIL_BUILT").and_then(|t| t.trim().parse().ok())
+}
+
+/// The build's date in this computer's time: "24 Dec 00:41", with the year
+/// in place of the time when it is not this year's ("24 Dec 2025"), or
+/// always with both when `full`. Empty when the time cannot be told.
+pub fn date(built: u64, now: u64, full: bool) -> String {
+    let local = |secs: u64| gtk::glib::DateTime::from_unix_local(secs as i64).ok();
+    let (Some(at), Some(today)) = (local(built), local(now)) else {
+        return String::new();
+    };
+    let format = if full {
+        "%-e %b %Y %H:%M"
+    } else if at.year() == today.year() {
+        "%-e %b %H:%M"
+    } else {
+        "%-e %b %Y"
+    };
+    at.format(format).map(|s| s.to_string()).unwrap_or_default()
+}
+
+/// What the foot says when this Foil is the newest: "Up to date · 24 Dec
+/// 00:41".
+pub fn newest_line() -> String {
+    match built()
+        .map(|t| date(t, crate::scan::now(), false))
+        .filter(|d| !d.is_empty())
+    {
+        Some(when) => format!("Up to date · {when}"),
+        None => "Up to date".into(),
+    }
+}
+
+/// Which Foil this is, for the foot of Settings: "24 Dec 00:41 · 8ff9f79".
+pub fn build_line() -> String {
+    let short = commit().map(|c| &c[..c.len().min(7)]);
+    let when = built()
+        .map(|t| date(t, crate::scan::now(), false))
+        .filter(|d| !d.is_empty());
+    match (when, short) {
+        (Some(when), Some(c)) => format!("{when} · {c}"),
+        (None, Some(c)) => format!("build {c}"),
+        _ => "built by hand".into(),
+    }
+}
+
 /// The newest commit of `listing` (what `git ls-remote` printed), when it
 /// is another than `have`: a newer Foil is there to get.
 pub fn newer(listing: &str, have: Option<&str>) -> Result<Option<String>, String> {
@@ -207,6 +255,20 @@ mod tests {
             Some("Installing")
         );
         assert_eq!(step_of("   Compiling foil v0.1.0"), None);
+    }
+
+    #[test]
+    fn a_build_is_named_by_its_date() {
+        // 24 December 2026, 12:00 UTC: the same day in every time zone
+        // but the far ones, so only the parts that hold everywhere.
+        let (built, now) = (1_798_113_600, 1_798_200_000);
+        let short = date(built, now, false);
+        assert!(short.contains("Dec") && !short.contains("2026"), "{short}");
+        assert!(date(built, now, true).contains("Dec 2026"));
+        // Another year: the year, not the time.
+        let later = now + 400 * 86_400;
+        let old = date(built, later, false);
+        assert!(old.ends_with("2026") && !old.contains(':'), "{old}");
     }
 
     #[test]

@@ -736,13 +736,13 @@ impl Prefs {
         );
         which.set_wrap(false);
         about_foil.append(&which);
-        let build = crate::update::commit().map(|c| format!("build {}", &c[..c.len().min(7)]));
         let status = text(
-            build.as_deref().unwrap_or("built by hand"),
+            &crate::update::build_line(),
             &["foil-muted", "foil-small", "foil-tnum"],
         );
         status.set_wrap(false);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_tooltip_text(Some(&crate::version()));
         about_foil.append(&status);
         foot.append(&about_foil);
         let update = gtk::Button::with_label(CHECK);
@@ -821,15 +821,13 @@ impl Prefs {
                             match done {
                                 Ok(None) => {
                                     state.replace(Stage::Newest);
-                                    status.set_label("Up to date");
+                                    status.set_label(&crate::update::newest_line());
                                     btn.set_visible(false);
                                 }
                                 Ok(Some(new)) => {
                                     state.replace(Stage::Available);
-                                    status.set_label(&format!(
-                                        "build {} is out",
-                                        &new[..new.len().min(7)]
-                                    ));
+                                    let _ = new;
+                                    status.set_label("A newer Foil is out");
                                     btn.set_label("Update");
                                     btn.add_css_class("pri");
                                     btn.set_tooltip_text(Some(
@@ -884,7 +882,7 @@ impl Prefs {
                             match done {
                                 Ok(Outcome::Newest) => {
                                     state.replace(Stage::Newest);
-                                    status.set_label("Up to date");
+                                    status.set_label(&crate::update::newest_line());
                                     btn.set_visible(false);
                                 }
                                 Ok(Outcome::Installed { exe, .. }) => {
@@ -1108,9 +1106,7 @@ impl Prefs {
             self.update_state.replace(Stage::Unknown);
             self.update.set_visible(true);
             self.update.set_label(CHECK);
-            let build = crate::update::commit().map(|c| format!("build {}", &c[..c.len().min(7)]));
-            self.update_status
-                .set_label(build.as_deref().unwrap_or("built by hand"));
+            self.update_status.set_label(&crate::update::build_line());
         }
         self.root.set_visible(true);
         self.scroll.vadjustment().set_value(0.0);

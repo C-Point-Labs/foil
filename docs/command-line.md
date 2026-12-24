@@ -19,7 +19,7 @@ foil --block [--keep] ADDRESS|PORT/PROTO...   # block an address or close a port
 foil --unblock ADDRESS|PORT/PROTO... | --all  # remove blocks Foil added
 foil --update [--force]  # get the newest Foil from GitHub, build and install it; nothing is built when this one is the newest
 foil --uninstall [--purge | --keep-data]   # remove Foil, its place in the desktop and its helper; asks about what Foil kept
-foil --version           # the version, and the commit it was built from
+foil --version           # the version, the date of the build and its commit
 ```
 
 ---
