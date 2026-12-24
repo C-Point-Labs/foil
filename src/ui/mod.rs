@@ -749,6 +749,28 @@ impl App {
     }
 
     pub fn act(&self, action: Action) {
+        // Nothing can be scanned without a scanner: offer to set it up, in
+        // place of a scan that only fails.
+        if matches!(action, Action::Scan(_) | Action::ScanEverything(_)) {
+            let (missing, busy) = {
+                let m = self.model.borrow();
+                (m.scanner.is_none(), m.setup.helper_running())
+            };
+            if missing && busy {
+                self.tell(
+                    "Foil is still setting something up. Scan when it is done.",
+                    Tone::Plain,
+                    None,
+                );
+                return;
+            }
+            if missing {
+                self.ask(crate::protect::Act::Software(
+                    crate::firewall::software::Job::SetUpScanner,
+                ));
+                return;
+            }
+        }
         self.act_then(action, None);
     }
 
@@ -888,10 +910,17 @@ impl App {
                     {
                         app.notify(note);
                     }
+                    let failed = matches!(
+                        crate::setup::Task::finished(&result),
+                        crate::setup::Task::Failed(_)
+                    );
                     match (done, result) {
                         (Some(done), r) => done(&app, r),
                         (None, Ok(Some(line))) => app.tell(line, Tone::Plain, None),
-                        // A failure stays on its row, in its own words.
+                        // A failure stays on its row; said here too, because
+                        // that row may be scrolled out of view.
+                        // Cancelled or stopped on purpose needs no words.
+                        (None, Err(e)) if failed => app.tell(e, Tone::Warn, None),
                         (None, _) => {}
                     }
                 });
@@ -1534,6 +1563,14 @@ impl App {
         }
     }
 
+    /// Open one list of the overview and fold the others, so the one asked
+    /// for (by a key, or a click on its sheet) is in view and not below them.
+    fn open_only(&self, list: &Cell<bool>) {
+        for l in [&self.places_open, &self.folders_open, &self.quarantine_open] {
+            l.set(std::ptr::eq(l, list));
+        }
+    }
+
     /// q: quit, but ask first while a scan runs.
     fn quit(&self) {
         let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
@@ -1820,8 +1857,16 @@ impl App {
                 self.render();
             }
             Cmd::OpenPlaces => {
-                self.places_open.set(true);
+                self.open_only(&self.places_open);
                 self.open_overview();
+                // With no places there is no list to open: say so.
+                if self.model.borrow().places.is_empty() {
+                    self.tell(
+                        "Nothing on this computer is connected to the internet right now.",
+                        Tone::Plain,
+                        None,
+                    );
+                }
             }
             Cmd::Reveal(p) => self.reveal_file(&p),
             Cmd::Do(Action::ResetFolders) => {
@@ -1866,11 +1911,11 @@ impl App {
                 self.render();
             }
             Cmd::OpenQuarantine => {
-                self.quarantine_open.set(true);
+                self.open_only(&self.quarantine_open);
                 self.open_overview();
             }
             Cmd::OpenFolders => {
-                self.folders_open.set(true);
+                self.open_only(&self.folders_open);
                 self.open_overview();
             }
             Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),

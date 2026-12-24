@@ -641,12 +641,14 @@ pub enum Ready {
 }
 
 /// `able`: a scan can work now. `since`: when the watch first saw that
-/// (0: at its own start, so there is nothing to wait for).
-pub fn readiness(able: bool, since: Option<u64>, now: u64) -> (Ready, Option<u64>) {
+/// (0: at its own start, so there is nothing to wait for). `answers`: the
+/// fast scanner is loaded, so there is nothing to wait for either.
+pub fn readiness(able: bool, answers: bool, since: Option<u64>, now: u64) -> (Ready, Option<u64>) {
     if !able {
         return (Ready::No, None);
     }
-    let since = since.unwrap_or(now);
+    // Once it answered it stays usable: 0, as at the watch's own start.
+    let since = if answers { 0 } else { since.unwrap_or(now) };
     let ready = if since == 0 || now >= since + SETTLE_SECS {
         Ready::Yes
     } else {
@@ -1574,6 +1576,10 @@ impl Watcher {
         }
         let now = now_ms();
         self.settle_manifests(now);
+        // A file came in: a scanner set up since the last minute counts.
+        if self.ready.get() != Ready::Yes {
+            self.look_for_scanner();
+        }
         match self.ready.get() {
             Ready::Yes => {}
             // What changed and the games that wait are kept for it.
@@ -1787,7 +1793,14 @@ impl Watcher {
 
     /// Look again whether files can be checked.
     fn look_for_scanner(&self) {
-        let (ready, since) = readiness(scan::can_scan(), self.able_since.get(), scan::now());
+        let able = scan::can_scan();
+        let waits = able && self.ready.get() != Ready::Yes;
+        let (ready, since) = readiness(
+            able,
+            waits && scan::daemon_answers(),
+            self.able_since.get(),
+            scan::now(),
+        );
         self.ready.set(ready);
         self.able_since.set(since);
     }
@@ -2115,21 +2128,27 @@ mod tests {
     #[test]
     fn without_a_scanner_nothing_is_tried_and_a_new_one_gets_time_to_start() {
         // Usable when the watch starts: checks begin at once.
-        assert_eq!(readiness(true, Some(0), 50), (Ready::Yes, Some(0)));
+        assert_eq!(readiness(true, false, Some(0), 50), (Ready::Yes, Some(0)));
         // No scanner (or no signatures yet): nothing to try.
-        assert_eq!(readiness(false, None, 50), (Ready::No, None));
-        assert_eq!(readiness(false, Some(0), 50), (Ready::No, None));
+        assert_eq!(readiness(false, false, None, 50), (Ready::No, None));
+        assert_eq!(readiness(false, false, Some(0), 50), (Ready::No, None));
         // It appears while the watch runs (Foil is setting it up): wait
         // until its fast scanner has had time to load.
-        assert_eq!(readiness(true, None, 1000), (Ready::Soon, Some(1000)));
         assert_eq!(
-            readiness(true, Some(1000), 1000 + SETTLE_SECS - 1),
+            readiness(true, false, None, 1000),
             (Ready::Soon, Some(1000))
         );
         assert_eq!(
-            readiness(true, Some(1000), 1000 + SETTLE_SECS),
+            readiness(true, false, Some(1000), 1000 + SETTLE_SECS - 1),
+            (Ready::Soon, Some(1000))
+        );
+        assert_eq!(
+            readiness(true, false, Some(1000), 1000 + SETTLE_SECS),
             (Ready::Yes, Some(1000))
         );
+        // It answers already: a file that arrives now is checked now, and
+        // the next look does not take that back.
+        assert_eq!(readiness(true, true, None, 1000), (Ready::Yes, Some(0)));
         // What changed meanwhile is kept or dropped as said above.
         let mut planner = Planner::default();
         planner.touch(p("/home/u/Downloads/a"), 0);

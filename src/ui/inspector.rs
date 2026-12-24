@@ -882,7 +882,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
             label: f.label.clone(),
             sub: {
                 let n = if f.counted {
-                    format!("{} files", thousands(f.files))
+                    crate::scan::files(f.files)
                 } else {
                     "counting…".into()
                 };
@@ -1165,7 +1165,7 @@ fn sentence(s: &str) -> String {
 /// takes.
 fn check_why(c: &Check) -> String {
     match c.kind {
-        Kind::ScannerMissing => "ClamAV, free · about 30 MB".into(),
+        Kind::ScannerMissing => "ClamAV, free · about 200 MB".into(),
         Kind::NoSignatures => "about 170 MB from ClamAV".into(),
         Kind::OldSignatures => c
             .text
@@ -2999,6 +2999,9 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
             "Foil has not looked in here yet. Scan it to count and check its files.".into(),
             Vec::new(),
         ),
+        [] if m.scan == ScanState::Never => {
+            ("Foil has not checked these files yet.".into(), Vec::new())
+        }
         [] => ("Nothing found here in the last scan.".into(), Vec::new()),
         all => {
             let many = all.len() > 1;
@@ -3599,7 +3602,9 @@ thread_local! {
 fn told_group(group: &Told) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
     b.add_css_class("foil-told");
-    let h = label(&group.head, &["foil-sec-cap"]);
+    // It wraps: a long one on a single line would push the whole column
+    // wider than its place, and every row's end out of the window.
+    let h = para(&group.head, &["foil-sec-cap"]);
     h.set_accessible_role(gtk::AccessibleRole::Heading);
     b.append(&h);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -4655,6 +4660,15 @@ impl Inspector {
         } else {
             let fb = button(text, None);
             fb.add_css_class("quiet");
+            // What the row is there for: its words are never cut short, the
+            // line beside it wraps instead.
+            if let Some(l) = fb
+                .child()
+                .and_then(|c| c.first_child())
+                .and_downcast::<gtk::Label>()
+            {
+                l.set_ellipsize(gtk::pango::EllipsizeMode::None);
+            }
             fb
         };
         fb.set_valign(gtk::Align::Center);
@@ -5596,6 +5610,17 @@ mod tests {
         let m = demo();
         let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
         assert!(d.facts.iter().any(|f| f.key == "Last scan"));
+        // Before the first scan nothing is claimed about its files.
+        let mut new = demo();
+        new.scan = ScanState::Never;
+        let docs = new
+            .folders
+            .iter()
+            .find(|f| !has_threat(f) && f.counted)
+            .unwrap();
+        let d = detail(&new, &Target::Folder(docs.path.clone())).unwrap();
+        assert_eq!(d.text, "Foil has not checked these files yet.");
+        let d = detail(&m, &Target::Folder(m.folders[0].path.clone())).unwrap();
         let labels: Vec<&str> = d.actions.iter().map(|a| a.label.as_str()).collect();
         assert!(labels.contains(&"Scan only this folder"));
         assert!(labels.contains(&"Scan every file here again"));
@@ -6179,7 +6204,7 @@ mod asker_tests {
         );
         let r = &o.setup[0];
         assert_eq!(r.target, Target::Check(Kind::MapMissing));
-        assert_eq!(r.sub, "free city database · 125 MB");
+        assert_eq!(r.sub, "free city database · 60 MB");
         assert!(matches!(
             r.button,
             Some((_, Cmd::Do(Action::SetUp(SetupJob::Map))))

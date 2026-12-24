@@ -400,7 +400,7 @@ fn words(act: &Act, preview: &firewall::Preview) -> Confirm {
         }
         Act::Unblock(targets) => {
             let what = list(targets);
-            c.question = format!("Remove the block on {what}?");
+            c.question = format!("Remove the block on {}?", what.replace("Port ", "port "));
             c.confirm = "Remove block".into();
             c.consequences = vec![format!(
                 "{what} can be reached again, as before Foil blocked it."
@@ -471,7 +471,7 @@ fn software_words(job: crate::firewall::software::Job, steps: &[Step], c: &mut C
                 (Step::InstallClamav, _) => "Foil installs ClamAV, the free virus scanner, from Arch Linux's own software servers (about 30 MB to download).",
                 (Step::Signatures, Job::UpdateSignatures) => "It downloads the newest virus signatures from ClamAV's servers: usually a few MB.",
                 (Step::Signatures, _) => "It downloads the virus signatures, what the scanner recognises viruses by, from ClamAV's servers: about 170 MB, which can take several minutes.",
-                (Step::Services, _) => "It starts ClamAV's two background services: one keeps the signatures up to date by itself, the other makes scans much faster. Both start with the computer from now on.",
+                (Step::Services, _) => "It starts ClamAV's two background services: one keeps the signatures up to date by itself, the other makes scans much faster, and keeps the signatures in memory for it (about 1 GB). Both start with the computer from now on.",
                 (Step::WaitScanner, _) => "The fast scanner then takes a minute or so to load the signatures.",
                 (Step::InstallUfw, _) => "Foil installs ufw, the firewall Omarchy uses, from Arch Linux's own software servers (well under 1 MB).",
                 (Step::FirewallOn, _) => "It turns the firewall on: other computers can then only connect to what a firewall rule allows. Programs on this computer keep working.",

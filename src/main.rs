@@ -285,6 +285,7 @@ fn activity_cli(args: &[String]) -> std::process::ExitCode {
 
 /// Headless status report: used by the smoke test and handy in a terminal.
 fn self_check() -> std::process::ExitCode {
+    let mut lines = Vec::new();
     let (palette, theme_dir) = theme::load_active();
     let engine = scan::detect_engine();
     let snap = net::snapshot();
@@ -294,51 +295,55 @@ fn self_check() -> std::process::ExitCode {
     let mut verdict = beacon::verdict(&snap, report.as_ref());
     // The map is optional: offered, never counted.
     verdict.checks.extend(status::map_check(&geo::db_state()));
-    println!("verdict:  {} ({:?})", verdict.headline, verdict.level);
+    lines.push(format!(
+        "verdict:  {} ({:?})",
+        verdict.headline, verdict.level
+    ));
     for line in status::report(&verdict) {
-        println!("{line}");
+        lines.push(line);
     }
-    println!(
+    lines.push(format!(
         "theme:    {} (accent {}, {})",
         theme_dir
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| "built-in default".into()),
         palette.accent,
         if palette.dark { "dark" } else { "light" }
-    );
-    println!(
+    ));
+    lines.push(format!(
         "scanner:  {}",
         match engine {
             Some(scan::Engine::Daemon) => "ClamAV, the fast scanner",
             Some(scan::Engine::Standalone) => "ClamAV, the slower scanner",
             None => "none",
         }
-    );
-    println!(
+    ));
+    lines.push(format!(
         "network:  {} listening, {} open to the network, {} established",
         snap.listening().count(),
         snap.exposed().count(),
         snap.established().count()
-    );
+    ));
     let held: std::collections::BTreeSet<_> = snap
         .exposed()
         .map(|s| (s.local_port, s.process_label()))
         .collect();
     for (port, by) in held {
-        println!("  open:   {port} {by}");
+        lines.push(format!("  open:   {port} {by}"));
     }
     for line in live::facts() {
-        println!("{line}");
+        lines.push(line);
     }
     for line in watch::facts().into_iter().chain(integrate::facts()) {
-        println!("{line}");
+        lines.push(line);
     }
     for line in firewall::facts(&snap) {
-        println!("{line}");
+        lines.push(line);
     }
     for line in ai::describe_agents() {
-        println!("{line}");
+        lines.push(line);
     }
+    headless::say(&lines);
     if verdict.level == status::Level::Ok {
         std::process::ExitCode::SUCCESS
     } else {

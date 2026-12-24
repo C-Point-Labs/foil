@@ -21,7 +21,43 @@
 #   FOIL_REF   the branch or tag to install (default main)
 set -euo pipefail
 
-# All of it in one function, called on the last line: a download that broke
+# Install packages with pacman, or say in plain words why that did not work.
+install_missing() {
+  echo "Foil needs $* to build. Installing with pacman (asks for your password):"
+  if ! sudo -v; then
+    echo "Without your password $* cannot be installed, and Foil cannot be built without it. Nothing was changed; run the same line again when you are ready." >&2
+    return 1
+  fi
+  # A computer that was never updated has no list of available software yet.
+  if [[ ! -e /var/lib/pacman/sync/extra.db ]]; then
+    sudo pacman -Sy || return 1
+  fi
+  # No questions: this script itself comes in where pacman would read the
+  # answer from (curl … | bash), so it would take silence for a no.
+  local said
+  said=$(mktemp)
+  if sudo env LC_ALL=C pacman -S --needed --noconfirm "$@" 2>"$said"; then
+    rm -f "$said"
+    return
+  fi
+  # What the software servers offer now does not fit beside what is
+  # installed here (the same signs as in the helper, software.rs).
+  if grep -qE "returned error: 404|breaks dependency|(could not|unable to) satisfy dependenc|conflicting (dependencies|files)|exists in filesystem|are in conflict" "$said"; then
+    echo "This computer has to be updated first: what Foil needs to build no longer fits beside the software installed here. Nothing was installed." >&2
+    if command -v omarchy-update >/dev/null; then
+      echo "Run omarchy-update, restart when it asks, and then run the same line again." >&2
+    else
+      echo "Update it (sudo pacman -Syu), then run the same line again." >&2
+    fi
+  else
+    cat "$said" >&2
+    echo "$* could not be installed; pacman says why above. Run the same line again to retry." >&2
+  fi
+  rm -f "$said"
+  return 1
+}
+
+# All of it in functions, called on the last line: a download that broke
 # off half way runs nothing.
 main() {
   local repo=${FOIL_REPO:-https://github.com/C-Point-Labs/foil.git}
@@ -83,12 +119,19 @@ main() {
   fi
   if ((${#missing[@]})); then
     if command -v pacman >/dev/null; then
-      echo "Foil needs ${missing[*]} to build. Installing with pacman (asks for your password):"
-      sudo pacman -S --needed "${missing[@]}"
+      install_missing "${missing[@]}" || exit 1
     else
       echo "Foil needs ${missing[*]} to build, and this computer has no pacman to get them with. Foil is made for Omarchy (Arch Linux); elsewhere, install GTK 4.14+, libadwaita 1.5+, Rust 1.89+ and git yourself and run this again." >&2
       exit 1
     fi
+  fi
+  # A Rust of your own can be too old, or rustup without any Rust yet: say
+  # so now, not after minutes of building.
+  local rust
+  rust=$(rustc --version 2>/dev/null | cut -d' ' -f2 || true)
+  if [[ $(printf '%s\n' 1.89.0 "${rust:-0}" | sort -V | head -n1) != 1.89.0 ]]; then
+    echo "Foil needs Rust 1.89 or newer to build, and this computer has ${rust:-none that runs}. Update it (with rustup: rustup default stable && rustup update stable) and run this again." >&2
+    exit 1
   fi
 
   if [[ -d $src/.git ]]; then
