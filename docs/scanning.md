@@ -2,6 +2,8 @@
 
 The bottom sheet of the window is your files: a strip per folder of the scan list, as wide as the folder is large. A scan sweeps across it, a threat lights up where it was found, and the tray beside it is the quarantine.
 
+Click a folder for its page. Under its facts it lists what is **Running from here** (one row per program, with its processes, processor use and memory; flagged programs first, then those with the most connections) and what those programs are **Connected to**, by place. Every row opens its own page, and **Esc** goes back. Foil cannot see the program files of other users' programs, so those are not listed.
+
 A scan lists the folders first, then hands the files to ClamAV's scanner service in parallel: one stream per processor, at most as many as the service runs at once (`MaxThreads` in `clamd.conf`). The progress, the folder being scanned and a time estimate come from the scanner itself.
 
 - **Unchanged files are skipped.** A file found clean before, with the same size, modification time and inode, and scanned with the same virus signatures, is not scanned again. New signatures make every file count as changed. **Scan everything again** in the window (or **Scan every file here again** on a folder's page), or `foil --scan --full`, ignores this.

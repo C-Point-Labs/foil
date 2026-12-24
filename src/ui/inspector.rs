@@ -56,6 +56,9 @@ pub enum Cmd {
     Review,
     /// Open or close the overview's "Expected (n)" list.
     ToggleExpected,
+    /// Show every row of a page's list of linked things, or its first few:
+    /// by the list's heading.
+    ToggleLinked(String),
     /// Choose a folder to add, with the desktop's folder chooser.
     PickFolder,
     /// Add this folder to the scan list (also: undo a removal).
@@ -548,6 +551,23 @@ pub struct Told {
     pub dated: bool,
 }
 
+/// Things this one has to do with, under a heading, each opening its own
+/// page: the programs that run from a folder, the servers they talk to.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Linked {
+    pub head: String,
+    /// What the list covers, on the heading's tooltip.
+    pub tip: String,
+    /// Said instead of the list when it is empty.
+    pub none: String,
+    pub rows: Vec<Row>,
+    /// Before the page's facts: what a reader comes for.
+    pub first: bool,
+}
+
+/// How many rows of a list of linked things show before "Show all".
+const LINKED_SHOWN: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Detail {
     /// In a review: "1 of 4".
@@ -568,6 +588,8 @@ pub struct Detail {
     /// Things inside this one, each opening its own page (a place's
     /// addresses).
     pub rows: Vec<Row>,
+    /// What it has to do with, after everything else.
+    pub linked: Vec<Linked>,
     /// Where the back button and Esc go instead of the overview, and what
     /// the button says: the place of an address.
     pub parent: Option<(String, Target)>,
@@ -1490,6 +1512,223 @@ fn process_row(s: &Program) -> Row {
     }
 }
 
+/// Whether a program file is somewhere in this folder.
+fn runs_from(s: &Program, folder: &str) -> bool {
+    s.path()
+        .and_then(|p| p.strip_prefix(folder))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// How many connections to other computers a process has now.
+fn connections_of(m: &Model, pid: u32) -> usize {
+    m.places
+        .iter()
+        .flat_map(|p| &p.peers)
+        .filter(|x| x.pid == Some(pid))
+        .count()
+}
+
+/// The programs that run from a folder, the processes of one program as one
+/// row: what Foil flagged first, then what talks most, then the busiest. A
+/// row opens the process that says most: a flagged one, else the one with
+/// the most connections, else the one that started first.
+fn programs_from(m: &Model, mine: &[&Program]) -> Vec<Row> {
+    let mut groups: Vec<(&str, Vec<&Program>)> = Vec::new();
+    for s in mine {
+        match groups.iter_mut().find(|(n, _)| *n == s.name) {
+            Some(g) => g.1.push(s),
+            None => groups.push((&s.name, vec![s])),
+        }
+    }
+    let flagged = |s: &Program| (!s.expected).then_some(s.standing).flatten();
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .filter_map(|(name, all)| {
+            let first = *all.iter().max_by_key(|s| {
+                (
+                    flagged(s),
+                    connections_of(m, s.pid),
+                    std::cmp::Reverse((s.started, s.pid)),
+                )
+            })?;
+            let talks: usize = all.iter().map(|s| connections_of(m, s.pid)).sum();
+            let cpu: f32 = all.iter().map(|s| s.cpu).sum();
+            let mut row = process_row(first);
+            row.label = match all.len() {
+                1 => name.to_string(),
+                n => format!("{name} · {n} processes"),
+            };
+            let mut sub = Vec::new();
+            if flagged(first).is_some() {
+                sub.push(row.sub.clone());
+            }
+            if talks > 0 {
+                sub.push(plural(talks, "connection", "connections"));
+            }
+            sub.push(usage(&Program {
+                cpu,
+                memory_kb: all.iter().map(|s| s.memory_kb).sum(),
+                ..Default::default()
+            }));
+            row.sub = sub.join(" · ");
+            Some((flagged(first), talks, cpu, row))
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.total_cmp(&a.2))
+            .then_with(|| a.3.label.cmp(&b.3.label))
+    });
+    rows.into_iter().map(|r| r.3).collect()
+}
+
+/// The places these processes are connected to, most connections first.
+/// `name` says which of the programs talk to each.
+fn places_of(m: &Model, pids: &[u32], name: bool) -> Vec<Row> {
+    let mut rows: Vec<(usize, Row)> = m
+        .places
+        .iter()
+        .filter_map(|p| {
+            let peers: Vec<_> = p
+                .peers
+                .iter()
+                .filter(|x| x.pid.is_some_and(|pid| pids.contains(&pid)))
+                .collect();
+            if peers.is_empty() {
+                return None;
+            }
+            let n = plural(peers.len(), "connection", "connections");
+            let sub = if name {
+                let names: Vec<String> = programs_of(&peers).into_iter().map(|x| x.0).collect();
+                format!("{n} · {}", names.join(", "))
+            } else {
+                let mut to: Vec<&str> = peers.iter().map(|x| x.address.as_str()).collect();
+                to.sort_unstable();
+                to.dedup();
+                match to.as_slice() {
+                    [one] => format!("{n} · {one}"),
+                    many => format!("{n} · {} servers", many.len()),
+                }
+            };
+            Some((
+                peers.len(),
+                Row {
+                    glyph: "·",
+                    icon: Some(Glyph::Place),
+                    tone: Tone::Muted,
+                    label: p.label.clone(),
+                    sub,
+                    target: Target::Place(p.label.clone()),
+                    button: None,
+                },
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+/// What runs from a folder, and where that talks to.
+fn folder_links(m: &Model, path: &str) -> Vec<Linked> {
+    // The programs were not read yet: nothing to say about them.
+    if m.processes.time == 0 {
+        return Vec::new();
+    }
+    let mine: Vec<&Program> = m
+        .processes
+        .programs
+        .iter()
+        .filter(|s| runs_from(s, path))
+        .collect();
+    let mut out = vec![Linked {
+        head: "Running from here".into(),
+        tip: "Programs that run now and whose program file is in this folder. Foil cannot see the program files of other users' programs.".into(),
+        none: "No program Foil can see runs from this folder now.".into(),
+        rows: programs_from(m, &mine),
+        first: false,
+    }];
+    if !mine.is_empty() {
+        let pids: Vec<u32> = mine.iter().map(|s| s.pid).collect();
+        out.push(Linked {
+            head: "Connected to".into(),
+            tip: "Where the servers are that these programs are connected to now.".into(),
+            none: "None of them is connected to a server now.".into(),
+            rows: places_of(m, &pids, true),
+            first: false,
+        });
+    }
+    out
+}
+
+/// Where a program talks to, its other processes, and the scanned folder
+/// its file is in.
+fn program_links(m: &Model, s: &Program) -> Vec<Linked> {
+    let mut out = vec![
+        Linked {
+            head: "Places it talks to".into(),
+            tip: "Where the servers are that it is connected to now.".into(),
+            rows: places_of(m, &[s.pid], false),
+            first: true,
+            ..Default::default()
+        },
+        Linked {
+            head: "Its other processes".into(),
+            tip: "Running now under the same name, from the same program file.".into(),
+            rows: {
+                let mut v: Vec<(usize, &Program)> = m
+                    .processes
+                    .programs
+                    .iter()
+                    .filter(|x| x.key != s.key && x.name == s.name && x.path() == s.path())
+                    .map(|x| (connections_of(m, x.pid), x))
+                    .collect();
+                v.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+                v.into_iter()
+                    .map(|(n, x)| {
+                        let mut row = process_row(x);
+                        if n > 0 {
+                            row.sub =
+                                format!("{} · {}", plural(n, "connection", "connections"), row.sub);
+                        }
+                        row
+                    })
+                    .collect()
+            },
+            ..Default::default()
+        },
+    ];
+    if let Some(f) = m.folders.iter().find(|f| runs_from(s, &f.path)) {
+        let bad = has_threat(f);
+        out.push(Linked {
+            head: "Runs from".into(),
+            tip: "The scanned folder its program file is in.".into(),
+            rows: vec![Row {
+                glyph: if bad { "■" } else { "·" },
+                icon: (!bad).then_some(Glyph::Folder),
+                tone: if bad { Tone::Bad } else { Tone::Muted },
+                label: f.label.clone(),
+                sub: if bad {
+                    "threat found".into()
+                } else if f.counted {
+                    files_words(f.files)
+                } else {
+                    String::new()
+                },
+                target: Target::Folder(f.path.clone()),
+                button: None,
+            }],
+            ..Default::default()
+        });
+    }
+    out.retain(|l| !l.rows.is_empty());
+    out
+}
+
+fn files_words(n: u64) -> String {
+    format!("{} {}", thousands(n), if n == 1 { "file" } else { "files" })
+}
+
 /// The order of the list of running programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
@@ -1716,6 +1955,7 @@ pub fn stopped_page(m: &Model, s: &Program) -> Detail {
     };
     // About a program that keeps running.
     d.note = None;
+    d.linked.clear();
     d.facts
         .retain(|f| !matches!(f.key.as_str(), "Uses" | "Running for" | "State"));
     d.actions.retain(|a| {
@@ -1957,6 +2197,7 @@ fn program_page(m: &Model, s: &Program) -> Detail {
             None
         },
         parent: Some(("programs".into(), Target::Programs)),
+        linked: program_links(m, s),
         facts,
         told,
         actions,
@@ -2856,6 +3097,7 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
         tone: if bad { Tone::Bad } else { Tone::Muted },
         title: folder_title(f, parent),
         text,
+        linked: folder_links(m, &f.path),
         facts,
         sections,
         actions,
@@ -3504,6 +3746,8 @@ struct View {
     rows: RefCell<Vec<(Target, gtk::Widget)>>,
     /// The field over a list that filters it (the running programs).
     filter: Option<gtk::SearchEntry>,
+    /// The lists of linked things that show every row, by their heading.
+    unfolded: RefCell<Vec<String>>,
     /// Keep the end of the answer in view while the reader is at the end.
     follow: Rc<Cell<bool>>,
 }
@@ -3764,6 +4008,26 @@ impl Inspector {
         }
     }
 
+    /// Show every row of the list under `head`, or its first few again.
+    pub fn toggle_linked(&self, head: &str) {
+        if let Some(v) = self.view.borrow().as_ref() {
+            let mut u = v.unfolded.borrow_mut();
+            match u.iter().position(|x| x == head) {
+                Some(i) => {
+                    u.remove(i);
+                }
+                None => u.push(head.to_string()),
+            }
+        }
+        self.redraw();
+    }
+
+    /// What the page's row `n` opens.
+    pub fn row_target(&self, n: usize) -> Option<Target> {
+        let v = self.view.borrow();
+        v.as_ref()?.rows.borrow().get(n).map(|r| r.0.clone())
+    }
+
     /// Draw the page again though nothing it says changed: its colours did.
     pub fn redraw(&self) {
         self.shown.replace(None);
@@ -3920,6 +4184,7 @@ impl Inspector {
             answer: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             filter,
+            unfolded: RefCell::default(),
             follow: Rc::new(Cell::new(false)),
         });
         // Follow the end only while the reader is at the end; never jump.
@@ -4358,7 +4623,7 @@ impl Inspector {
         let t = r.target.clone();
         b.connect_clicked(move |_| {
             if let Some(app) = weak.upgrade() {
-                app.pick(t.clone());
+                app.follow(t.clone());
             }
         });
         super::on_menu(&b, r.target.clone());
@@ -4745,6 +5010,9 @@ impl Inspector {
             code.append(&code_row(&d.code.join("\n")).0);
             page.append(&code);
         }
+        for l in d.linked.iter().filter(|l| l.first) {
+            page.append(&self.linked_list(app, v, l, focus));
+        }
         if !d.facts.is_empty() {
             page.append(&fact_list(&d.facts));
         }
@@ -4787,8 +5055,78 @@ impl Inspector {
                 rows.append(&w);
             }
             page.append(&rows);
-            v.rows.replace(out);
+            v.rows.borrow_mut().extend(out);
         }
+        for l in d.linked.iter().filter(|l| !l.first) {
+            page.append(&self.linked_list(app, v, l, focus));
+        }
+    }
+
+    /// What a page's thing has to do with: a heading with how many, and a
+    /// row for each. A long list shows its first rows and one that shows
+    /// the rest.
+    fn linked_list(&self, app: &App, v: &View, l: &Linked, focus: Option<&Target>) -> gtk::Box {
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        b.add_css_class("foil-linked");
+        let head = label(
+            &match l.rows.len() {
+                0 | 1 => l.head.clone(),
+                n => format!("{} ({n})", l.head),
+            },
+            &["foil-muted", "foil-small"],
+        );
+        head.set_accessible_role(gtk::AccessibleRole::Heading);
+        head.set_tooltip_text(Some(&l.tip));
+        b.append(&head);
+        if l.rows.is_empty() {
+            b.append(&para(&l.none, &["foil-small"]));
+            return b;
+        }
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        rows.add_css_class("foil-rows");
+        // One row more is shown rather than a row that says so.
+        let long = l.rows.len() > LINKED_SHOWN + 1;
+        let open = v.unfolded.borrow().contains(&l.head);
+        let shown = if long && !open {
+            LINKED_SHOWN
+        } else {
+            l.rows.len()
+        };
+        for r in &l.rows[..shown] {
+            let w = self.item_row(app, r, focus);
+            v.rows.borrow_mut().push((r.target.clone(), w.clone()));
+            rows.append(&w);
+        }
+        if long {
+            let text = if open {
+                "Show fewer".to_string()
+            } else {
+                format!("Show all {}", l.rows.len())
+            };
+            let more = row_button(false);
+            let h = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            let words = label(&text, &["foil-muted"]);
+            words.set_hexpand(true);
+            h.append(&words);
+            let chevron = glyph::image(if open { Glyph::Collapse } else { Glyph::Expand });
+            chevron.add_css_class("foil-muted");
+            h.append(&chevron);
+            more.set_child(Some(&h));
+            more.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{text}: {}",
+                l.head
+            ))]);
+            let weak = app.self_weak();
+            let cmd = Cmd::ToggleLinked(l.head.clone());
+            more.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.run(cmd.clone());
+                }
+            });
+            rows.append(&more);
+        }
+        b.append(&rows);
+        b
     }
 }
 
@@ -5263,6 +5601,62 @@ mod tests {
             Cmd::Do(Action::ScanEverything(Vec::new()))
         );
         assert!(!overview(&m, Folds::default()).scanning);
+    }
+
+    #[test]
+    fn a_folder_page_leads_to_its_programs_and_their_servers() {
+        let mut m = crate::model::demo();
+        let running = |pid: u32, cpu: f32, exe: &str| Program {
+            key: format!("{pid}@1"),
+            pid,
+            name: "syncthing".into(),
+            exe: Some(exe.into()),
+            memory_kb: 2048,
+            cpu,
+            ..Default::default()
+        };
+        // Three processes of one program, the quietest of which talks, and
+        // a folder whose name only starts the same.
+        m.processes.programs = vec![
+            running(9001, 40.0, "/home/demo/.local/bin/syncthing"),
+            running(9002, 9.0, "/home/demo/.local/bin/syncthing"),
+            running(1544, 0.0, "/home/demo/.local/bin/syncthing"),
+            running(9003, 0.0, "/home/demo/.local/binary/syncthing"),
+        ];
+        let page = |m: &Model, t: Target| detail(m, &t).unwrap();
+        let folder = |p: &str| Target::Folder(p.into());
+        let d = page(&m, folder("/home/demo/.local/bin"));
+        let [programs, servers] = d.linked.as_slice() else {
+            panic!("{:?}", d.linked)
+        };
+        assert_eq!(programs.rows.len(), 1);
+        assert_eq!(programs.rows[0].label, "syncthing · 3 processes");
+        assert!(programs.rows[0].sub.contains("49% CPU · 6 MB"));
+        // The row opens the process that talks.
+        assert_eq!(programs.rows[0].target, Target::Process("1544@1".into()));
+        assert!(!servers.rows.is_empty());
+        for r in &servers.rows {
+            assert!(matches!(r.target, Target::Place(_)));
+            assert!(r.sub.ends_with("syncthing"), "{}", r.sub);
+        }
+        // From the program on to its servers, its other processes, and back
+        // to the folder.
+        let p = page(&m, programs.rows[0].target.clone());
+        let heads: Vec<&str> = p.linked.iter().map(|l| l.head.as_str()).collect();
+        assert_eq!(
+            heads,
+            ["Places it talks to", "Its other processes", "Runs from"]
+        );
+        assert_eq!(p.linked[0].rows.len(), servers.rows.len());
+        assert_eq!(p.linked[1].rows.len(), 2);
+        assert_eq!(p.linked[2].rows[0].target, folder("/home/demo/.local/bin"));
+        // Nothing runs from here: said, and no list of servers.
+        let d = page(&m, folder("/home/demo/Documents"));
+        assert_eq!(d.linked.len(), 1);
+        assert!(d.linked[0].rows.is_empty());
+        // Not read yet: nothing claimed.
+        m.processes.time = 0;
+        assert!(page(&m, folder("/home/demo/Documents")).linked.is_empty());
     }
 
     #[test]

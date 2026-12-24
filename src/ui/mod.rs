@@ -105,6 +105,9 @@ pub struct App {
     pub demo: bool,
     pub sel: RefCell<Option<Target>>,
     prev_sel: RefCell<Option<Target>>,
+    /// The pages passed on the way to this one, by rows in the side panel:
+    /// where Esc goes back to, the last first.
+    trail: RefCell<Vec<Target>>,
     fade_start: Cell<i64>,
     pub focus: RefCell<Option<Target>>,
     /// The focus ring shows after keyboard use, not after a click.
@@ -396,6 +399,44 @@ impl App {
         self.select(if same { None } else { Some(t) });
     }
 
+    /// A row in the side panel was clicked: open its page, and remember this
+    /// one to go back to.
+    pub fn follow(&self, t: Target) {
+        let t = attention::canonical(&self.model.borrow(), t);
+        let from = self.sel.borrow().clone();
+        if from.as_ref() == Some(&t) {
+            return;
+        }
+        let mut trail = self.trail.borrow().clone();
+        trail.extend(from);
+        // Round in a circle (a folder, its program, that folder): back to
+        // where it was, not ever deeper.
+        if let Some(i) = trail.iter().position(|x| *x == t) {
+            trail.truncate(i);
+        }
+        self.picked_at.set(now_us());
+        self.in_panel.set(false);
+        self.focus.replace(Some(t.clone()));
+        self.focus_visible.set(false);
+        if self.reviewing_other(&t) {
+            self.triage.replace(None);
+        }
+        self.select_from(Some(t), trail);
+    }
+
+    /// The page to go back to, with its name for the back button: the last
+    /// on the trail that is still there.
+    fn came_from(&self, m: &Model) -> Option<(String, Target)> {
+        self.trail.borrow().iter().rev().find_map(|t| {
+            let d = inspector::detail(m, t)?;
+            let name = match t {
+                Target::Programs => "programs".into(),
+                _ => d.title,
+            };
+            Some((name, t.clone()))
+        })
+    }
+
     /// A review is on and `t` is not the item it shows.
     fn reviewing_other(&self, t: &Target) -> bool {
         self.triage
@@ -405,6 +446,17 @@ impl App {
     }
 
     pub fn select(&self, t: Option<Target>) {
+        // The same thing again keeps its way back.
+        let trail = if *self.sel.borrow() == t {
+            self.trail.borrow().clone()
+        } else {
+            Vec::new()
+        };
+        self.select_from(t, trail);
+    }
+
+    fn select_from(&self, t: Option<Target>, trail: Vec<Target>) {
+        self.trail.replace(trail);
         // Looking at something else leaves a question that was not answered.
         if self.asked.borrow().as_ref().is_some_and(|p| !p.busy) {
             self.asked.replace(None);
@@ -1588,6 +1640,9 @@ impl App {
                         }
                     }
                 }
+                if let Some(from) = self.came_from(&m) {
+                    d.parent = Some(from);
+                }
                 Page::Detail(d)
             }
             None => match (
@@ -1596,7 +1651,11 @@ impl App {
                 self.search.borrow().as_deref(),
             ) {
                 (Some(Target::Process(key)), Some(s), _) if s.key == *key => {
-                    Page::Detail(inspector::stopped_page(&m, s))
+                    let mut d = inspector::stopped_page(&m, s);
+                    if let Some(from) = self.came_from(&m) {
+                        d.parent = Some(from);
+                    }
+                    Page::Detail(d)
                 }
                 (_, _, Some(q)) => Page::Detail(inspector::search_page(&m, q)),
                 _ => Page::Overview(self.overview(&m)),
@@ -1792,6 +1851,12 @@ impl App {
             Cmd::Back => self.back(),
             Cmd::Review => self.start_review(),
             Cmd::ToggleExpected => self.toggle_expected_list(),
+            Cmd::ToggleLinked(head) => {
+                if let Some(w) = self.w.borrow().as_ref() {
+                    w.inspector.toggle_linked(&head);
+                }
+                self.render();
+            }
             Cmd::ToggleFolders => {
                 self.folders_open.set(!self.folders_open.get());
                 self.render();
@@ -2333,13 +2398,17 @@ impl App {
             self.close_search();
             return;
         }
-        // An address goes back to its place.
+        // Back to the page this one was opened from; an address otherwise
+        // to its place.
         let parent = match self.page() {
             Page::Detail(d) if self.triage.borrow().is_none() => d.parent.map(|p| p.1),
             _ => None,
         };
         if let Some(p) = parent {
-            self.select(Some(p));
+            let mut trail = self.trail.borrow().clone();
+            let at = trail.iter().rposition(|t| *t == p).unwrap_or(0);
+            trail.truncate(at);
+            self.select_from(Some(p), trail);
             return;
         }
         if self.triage.replace(None).is_none() {
@@ -3236,6 +3305,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         sel: RefCell::new(None),
         last_seen: RefCell::new(None),
         prev_sel: RefCell::new(None),
+        trail: RefCell::default(),
         fade_start: Cell::new(0),
         focus: RefCell::new(None),
         focus_visible: Cell::new(false),
@@ -3791,7 +3861,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
 /// `sig`, `quarantine:<n>`, `quarantine-fold`, `quarantine-file:<path>`, `focus:<same forms>`,
-/// `shot:<png path>` (the whole page),
+/// `row:<n>` (a click on the side panel's row n), `linked:<heading>` (its "Show all"), `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
 /// `right`, `esc`, `?`, `tab`, `enter`.
@@ -4045,6 +4115,14 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     w.inspector.set_filter(&s[7..]);
                 }
             }
+            s if s.starts_with("row:") => {
+                let t = (app.w.borrow().as_ref())
+                    .and_then(|w| w.inspector.row_target(s[4..].parse().ok()?));
+                if let Some(t) = t {
+                    app.follow(t);
+                }
+            }
+            s if s.starts_with("linked:") => app.run(Cmd::ToggleLinked(s[7..].into())),
             "sidepos" => {
                 if let Some(w) = app.w.borrow().as_ref() {
                     eprintln!("sidepos {}", w.inspector.scroll_pos());

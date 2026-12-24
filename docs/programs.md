@@ -21,6 +21,8 @@ The middle sheet of the window is every running program: a block per program, a 
 
 A strong sign makes a program **suspicious** (action needed); two notable signs make it **doubtful** (worth a look); one notable sign is shown on the **Running programs** page but never counts. A program that sees other folders than Foil (a container, a Flatpak) is not judged by its paths. `/etc/ld.so.preload`, which forces libraries into every program on the computer, counts as action needed whenever it names one.
 
+A program's page lists **Places it talks to**, **Its other processes** and the scanned folder it **Runs from**, each a click away. The page of a [scanned folder](scanning.md) leads the other way: the programs that run from it, and the servers those are connected to. **Esc** goes back the way you came.
+
 Of other users' programs (system services, usually root) Foil sees only the name and the command line, so only the signs in those apply; the page says how many that are. A rootkit in the kernel hides programs from `/proc` itself, and Foil does not see those.
 
 A program's page lists what Foil saw (its program file, command line, user, use, parents, the programs it started, its systemd service, open ports and connections, and what Foil did with its file when that was quarantined) and each sign in plain words, with:

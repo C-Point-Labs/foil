@@ -31,7 +31,9 @@
 # process-page (a suspicious program: the overview, the Running programs page, its
 # own page; pause: the page that asks before pausing it; paused: after;
 # uninstall: the page that asks before a package is removed;
-# not in the default set), and the background watch not
+# not in the default set), folder / folder-program (a folder's page with its
+# programs and their servers, and a program opened from it; not in the
+# default set), and the background watch not
 # running: watch-stopped (switched on), watch-off (switched off; neither is
 # in the default set).
 # At one
@@ -148,6 +150,10 @@ steps_for() {
     scan)
       if [[ $live == 1 ]]; then echo "$settle;space;wait:1800;window:$png;space;wait:500;quit"
       else echo "$settle;window:$png;quit"; fi ;;
+    # A folder's page with what runs from it and where that talks to, and
+    # the page of a program opened from there.
+    folder) echo "$settle;folder:/home/demo/.local/bin;wait:900;window:$png;quit" ;;
+    folder-program) echo "$settle;folder:/home/demo/.local/bin;wait:500;row:0;wait:900;window:$png;quit" ;;
     # A folder picked during that scan: its own progress.
     scan-folder) echo "$settle;folder:/home/demo/Documents;wait:900;window:$png;quit" ;;
     settings) echo "$settle;prefs;wait:600;window:$png;quit" ;;
