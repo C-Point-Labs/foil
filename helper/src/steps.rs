@@ -7,13 +7,17 @@
 
 use crate::software::{self, Facts, Step};
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What is kept of a program's output.
 const KEEP: usize = 64 * 1024;
+
+/// How long a program that ran out of time gets to end properly.
+const GRACE: Duration = Duration::from_secs(60);
 
 /// The facts on this computer.
 pub fn facts() -> Facts {
@@ -66,11 +70,58 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
+/// Stop `child` and what it started: asked first, the way Ctrl+C does, and
+/// ended for good only when it is still there after `grace`. pacman takes
+/// its lock away (`db.lck`) and finishes the package it is at only for this
+/// signal; at SIGTERM it leaves the lock, and then nothing can be installed
+/// until someone deletes it.
+fn stop(child: &mut Child, grace: Duration) {
+    signal_group(child, SIGINT);
+    let until = Instant::now() + grace;
+    while Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    signal_group(child, SIGKILL);
+    let _ = child.wait();
+}
+
+const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
+
+unsafe extern "C" {
+    /// kill(2), from the C library Rust's own is linked to.
+    safe fn kill(pid: i32, signal: i32) -> i32;
+}
+
+/// Send `signal` to the group `child` leads. Only while it was not waited
+/// for yet: until then its number cannot be another program's.
+fn signal_group(child: &Child, signal: i32) {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 1
+    {
+        kill(-pid, signal);
+    }
+}
+
 /// Run `program`, keep the end of what it prints, stop it at `limit`.
 /// (succeeded, output, ran out of time)
 fn bounded(program: &str, words: &[&str], limit: Duration) -> Result<(bool, String, bool), String> {
+    bounded_with(program, words, limit, GRACE)
+}
+
+fn bounded_with(
+    program: &str,
+    words: &[&str],
+    limit: Duration,
+    grace: Duration,
+) -> Result<(bool, String, bool), String> {
     let mut child = quiet(program)
         .args(words)
+        // A group of its own, so what it started is stopped with it.
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -104,8 +155,7 @@ fn bounded(program: &str, words: &[&str], limit: Duration) -> Result<(bool, Stri
             Ok(Some(status)) => break (status.success(), false),
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, grace);
                 break (false, true);
             }
             Err(e) => return Err(format!("Lost track of {program}: {e}.")),
@@ -171,5 +221,32 @@ mod tests {
         vars.sort();
         assert_eq!(vars, ["LC_ALL=C", "PATH=/usr/bin:/usr/sbin"]);
         assert!(bounded("/nonexistent/program", &[], Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn a_program_out_of_time_may_clean_up_before_it_is_ended() {
+        let sh = |script: &str, grace: u64| {
+            let began = Instant::now();
+            let (ok, out, late) = bounded_with(
+                "/usr/bin/bash",
+                &["-c", script],
+                Duration::from_millis(500),
+                Duration::from_millis(grace),
+            )
+            .unwrap();
+            assert!(!ok && late);
+            (out, began.elapsed())
+        };
+        // As pacman does: at SIGINT it takes its lock away and ends.
+        let (out, took) = sh(
+            "trap 'echo lock gone; exit 1' INT; echo ready; while :; do sleep 0.1; done",
+            20_000,
+        );
+        assert_eq!(out, "ready\nlock gone\n");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // One that does not listen is ended all the same, with what it
+        // started, which would hold the output open.
+        let (_, took) = sh("trap '' INT; sleep 30 & while :; do sleep 0.1; done", 500);
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 }
