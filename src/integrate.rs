@@ -232,7 +232,7 @@ pub fn keep_up() -> Vec<&'static str> {
     let Some(mut noted) = noted_menus(&path) else {
         return Vec::new();
     };
-    let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file()) else {
+    let Some(exe) = crate::desk::own_program() else {
         return Vec::new();
     };
     let mut added = Vec::new();
@@ -441,7 +441,7 @@ pub fn cli(args: &[String]) -> ExitCode {
     if has("remove") {
         return remove();
     }
-    let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file()) else {
+    let Some(exe) = crate::desk::own_program() else {
         crate::err!("foil: could not find its own program to point the desktop at");
         return ExitCode::from(2);
     };

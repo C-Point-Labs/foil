@@ -283,9 +283,7 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 /// Start the watch and keep it starting with every login. Safe to call
 /// again: a watch already running is started afresh, so it runs this Foil.
 pub fn enable() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .ok()
-        .filter(|p| p.is_file())
+    let exe = crate::desk::own_program()
         .ok_or("Foil could not find its own program to start the watch with.")?;
     let dir = unit_dir();
     let path = dir.join(UNIT);

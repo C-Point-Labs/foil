@@ -387,10 +387,7 @@ fn reason(errors: &[String], lines: &[String]) -> String {
 /// Update Foil, blocking (call it off the main thread). `step` is told what
 /// is being done as each part starts.
 pub fn run(step: &dyn Fn(&'static str)) -> Result<Outcome, String> {
-    let exe = std::env::current_exe()
-        .ok()
-        .filter(|p| p.is_file())
-        .ok_or("Foil could not find its own program file.")?;
+    let exe = crate::desk::own_program().ok_or("Foil could not find its own program file.")?;
     step("Looking for a newer Foil");
     // In a session of its own, so nothing in it can ask for a password on
     // the terminal Foil may have been started from, where nobody would

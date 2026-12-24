@@ -146,10 +146,7 @@ impl Own {
 
     /// Open the user's terminal with this Foil removing itself.
     pub fn open(self) -> Result<(), String> {
-        let foil = std::env::current_exe()
-            .ok()
-            .filter(|p| p.is_file())
-            .ok_or("Foil could not find its own program file.")?;
+        let foil = crate::desk::own_program().ok_or("Foil could not find its own program file.")?;
         let terminal = crate::scan::which("xdg-terminal-exec").ok_or_else(|| {
             format!(
                 "No terminal could be found. Run {} in a terminal yourself.",

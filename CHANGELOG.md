@@ -13,6 +13,7 @@ What is new in Foil, for the people who use it. The newest version is at the top
 ### Updating
 
 - A Foil whose source came from a fork or a copy of your own takes its updates from there, and no longer stops at a release the copy does not have.
+- After an install or an update while the window was open, updating from the window, removing Foil and switching the background watch on stopped with "Foil could not find its own program file" until the window was opened again. They now work at once.
 
 ## 0.1.0 (2026-12-24)
 

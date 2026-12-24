@@ -336,11 +336,29 @@ pub fn open_window(page: &str) -> bool {
     start_apart(&show_args(page))
 }
 
+/// Foil's own program file. An install or an update puts a new file in its
+/// place while this Foil runs, and the system then names the running one
+/// "…/foil (deleted)": the new file at that path is the Foil to start, to
+/// update and to point the desktop at.
+pub fn own_program() -> Option<std::path::PathBuf> {
+    program_at(std::env::current_exe().ok()?)
+}
+
+fn program_at(exe: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    if exe.is_file() {
+        return Some(exe);
+    }
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let name = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)")?;
+    let now = std::path::PathBuf::from(std::ffi::OsString::from_vec(name.to_vec()));
+    now.is_file().then_some(now)
+}
+
 /// Start this Foil with `args` as a program of the session of its own, and
 /// return at once.
 pub fn start_apart(args: &[String]) -> bool {
     use std::process::{Command, Stdio};
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = own_program() else {
         return false;
     };
     let quiet = |c: &mut Command| {
@@ -403,5 +421,21 @@ mod tests {
             show_args("folder:/home/u/My Games"),
             ["--show", "folder:/home/u/My Games", "--here"]
         );
+    }
+
+    #[test]
+    fn the_program_is_found_again_after_a_new_one_took_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let foil = dir.path().join("foil");
+        std::fs::write(&foil, "new").unwrap();
+        // Running from the file itself.
+        assert_eq!(program_at(foil.clone()), Some(foil.clone()));
+        // Replaced while running: the system adds " (deleted)" to the name.
+        let gone = dir.path().join("foil (deleted)");
+        assert_eq!(program_at(gone), Some(foil.clone()));
+        // Really gone: nothing to start.
+        std::fs::remove_file(&foil).unwrap();
+        assert_eq!(program_at(dir.path().join("foil (deleted)")), None);
+        assert_eq!(program_at(foil), None);
     }
 }
