@@ -33,7 +33,7 @@ Overrides for testing:
 
 | File | Does |
 |---|---|
-| `src/main.rs` | Command line: the window, `--show`, `--status`, `--activity`, `--self-check`, `--scan`, `--menu`, `--watch`, `--integrate`, `--geoip`, `--firewall`, `--block`, `--unblock` |
+| `src/main.rs` | Command line: the window, `--show`, `--status`, `--activity`, `--self-check`, `--scan`, `--scan-list`, `--menu`, `--folio` (for Folio's plugin), `--watch`, `--integrate`, `--geoip`, `--processes`, `--firewall`, `--block`, `--unblock`, `--update`, `--uninstall`, `--version`, `--help`; for testing an update without the window, `--update-check` and `--update-steps` |
 | `src/model.rs` | The view model: the contract between data and interface |
 | `src/live.rs` | Builds the model from the machine; carries out actions |
 | `src/scan.rs` | ClamAV detection, parallel scanning, progress, last result |
@@ -62,6 +62,7 @@ Overrides for testing:
 | `src/settings.rs` | Settings, from `settings.json` |
 | `src/status.rs` | The checks behind the verdict, each with its fix; the one-line verdict, and `--self-check` |
 | `src/setup.rs` | Setting up from the window in the background: the city database, the helper's software requests, and how far each got |
+| `src/update.rs` | Updating from the window: asking GitHub for the newest, `foil --update` in the background step by step, opening the new Foil |
 | `src/ai.rs` | The agents: API calls, credential lookup, terminal hand-over |
 | `src/theme.rs` | Omarchy `colors.toml` → libadwaita stylesheet |
 | `src/icons.rs` | Foil's icon, installed for the desktop |

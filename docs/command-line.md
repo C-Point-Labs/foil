@@ -6,11 +6,11 @@ Everything the window knows, from a terminal:
 foil --self-check        # what Foil sees, no window; exit 1 if not fully protected
 foil --status [--json]   # one line on whether this computer is protected; exit 1 if not
 foil --activity [N]      # what Foil did, newest first (the last 20, or N)
-foil --show [PAGE]       # open Foil, or bring it forward, on a page: activity, coverage, folder:PATH, check:NAME
-foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; exit 1 if infected
+foil --show [PAGE]       # open Foil, or bring it forward, on a page: activity, coverage, folder:PATH, port:KEY (as port:tcp/5432/postgres), check:NAME
+foil --scan [--full] [PATH...]  # scan and save the result for the window; exit 1 if infected
                          # unchanged files found clean before are skipped; --full checks them again
 foil --scan-list         # scan the folders in Foil's list in the background; the answer is a notification
-foil --menu PATH...      # scan as the file manager's "Scan With Foil" does: the answer is a notification
+foil --menu PATH...      # scan as the file manager's "Scan With Foil" does: the answer is a notification; exit 1 if infected
 foil --watch on|off|status      # the background watch
 foil --watch pause|resume        # pause its checks until you resume them; what came in meanwhile is checked then
 foil --integrate [remove] [--no-menu] [--no-bar] [--no-watch]   # Foil's place in the desktop
@@ -22,6 +22,7 @@ foil --unblock ADDRESS|PORT/PROTO... | --all  # remove blocks Foil added
 foil --update [--force]  # get the newest Foil from GitHub, build and install it; nothing is built when this one is the newest
 foil --uninstall [--purge | --keep-data]   # remove Foil, its place in the desktop and its helper; asks about what Foil kept
 foil --version           # which Foil this is: the date of its build, and its commit
+foil -h, --help          # every option
 ```
 
 ---

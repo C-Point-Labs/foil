@@ -8,7 +8,7 @@ Foil needs GTK 4.14+ and libadwaita 1.5+ (both in Omarchy / Arch) and Rust 1.89+
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash
 ```
 
-[`bin/get`](../bin/get) installs what building needs and is missing (git, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it only ever moves the source forward, and stops when that folder holds changes of your own.
+[`bin/get`](../bin/get) installs what building needs and is missing (git, gcc, pkgconf, gtk4, libadwaita, and rust only when there is no `cargo` yet, so a toolchain of your own is left alone), puts Foil's source in `~/.local/src/foil` and runs `bin/install` there. Run it again to update: it only ever moves the source forward, and stops when that folder holds changes of your own.
 
 What follows `bash -s --` goes to `bin/install`:
 
@@ -20,11 +20,27 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | bash -s -- --uninstall
 ```
 
-`FOIL_SRC` puts the source somewhere else, and `FOIL_REF` installs another branch or a tag.
+| Option | Does |
+|---|---|
+| `--no-helper` | Leaves out Foil's helper, so installing does not ask your password for it. Foil sets it up from its window the first time it needs it. |
+| `--no-map`, `--geoip` | Leaves out the city database, or downloads it afresh. |
+| `--no-menu`, `--no-bar`, `--no-watch` | Leaves out the file manager's menu entry, the mark in the bar, or the background watch. |
+| `--force` | Builds again, also when the Foil you have is the newest. |
+| `--uninstall` | Removes Foil (see [Removing](#removing)). |
+
+An update installs again, and these choices are not remembered: give them again, as in `foil --update --no-map`. An update from the window takes no options.
+
+Three variables, set before `bash` in that line, change where the source comes from and goes:
+
+| Variable | Does |
+|---|---|
+| `FOIL_REPO` | The git repository to get Foil from, a fork of your own for instance (default `https://github.com/C-Point-Labs/foil.git`). Counts when the source folder is not there yet. |
+| `FOIL_REF` | The branch or tag to install (default `main`). |
+| `FOIL_SRC` | The folder the source goes in (default `~/.local/src/foil`). |
 
 ## Updating
 
-From the window: the gear, then **Check for updates** at the foot of the panel. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when the firewall helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
+From the window: the gear, then **Check for updates** at the foot of the panel. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when Foil's helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
 
 ```sh
 foil --update
@@ -47,7 +63,7 @@ foil --uninstall
 
 This too needs nothing but Foil itself: no source folder, no download. In this order:
 
-1. The firewall helper, with every block Foil added. This is the one step that asks for your password. When it is declined or fails, nothing else is removed, so Foil is still there to try again with.
+1. Foil's helper, with every block Foil added. This is the one step that asks for your password. When it is declined or fails, nothing else is removed, so Foil is still there to try again with.
 2. Foil's place in the desktop: the file manager's menu entry, the mark in the bar, the background watch.
 3. Foil itself, its launcher entry, icon and status file.
 4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
@@ -58,24 +74,24 @@ It ends with **Foil is removed.**, or says what is still there. When Foil itself
 ## By hand
 
 ```sh
-sudo pacman -S --needed git gtk4 libadwaita rust
+sudo pacman -S --needed git gcc pkgconf gtk4 libadwaita rust
 ```
 
 ```sh
 git clone https://github.com/C-Point-Labs/foil.git && cd foil && bin/install
 ```
 
-`bin/install` builds and installs to `~/.local`, and asks for your password once, for the firewall helper.
+`bin/install` builds and installs to `~/.local`, and asks for your password once, for Foil's helper.
 
 ## What installing does
 
-This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry, the icon and Foil's place in the desktop. `bin/install --uninstall` removes Foil, its launcher entry, icon, its place in the desktop and its firewall helper (with every block Foil added), and the status file, so nothing goes on saying "protected" with no Foil to check. Then it asks about each thing Foil kept: your settings, the history and last scan, the quarantine and the city database.
+This puts `foil` in `~/.local/bin` and adds Foil, with its icon, to the app launcher (Super+Space on Omarchy). Run it again to update. `bin/install --no-build` refreshes only the launcher entry, the icon and Foil's place in the desktop. `bin/install --uninstall` removes Foil, its launcher entry, icon, its place in the desktop and its helper (with every block Foil added), and the status file, so nothing goes on saying "protected" with no Foil to check. Then it asks about each thing Foil kept: your settings, the history and last scan, the quarantine and the city database.
 
 Installing also puts Foil where you will meet it, without a password and all inside your home folder (see [Foil in the desktop](desktop.md)): **Scan With Foil** in the file manager, the mark in Omarchy's bar, and the background watch. `--no-menu`, `--no-bar` and `--no-watch` leave one out; `foil --integrate` does the same by itself, and `foil --integrate remove` takes all three away.
 
 The one thing installing asks your password for is Foil's helper, the small program that changes the firewall and sets up the software Foil stands on (see [Security model](security.md)). Decline it and nothing is broken: Foil sets the helper up from its window the first time it needs it. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 
-To see where connections go on the map, Foil needs the free city database (about 125 MB, checksum verified, refreshed monthly). Installing downloads it when it is not there yet; `--no-map` leaves it out. Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
+To see where connections go on the map, Foil needs the free city database (about 125 MB; DB-IP publishes a new one every month). Foil downloads it over https and compares it with the SHA-1 checksum on DB-IP's download page. When that page cannot be read, Foil gets the file from DB-IP's usual address and only checks that it is a city database it can read. A file that fails its check is thrown away. Installing downloads it when it is not there yet; `--no-map` leaves it out. Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
 
 ```sh
 bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/foil/
