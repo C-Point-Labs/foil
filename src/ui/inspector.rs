@@ -475,6 +475,8 @@ pub struct Said {
 pub struct Told {
     pub head: String,
     pub items: Vec<Said>,
+    /// A day of the record: each item's head is its time.
+    pub dated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -501,6 +503,17 @@ pub struct Detail {
     /// the button says: the place of an address.
     pub parent: Option<(String, Target)>,
     pub actions: Vec<Act>,
+}
+
+/// What stands before a row's words beyond its glyph.
+pub enum Art {
+    Plain,
+    /// The glyph in this colour: a folder's, a place's busiest program's.
+    Colour(crate::theme::Rgb),
+    App(gtk::gio::Icon),
+    /// A running program without an app of its own: the sign for a program,
+    /// as wide as an app's icon, so the names stand in one line.
+    Program,
 }
 
 impl Detail {
@@ -1265,6 +1278,7 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
         }
         if !p.preload_all.is_empty() {
             told.push(Told {
+                dated: false,
                 head: "Forced into every program".into(),
                 items: vec![Said {
                     tone: Tone::Bad,
@@ -1280,6 +1294,7 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
         match fix_job(m, kind).map(|j| m.setup.task(j)) {
             Some(Task::Running { doing, .. }) => facts.push(fact("Now", doing)),
             Some(Task::Failed(why)) => told.push(Told {
+                dated: false,
                 head: "The last try did not work".into(),
                 items: vec![Said {
                     text: why,
@@ -1550,6 +1565,7 @@ fn program_page(m: &Model, s: &Program) -> Detail {
     };
     let told = if s.signs.len() > 1 {
         vec![Told {
+            dated: false,
             head: "What Foil found".into(),
             items: s
                 .signs
@@ -2930,37 +2946,112 @@ fn long_value(value: &str) -> bool {
     value.contains('\n') || value.chars().count() > 30
 }
 
-/// Sentences under one heading, each with its quiet line above and its
-/// smaller lines under it. All of it can be selected and copied.
+thread_local! {
+    /// The things said whose details are open, so a page that refreshes
+    /// (a "2 min ago" moving on) keeps them open.
+    static OPEN: RefCell<std::collections::HashSet<String>> = RefCell::default();
+}
+
+/// Things said under one heading, as a list to glance down: a caption, then
+/// a line per thing. What a thing leaves for whoever wants it (the small
+/// print) stays folded under it until its line is clicked.
 fn told_group(group: &Told) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
     b.add_css_class("foil-told");
-    let h = para(&group.head, &["foil-strong", "foil-small"]);
+    let h = label(&group.head, &["foil-sec-cap"]);
     h.set_accessible_role(gtk::AccessibleRole::Heading);
     b.append(&h);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list.add_css_class("foil-rows");
     for s in &group.items {
-        let one = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        // On a dated list the time is the line's first column; elsewhere
+        // the thing's name stands over its sentence.
+        let words = gtk::Box::new(
+            if group.dated {
+                gtk::Orientation::Horizontal
+            } else {
+                gtk::Orientation::Vertical
+            },
+            if group.dated { 12 } else { 1 },
+        );
+        words.set_hexpand(true);
         if !s.head.is_empty() {
-            let head = para(&s.head, &["foil-small", "foil-tnum"]);
+            let head = label(&s.head, &["foil-tnum"]);
+            head.set_valign(gtk::Align::Start);
+            if group.dated {
+                head.add_css_class("foil-small");
+                head.set_margin_top(2);
+            }
             match s.tone {
                 Tone::Warn | Tone::Bad => {
                     head.add_css_class("foil-mark");
                     head.add_css_class(s.tone.class());
                 }
-                Tone::Plain | Tone::Muted => head.add_css_class("foil-muted"),
+                Tone::Plain | Tone::Muted if group.dated => head.add_css_class("foil-muted"),
+                Tone::Plain | Tone::Muted => head.add_css_class("foil-strong"),
             }
-            one.append(&head);
+            words.append(&head);
         }
-        let text = para(&s.text, &[]);
-        selectable(&text);
-        one.append(&text);
+        let text = para(&s.text, if group.dated { &[] } else { &["foil-said"] });
+        words.append(&text);
+        if s.sub.is_empty() {
+            selectable(&text);
+            words.add_css_class("foil-said-row");
+            list.append(&words);
+            continue;
+        }
+        let key = format!("{}\u{1}{}\u{1}{}", group.head, s.head, s.text);
+        let open = OPEN.with_borrow(|o| o.contains(&key));
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        line.append(&words);
+        let arrow = glyph::image(if open { Glyph::Collapse } else { Glyph::Expand });
+        arrow.add_css_class("foil-muted");
+        arrow.set_valign(gtk::Align::Start);
+        arrow.set_margin_top(3);
+        line.append(&arrow);
+        let btn = row_button(false);
+        btn.add_css_class("foil-said-row");
+        btn.set_child(Some(&line));
+        btn.set_tooltip_text(Some(if open {
+            "Hide the details"
+        } else {
+            "Show the details"
+        }));
+        let more = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        more.add_css_class("foil-said-more");
+        if group.dated {
+            more.add_css_class("dated");
+        }
         for line in &s.sub {
             let l = para(line, &["foil-muted", "foil-small"]);
             selectable(&l);
-            one.append(&l);
+            more.append(&l);
         }
-        b.append(&one);
+        more.set_visible(open);
+        {
+            let (more, arrow) = (more.clone(), arrow.clone());
+            btn.connect_clicked(move |btn| {
+                let open = !more.is_visible();
+                more.set_visible(open);
+                glyph::set(&arrow, if open { Glyph::Collapse } else { Glyph::Expand });
+                btn.set_tooltip_text(Some(if open {
+                    "Hide the details"
+                } else {
+                    "Show the details"
+                }));
+                OPEN.with_borrow_mut(|o| {
+                    if open {
+                        o.insert(key.clone());
+                    } else {
+                        o.remove(&key);
+                    }
+                });
+            });
+        }
+        list.append(&btn);
+        list.append(&more);
     }
+    b.append(&list);
     b
 }
 
@@ -2982,6 +3073,8 @@ pub struct Inspector {
     page: Cell<u32>,
     view: RefCell<Option<Rc<View>>>,
     shown: RefCell<Option<Shown>>,
+    /// The page in view is to be drawn again whatever it says (`redraw`).
+    stale: Cell<bool>,
     /// The answer text waiting for its relayout slot.
     pending: Pending,
     last_text: Rc<Cell<i64>>,
@@ -3221,6 +3314,7 @@ impl Inspector {
             page: Cell::new(0),
             view: RefCell::new(None),
             shown: RefCell::new(None),
+            stale: Cell::new(false),
             pending: Rc::new(RefCell::new(None)),
             last_text: Rc::new(Cell::new(0)),
             flow: Cell::new(false),
@@ -3250,6 +3344,12 @@ impl Inspector {
         self.root.set_vexpand(false);
         self.stack.set_vexpand(false);
         self.stack.set_vhomogeneous(false);
+    }
+
+    /// Draw the page again though nothing it says changed: its colours did.
+    pub fn redraw(&self) {
+        self.shown.replace(None);
+        self.stale.set(true);
     }
 
     /// Fix the width: the app picks one per size class.
@@ -3282,7 +3382,7 @@ impl Inspector {
         let current = self.view.borrow().clone().filter(|v| v.id == id);
         let view = match current {
             Some(v) => {
-                if *v.page.borrow() != page {
+                if *v.page.borrow() != page || self.stale.replace(false) {
                     // The same thing with new facts: refresh in place, keep
                     // where the reader is.
                     let adj = v.scroll.vadjustment();
@@ -3744,14 +3844,31 @@ impl Inspector {
             b.add_css_class("focused");
         }
         let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let g: gtk::Widget = match r.icon {
-            Some(i) => {
-                let a = glyph::image(i);
-                a.add_css_class("foil-muted");
-                a.set_margin_top(1);
+        let g: gtk::Widget = match (r.icon, app.art(r)) {
+            // A running program with an app behind it: that app's icon.
+            (_, Art::App(icon)) => {
+                let a = gtk::Image::from_gicon(&icon);
+                a.set_pixel_size(18);
                 a.upcast()
             }
-            None => label(r.glyph, &["foil-mark", r.tone.class()]).upcast(),
+            (_, Art::Program) => {
+                let a = glyph::image(Glyph::Program);
+                a.add_css_class("foil-muted");
+                a.set_opacity(0.6);
+                a.set_size_request(18, 18);
+                a.upcast()
+            }
+            (Some(i), art) => {
+                let a = glyph::image(i);
+                a.set_margin_top(1);
+                match art {
+                    // In the colour it has on the stage.
+                    Art::Colour(c) => glyph::tint(&a, (c.0, c.1, c.2)),
+                    _ => a.add_css_class("foil-muted"),
+                }
+                a.upcast()
+            }
+            (None, _) => label(r.glyph, &["foil-mark", r.tone.class()]).upcast(),
         };
         g.set_valign(gtk::Align::Start);
         h.append(&g);

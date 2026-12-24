@@ -735,6 +735,14 @@ button.foil-b.foil-square { min-width: 28px; padding: 0; }
 button.foil-icon { min-height: 22px; min-width: 22px; padding: 2px; color: @foil_muted; }
 button.foil-icon:hover { color: @foil_strong; background: none; }
 .foil-rows { border-top: 1px solid @foil_hair; }
+/* A page to read: a caption, then a line per thing, its small print folded. */
+.foil-told > .foil-sec-cap { margin-bottom: 6px; }
+.foil-told .foil-said { color: @foil_fg; }
+.foil-told box.foil-said-row { padding: 8px; border-bottom: 1px solid @foil_hair; }
+.foil-told button.foil-said-row { padding: 8px; min-height: 0; }
+.foil-told button.foil-said-row:hover { background-color: @foil_hover; }
+.foil-said-more { padding: 8px 8px 10px 20px; border-bottom: 1px solid @foil_hair; background-color: alpha(@foil_fg, 0.03); }
+.foil-said-more.dated { padding-left: 62px; }
 button.foil-row {
   min-height: 36px; padding: 0 8px; border-radius: 0; background: none; box-shadow: none;
   border-bottom: 1px solid @foil_hair; font-weight: 400; color: @foil_fg;

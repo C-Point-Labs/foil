@@ -124,3 +124,86 @@ mod tests {
         assert!(text.contains("<svg"));
     }
 }
+
+thread_local! {
+    /// The icon of each installed app, by the names its program may run
+    /// under: read once, from the desktop entries on this computer.
+    static APPS: RefCell<Option<std::collections::HashMap<String, gio::Icon>>> =
+        const { RefCell::new(None) };
+}
+
+/// The names a desktop entry's program may show up under among the
+/// running programs: its program file, its window class, its own name.
+fn names_of(app: &gio::AppInfo) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut add = |s: &str| {
+        let s = s.rsplit('/').next().unwrap_or(s).trim().to_lowercase();
+        if !s.is_empty() && !names.contains(&s) {
+            names.push(s);
+        }
+    };
+    // The first word of its command line that is not a setting (`env A=b`
+    // before the program). Not `executable()`: an entry without one makes
+    // that call fail.
+    if let Some(line) = app.commandline() {
+        let line = line.to_string_lossy().into_owned();
+        if let Some(program) = line
+            .split_whitespace()
+            .find(|w| *w != "env" && !w.contains('=') && !w.starts_with('-'))
+        {
+            add(program);
+        }
+    }
+    if let Some(d) = app.downcast_ref::<gio::DesktopAppInfo>() {
+        if let Some(c) = d.startup_wm_class() {
+            add(&c);
+        }
+        if let Some(id) = d.id() {
+            let id = id.trim_end_matches(".desktop");
+            add(id);
+            add(id.rsplit('.').next().unwrap_or(id));
+        }
+    }
+    names
+}
+
+/// The icon of the app a running program belongs to, when this computer
+/// has one for it: by its program file's name, then by the name it runs
+/// under. Nothing is fetched; the icons are the ones the launcher shows.
+pub fn of_program(name: &str, exe: Option<&str>) -> Option<gio::Icon> {
+    // Wrappers and interpreters are not the app: their icon would say
+    // nothing about what runs in them.
+    const NOT_APPS: [&str; 9] = [
+        "sh", "bash", "zsh", "env", "python", "python3", "node", "electron", "java",
+    ];
+    let mut tries: Vec<String> = Vec::new();
+    for s in [exe.and_then(|e| e.rsplit('/').next()), Some(name)]
+        .into_iter()
+        .flatten()
+    {
+        let s = s.trim_end_matches(" (deleted)").to_lowercase();
+        for t in [
+            s.clone(),
+            s.trim_end_matches("-bin").to_string(),
+            s.trim_end_matches("-stable").to_string(),
+        ] {
+            if !t.is_empty() && !tries.contains(&t) {
+                tries.push(t);
+            }
+        }
+    }
+    tries.retain(|t| !NOT_APPS.contains(&t.as_str()));
+    APPS.with_borrow_mut(|apps| {
+        let apps = apps.get_or_insert_with(|| {
+            let mut map = std::collections::HashMap::new();
+            for app in gio::AppInfo::all() {
+                let Some(icon) = app.icon() else { continue };
+                for n in names_of(&app) {
+                    map.entry(n).or_insert_with(|| icon.clone());
+                }
+            }
+            map
+        });
+        tries.iter().find_map(|t| apps.get(t).cloned())
+    })
+}

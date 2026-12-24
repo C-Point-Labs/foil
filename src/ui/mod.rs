@@ -899,6 +899,36 @@ impl App {
         self.cats.borrow().mark(slot)
     }
 
+    /// What a row of a list shows before its words: a folder and a place in
+    /// the colour they have on the stage, a running program as its app.
+    pub fn art(&self, r: &inspector::Row) -> inspector::Art {
+        use inspector::Art;
+        let Ok(m) = self.model.try_borrow() else {
+            return Art::Plain;
+        };
+        match &r.target {
+            Target::Folder(path) if r.icon == Some(glyph::Glyph::Folder) => m
+                .folders
+                .iter()
+                .position(|f| f.path == *path)
+                .map_or(Art::Plain, |i| Art::Colour(self.folder_colour(i, 2))),
+            Target::Place(label) if r.icon == Some(glyph::Glyph::Place) => m
+                .places
+                .iter()
+                .find(|p| p.label == *label)
+                .and_then(|p| p.programs.first())
+                .map_or(Art::Plain, |name| {
+                    Art::Colour(self.program_colour(&m, name))
+                }),
+            Target::Process(key) if r.tone == Tone::Muted => m
+                .processes
+                .find(key)
+                .and_then(|s| crate::icons::of_program(&s.name, s.exe.as_deref()))
+                .map_or(Art::Program, Art::App),
+            _ => Art::Plain,
+        }
+    }
+
     /// A top folder's colour, by its place among the folders: step 0 its own,
     /// 1 its subfolders' (a step calmer), 2 the full colour for marks.
     pub fn folder_colour(&self, index: usize, step: u8) -> Rgb {
@@ -1083,6 +1113,8 @@ impl App {
             for c in &w.canvases {
                 c.queue_draw();
             }
+            w.inspector.redraw();
+            w.list.redraw();
         }
         // The side panel as wide as it was dragged, or its usual width.
         if let Some(mode) = w.mode.get()
@@ -2710,6 +2742,11 @@ impl App {
             adw::ColorScheme::ForceLight
         });
         self.queue_draw();
+        // The lists carry the theme's colours too.
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.inspector.redraw();
+            w.list.redraw();
+        }
     }
 
     /// Lay out again everything a size class change touches.

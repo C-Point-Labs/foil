@@ -882,7 +882,8 @@ impl Painter for Strata {
             } else {
                 0.36
             };
-            pen::set_a(cr, t.fg, lip);
+            // In the folder's own colour, as its row in the list has it.
+            pen::set_a(cr, app.folder_colour(i, 2), f64::min(lip + 0.3, 1.0));
             let _ = cr.fill();
             if mine || app.is_focus(&ft) {
                 poly(cr, &q);

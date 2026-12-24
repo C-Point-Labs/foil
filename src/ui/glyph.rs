@@ -371,17 +371,36 @@ pub fn image(g: Glyph) -> gtk::DrawingArea {
     a
 }
 
+/// Draw an `image` in a colour of its own instead of the text's.
+pub fn tint(a: &gtk::DrawingArea, rgb: (f64, f64, f64)) {
+    a.set_widget_name(&format!("tint:{:.4}:{:.4}:{:.4}", rgb.0, rgb.1, rgb.2));
+    a.queue_draw();
+}
+
+/// The colour `tint` gave this widget, if any.
+fn tint_of(a: &gtk::DrawingArea) -> Option<(f64, f64, f64)> {
+    let name = a.widget_name();
+    let mut it = name
+        .strip_prefix("tint:")?
+        .split(':')
+        .map(str::parse::<f64>);
+    Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
+}
+
 /// Change which icon an `image` shows.
 pub fn set(a: &gtk::DrawingArea, g: Glyph) {
     a.set_draw_func(move |a, cr, w, h| {
         let s = scale_of(a);
         let c = a.color();
-        cr.set_source_rgba(
-            c.red() as f64,
-            c.green() as f64,
-            c.blue() as f64,
-            c.alpha() as f64,
-        );
+        match tint_of(a) {
+            Some((r, g, b)) => cr.set_source_rgba(r, g, b, c.alpha() as f64),
+            None => cr.set_source_rgba(
+                c.red() as f64,
+                c.green() as f64,
+                c.blue() as f64,
+                c.alpha() as f64,
+            ),
+        }
         // Work in device pixels, from the widget's own origin.
         let _ = cr.save();
         cr.scale(1.0 / s, 1.0 / s);

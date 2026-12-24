@@ -77,23 +77,47 @@ fn said(d: &Did) -> Said {
     }
 }
 
-/// The record, a day at a time, newest first.
+/// The record, a day at a time, newest first. What happened more than once
+/// in a day in the same words (the watch starting again) is one line, with
+/// the other times in its details.
 fn days(list: &[Did], now: u64) -> Vec<Told> {
-    let mut out: Vec<(Option<(i32, i32)>, Told)> = Vec::new();
+    /// A day, what was said in it, and for each thing the other times.
+    type Day = (Option<(i32, i32)>, Told, Vec<Vec<String>>);
+    let mut out: Vec<Day> = Vec::new();
     for d in list {
         let day = day_of(d.time);
-        match out.last_mut() {
-            Some((last, told)) if *last == day => told.items.push(said(d)),
-            _ => out.push((
+        if out.last().is_none_or(|(last, ..)| *last != day) {
+            out.push((
                 day,
                 Told {
                     head: day_name(d.time, now),
-                    items: vec![said(d)],
+                    items: Vec::new(),
+                    dated: true,
                 },
-            )),
+                Vec::new(),
+            ));
+        }
+        let Some((_, told, again)) = out.last_mut() else {
+            continue;
+        };
+        match told.items.iter().position(|s| s.text == d.text) {
+            Some(i) => again[i].push(time_of(d.time)),
+            None => {
+                told.items.push(said(d));
+                again.push(Vec::new());
+            }
         }
     }
-    out.into_iter().map(|(_, told)| told).collect()
+    out.into_iter()
+        .map(|(_, mut told, again)| {
+            for (s, at) in told.items.iter_mut().zip(again) {
+                if !at.is_empty() {
+                    s.sub.push(format!("Also at {}.", at.join(", ")));
+                }
+            }
+            told
+        })
+        .collect()
 }
 
 pub fn activity_page(m: &Model) -> Detail {
@@ -108,17 +132,10 @@ pub fn activity_page(m: &Model) -> Detail {
                 "Nothing yet. Every scan is listed here, with what set it off and what it left out."
                     .into()
             }
-            _ => "Every scan, with what set it off and what it left out, and every file moved to quarantine or put back. Newest first.".into(),
+            _ => "Scans, first connections and what you moved. Newest first.".into(),
         },
         note: (n > 0).then(|| {
-            format!(
-                "Foil keeps the latest {KEPT} entries, on this computer only; {} shown. Clearing the history in Settings clears them.",
-                if n == 1 {
-                    "the only one so far is".into()
-                } else {
-                    format!("{n} are")
-                },
-            )
+            format!("The latest {KEPT} are kept, on this computer only. Settings clears them.")
         }),
         told: days(&m.activity, m.now),
         ..Default::default()
@@ -196,6 +213,7 @@ fn files(m: &Model) -> Told {
             vec![],
         ));
         return Told {
+            dated: false,
             head: "Files".into(),
             items,
         };
@@ -300,6 +318,7 @@ fn files(m: &Model) -> Told {
         ));
     }
     Told {
+        dated: false,
         head: "Files".into(),
         items,
     }
@@ -308,6 +327,7 @@ fn files(m: &Model) -> Told {
 fn network(m: &Model) -> Told {
     let running = m.watch_state() == State::Running;
     Told {
+        dated: false,
         head: "Network".into(),
         items: vec![
             item(
@@ -343,6 +363,7 @@ fn network(m: &Model) -> Told {
 
 fn programs(_m: &Model) -> Told {
     Told {
+        dated: false,
         head: "Running programs".into(),
         items: vec![item(
             "Signs of malware",
@@ -398,6 +419,7 @@ fn first_connections(m: &Model) -> Said {
 fn limits() -> Told {
     let no = |text: &str| item("", Tone::Muted, text, vec![]);
     Told {
+        dated: false,
         head: "What Foil does not do".into(),
         items: vec![
             no(
@@ -422,6 +444,7 @@ fn limits() -> Told {
 
 fn kept() -> Told {
     Told {
+        dated: false,
         head: "What leaves this computer, and what stays".into(),
         items: vec![
             item(
@@ -452,7 +475,7 @@ pub fn coverage_page(m: &Model) -> Detail {
         kind: "How Foil works".into(),
         tone: Tone::Muted,
         title: "What Foil checks, and what it does not".into(),
-        text: "Foil finds the threats ClamAV knows, programs that behave like malware, and shows what talks to the network. It tells you and waits: nothing is deleted, blocked, stopped or sent anywhere unless you say so.".into(),
+        text: "Foil tells you and waits: nothing is deleted, blocked, stopped or sent anywhere unless you say so.".into(),
         told: vec![files(m), programs(m), network(m), limits(), kept()],
         ..Default::default()
     }
@@ -607,9 +630,7 @@ mod tests {
         assert_eq!(d.told[1].items[0].head, "23:55");
         assert_eq!(
             d.note.as_deref(),
-            Some(
-                "Foil keeps the latest 300 entries, on this computer only; 4 are shown. Clearing the history in Settings clears them."
-            )
+            Some("The latest 300 are kept, on this computer only. Settings clears them.")
         );
     }
 
