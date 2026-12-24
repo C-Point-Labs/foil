@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// The programs the scripts may find; anything else is "not installed".
-const TOOLS: [&str; 26] = [
+const TOOLS: [&str; 27] = [
     "bash", "sh", "git", "rm", "rmdir", "mkdir", "mktemp", "dirname", "cat", "cut", "find", "grep",
     "ls", "mv", "cp", "touch", "test", "true", "chmod", "setsid", "script", "sed", "env", "uname",
-    "sort", "head",
+    "sort", "head", "tee",
 ];
 
 struct Home {
@@ -208,6 +208,24 @@ fn pacman_asks_on_the_terminal_and_not_on_the_script() {
     assert!(!r.ok);
     assert!(r.said.contains("Foil was not installed"), "{}", r.said);
     assert!(!h.source().exists());
+}
+
+#[test]
+fn pacmans_question_is_on_the_screen_before_the_answer() {
+    let h = Home::new();
+    // As pacman does: the list where output goes, the question where errors
+    // go. The pause is the person reading it.
+    h.tool(
+        "pacman",
+        "echo 'the list'\nprintf 'Proceed? [Y/n] ' >&2\nread -r -t 0.5\necho answered\nexit 1",
+    );
+    fs::write(h.at("get"), include_bytes!("../bin/get")).unwrap();
+    let mut c = h.command("script");
+    c.args(["-qec", "cat ../get | bash", "/dev/null"]);
+    let r = said(&piped(c, b""));
+    let at = |what: &str| r.said.find(what).unwrap_or_else(|| panic!("{}", r.said));
+    assert!(at("the list") < at("Proceed?"), "{}", r.said);
+    assert!(at("Proceed?") < at("answered"), "{}", r.said);
 }
 
 #[test]

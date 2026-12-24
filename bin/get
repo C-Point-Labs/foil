@@ -49,21 +49,25 @@ install_missing() {
     return 1
   fi
   local said
-  said=$(mktemp)
-  # shellcheck disable=SC2024 # the terminal is yours, not root's
-  if sudo env LC_ALL=C pacman -S --needed "$@" </dev/tty 2>"$said"; then
-    rm -f "$said"
+  said=$(mktemp -d)
+  : >"$said/errors"
+  # Pacman puts its question where errors go. So those are shown as they
+  # come, with a copy kept to read what went wrong. The copy is made on
+  # pacman's side of sudo, which would mix up the order otherwise.
+  # shellcheck disable=SC2016,SC2024
+  if sudo env LC_ALL=C bash -c 'set -o pipefail
+    { pacman -S --needed "$@" 2>&1 >&3 | tee "$0"; } 3>&1' "$said/errors" "$@" </dev/tty; then
+    rm -rf -- "$said"
     return
   fi
-  cat "$said" >&2
   # What the software servers offer now does not fit beside what is
   # installed here (the same signs as in the helper, software.rs).
-  if grep -qE "returned error: 404|breaks dependency|(could not|unable to) satisfy dependenc|conflicting (dependencies|files)|exists in filesystem|are in conflict|target not found" "$said"; then
+  if grep -qE "returned error: 404|breaks dependency|(could not|unable to) satisfy dependenc|conflicting (dependencies|files)|exists in filesystem|are in conflict|target not found" "$said/errors"; then
     update_first
   else
     echo "Foil was not installed: it needs $* to build, and pacman did not install that. Nothing else was changed; run the same line again to retry." >&2
   fi
-  rm -f "$said"
+  rm -rf -- "$said"
   return 1
 }
 
