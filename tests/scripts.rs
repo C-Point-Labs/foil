@@ -11,7 +11,8 @@ use std::process::{Command, Output, Stdio};
 /// The programs the scripts may find; anything else is "not installed".
 const TOOLS: [&str; 26] = [
     "bash", "sh", "git", "rm", "rmdir", "mkdir", "mktemp", "dirname", "cat", "cut", "find", "grep",
-    "ls", "mv", "cp", "touch", "test", "true", "chmod", "setsid", "script", "sed", "env", "uname", "sort", "head",
+    "ls", "mv", "cp", "touch", "test", "true", "chmod", "setsid", "script", "sed", "env", "uname",
+    "sort", "head",
 ];
 
 struct Home {
@@ -41,7 +42,10 @@ impl Home {
             symlink(found, h.at("tools").join(tool)).unwrap();
         }
         // sudo runs the command as it is and notes it; no password.
-        h.tool("sudo", "echo \"$*\" >>\"$HOME/sudo.log\"\n[ \"$1\" = -v ] && exit 0\nexec \"$@\"");
+        h.tool(
+            "sudo",
+            "echo \"$*\" >>\"$HOME/sudo.log\"\n[ \"$1\" = -v ] && exit 0\nexec \"$@\"",
+        );
         h
     }
 
