@@ -172,13 +172,18 @@ main() {
     # Changes of your own in that folder stop the update instead of being
     # thrown away. Without any, it follows GitHub also when the history
     # there was written anew; --keep still stops for a file you changed.
-    local moved=0
-    if git -C "$src" merge-base --is-ancestor HEAD FETCH_HEAD ||
-      git -C "$src" merge-base --is-ancestor FETCH_HEAD HEAD; then
-      git -C "$src" merge --quiet --ff-only FETCH_HEAD && moved=1
+    local moved=0 new
+    new=$(git -C "$src" rev-parse 'FETCH_HEAD^{commit}')
+    # The source starts out with its newest commit only, so an older one
+    # looks unrelated to it: get what came before, then compare.
+    if ! related "$src" "$new" && [[ $(git -C "$src" rev-parse --is-shallow-repository) == true ]]; then
+      git -C "$src" fetch --quiet --unshallow origin 2>/dev/null || true
+    fi
+    if related "$src" "$new"; then
+      git -C "$src" merge --quiet --ff-only "$new" && moved=1
     elif [[ -z $own ]]; then
       echo "The newest source does not continue from the one that is here, so it takes its place."
-      git -C "$src" reset --quiet --keep FETCH_HEAD && moved=1
+      git -C "$src" reset --quiet --keep "$new" && moved=1
     fi
     if ((!moved)); then
       echo "The source in $src has changes of its own, so it was not updated. Move it aside, or set FOIL_SRC to another folder, and run this again." >&2
@@ -228,6 +233,11 @@ choose() {
       return
     fi
   done <<<"$tags"
+}
+
+# Whether the source in $1 leads up to commit $2, or is already past it.
+related() {
+  git -C "$1" merge-base --is-ancestor HEAD "$2" || git -C "$1" merge-base --is-ancestor "$2" HEAD
 }
 
 # Whether version $1 is higher than $2. A trial (0.2.0-rc.1) comes before

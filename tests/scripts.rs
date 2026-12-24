@@ -245,6 +245,28 @@ fn without_a_terminal_the_missing_packages_are_named() {
 }
 
 #[test]
+fn an_update_never_goes_back_to_an_older_main() {
+    let h = Home::new();
+    h.can_build();
+    let up = h.upstream();
+    let src = h.source();
+    h.git(&up, &["checkout", "-q", "-b", "ahead"]);
+    h.commit(&up, "two");
+    let ahead = h.git(&up, &["rev-parse", "HEAD"]);
+    h.git(&up, &["checkout", "-q", "main"]);
+    // As the first install gets it: the newest commit and nothing before it.
+    let from = format!("file://{}", up.display());
+    let to = src.display().to_string();
+    let clone = ["clone", "-q", "--depth", "1", "--branch", "ahead"];
+    h.git(&up, &[&clone[..], &[&from, &to]].concat());
+    h.git(&src, &["update-ref", "refs/foil/fetched", "HEAD"]);
+    let r = h.get(Some(&up));
+    assert!(r.ok, "{}", r.said);
+    assert!(!r.said.contains("takes its place"), "{}", r.said);
+    assert_eq!(h.git(&src, &["rev-parse", "HEAD"]), ahead);
+}
+
+#[test]
 fn an_update_follows_a_history_written_anew_but_never_your_own_work() {
     let h = Home::new();
     h.can_build();
