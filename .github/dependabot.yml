@@ -1,0 +1,28 @@
+# Once a week, and few pull requests: small updates come together in one.
+# A major version comes by itself, because it usually needs work.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # The helper has no dependencies today. It is here for the day it does.
+    directories:
+      - /
+      - /helper
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      # GTK and libadwaita only build together in matching versions.
+      gtk:
+        patterns: ["gtk*", "libadwaita*"]
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]

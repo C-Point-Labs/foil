@@ -26,6 +26,30 @@
   </description>
   <launchable type="desktop-id">com.cpointlabs.Foil.desktop</launchable>
   <url type="homepage">https://github.com/C-Point-Labs/foil</url>
+  <url type="bugtracker">https://github.com/C-Point-Labs/foil/issues</url>
+  <url type="vcs-browser">https://github.com/C-Point-Labs/foil</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The network, the running programs and your files as three sheets</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/C-Point-Labs/foil/main/docs/img/overview.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>A scan in progress</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/C-Point-Labs/foil/main/docs/img/scan.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>A suspicious program, and why</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/C-Point-Labs/foil/main/docs/img/process-page.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>A place on the map, and the programs that talk to it</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/C-Point-Labs/foil/main/docs/img/selected.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Foil asks first, and shows the exact firewall rule</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/C-Point-Labs/foil/main/docs/img/confirm.webp</image>
+    </screenshot>
+  </screenshots>
   <developer id="com.cpointlabs">
     <name>C-Point Labs</name>
   </developer>
@@ -41,6 +65,14 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.0" date="2026-12-15"/>
+    <release version="0.1.0" date="2026-12-15">
+      <description>
+        <p>
+          The first release: your files, your running programs and your
+          network in one window, a background watch that checks new files
+          while it is closed, and blocking an address or closing a port.
+        </p>
+      </description>
+    </release>
   </releases>
 </component>
