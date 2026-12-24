@@ -319,7 +319,7 @@ const ABOUT: &str = "Security at a glance: a virus scan of your folders, who you
 const ABOUT_CREDITS: [(&str, &str); 3] = [
     (
         "Locations: DB-IP",
-        "Places on the map come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. Foil downloads it only when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
+        "Places on the map come from DB-IP's “IP to City Lite” database, licensed under <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a>, which requires naming DB-IP. It is downloaded when Foil is installed or updated without one, unless you left it out, and when you ask. <a href=\"https://db-ip.com\">db-ip.com</a>",
     ),
     (
         "Coastlines: Natural Earth",
