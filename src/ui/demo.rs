@@ -123,10 +123,12 @@ pub fn model(variant: &str) -> Model {
             };
         }
         "first" => first_run(&mut m),
-        // A third through, in the biggest folder, with a time estimate and
-        // a threat found on the way.
+        // A third through, in the biggest folder, with a threat found on the
+        // way. No time estimate: that line runs into the files sheet, and
+        // this is the scan the README shows.
         "scan" => {
             scan_at(&mut m, 0.34, Some(DEMO_FILES[0]));
+            m.scan_progress.secs_left = None;
             m.scan_progress.threats_found = Some(1);
         }
         // What Foil sets up from its window.
@@ -346,7 +348,7 @@ fn agents(m: &mut Model) {
     use crate::model::{AgentChoice, AgentInfo};
     let chosen = match m.settings.agent {
         AgentChoice::Off => None,
-        AgentChoice::Auto => Some("endpoint"),
+        AgentChoice::Auto => Some("claude"),
         AgentChoice::Use(id) => Some(id),
     };
     let one = |id: &'static str, name: &str, available: bool, inline: bool, why: Option<&str>| {
@@ -360,10 +362,10 @@ fn agents(m: &mut Model) {
         }
     };
     m.agents = vec![
-        one("endpoint", "Demo Agent", true, true, None),
+        one("claude", "Claude Code", true, true, None),
         one(
             "omarchy",
-            "Demo Agent in a terminal",
+            "Claude Code in a terminal",
             true,
             false,
             Some("Its answer stays there."),
@@ -968,8 +970,8 @@ pub fn stream_answer(weak: Weak<App>, subject: Subject) {
         if fail {
             m.agent = AgentState::Failed {
                 subject: subject.clone(),
-                message: "Demo Agent is not signed in.".into(),
-                fix: Some("Sign in to Demo Agent; Foil asks again when you come back.".into()),
+                message: "Claude Code is not signed in.".into(),
+                fix: Some("Sign in to Claude Code; Foil asks again when you come back.".into()),
                 sign_in: Some(crate::ai::SignIn::Claude),
             };
         } else if at < words.len() {

@@ -5949,9 +5949,9 @@ mod asker_tests {
     fn the_question_is_named_after_the_agent_in_use() {
         let mut m = super::super::demo::model("");
         let a = Asker::of(&m);
-        assert_eq!(a.ask(), "Ask Demo Agent");
-        assert_eq!(a.again(), "Ask Demo Agent again");
-        assert_eq!(a.head(), "Second opinion from Demo Agent");
+        assert_eq!(a.ask(), "Ask Claude Code");
+        assert_eq!(a.again(), "Ask Claude Code again");
+        assert_eq!(a.head(), "Second opinion from Claude Code");
         // None set up: neutral, in the same words.
         for x in &mut m.agents {
             x.in_use = false;
