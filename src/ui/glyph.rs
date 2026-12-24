@@ -36,10 +36,12 @@ pub enum Glyph {
     Expected,
     Removed,
     NotCounted,
+    /// What an agent wrote, apart from what Foil itself says.
+    Spark,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub const ALL: [Glyph; 20] = [
+pub const ALL: [Glyph; 21] = [
     Glyph::Port,
     Glyph::Place,
     Glyph::Folder,
@@ -60,6 +62,7 @@ pub const ALL: [Glyph; 20] = [
     Glyph::Expected,
     Glyph::Removed,
     Glyph::NotCounted,
+    Glyph::Spark,
 ];
 
 impl Glyph {
@@ -86,6 +89,7 @@ impl Glyph {
             Glyph::Expected => "Expected",
             Glyph::Removed => "Removed",
             Glyph::NotCounted => "Not counted",
+            Glyph::Spark => "From an agent",
         }
     }
 }
@@ -344,6 +348,24 @@ pub fn draw_device(cr: &cairo::Context, g: Glyph, x: f64, y: f64, scale: f64) {
         Glyph::NotCounted => {
             p.circle(8.0, 8.0, 6.5);
             p.line((5.0, 8.0), (11.0, 8.0));
+        }
+        // A four-pointed star, and a small one beside it.
+        Glyph::Spark => {
+            p.poly(
+                &[
+                    (7.0, 2.0),
+                    (8.5, 6.5),
+                    (13.0, 8.0),
+                    (8.5, 9.5),
+                    (7.0, 14.0),
+                    (5.5, 9.5),
+                    (1.0, 8.0),
+                    (5.5, 6.5),
+                ],
+                true,
+            );
+            p.line((13.0, 1.5), (13.0, 4.5));
+            p.line((11.5, 3.0), (14.5, 3.0));
         }
     }
 }

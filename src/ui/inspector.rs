@@ -3375,6 +3375,9 @@ fn block_widget(b: &answer::Block) -> (gtk::Widget, gtk::Label) {
         answer::Block::Verdict(level, _) => {
             let h = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             let (glyph, class) = level.glyph();
+            // The answer in a word, on a band of its colour.
+            h.add_css_class("foil-ai-verdict");
+            h.add_css_class(class);
             let g = label(glyph, &["foil-mark", class]);
             g.set_valign(gtk::Align::Start);
             h.append(&g);
@@ -3898,26 +3901,37 @@ impl Inspector {
             return;
         }
         clear(&v.opinion_slot);
+        v.opinion_slot.remove_css_class("foil-ai");
         v.answer.replace(None);
         v.opinion_slot.set_size_request(-1, -1);
         let Some(c) = c else { return };
         let asker = self.asker.borrow().clone();
-        let head = label(
-            &if matches!(c, Opinion::Failed { .. } | Opinion::Handed) {
-                asker.head()
-            } else {
-                format!(
-                    "{} · only the facts above were sent, never file contents",
-                    asker.head()
-                )
-            },
-            &["foil-muted", "foil-small"],
+        // Another voice than Foil's, so it stands apart: a card with its
+        // own sign, who answers, and what they were told.
+        v.opinion_slot.add_css_class("foil-ai");
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.add_css_class("foil-ai-head");
+        let spark = glyph::image(Glyph::Spark);
+        spark.add_css_class("foil-ai-spark");
+        head.append(&spark);
+        let who = label(
+            asker.name.as_deref().unwrap_or("Second opinion"),
+            &["foil-strong"],
         );
-        head.set_wrap(true);
-        head.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        head.set_max_width_chars(1);
-        head.set_hexpand(true);
+        who.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        who.set_hexpand(true);
+        head.append(&who);
+        if asker.name.is_some() {
+            head.append(&label("second opinion", &["foil-muted", "foil-small"]));
+        }
+        head.update_property(&[gtk::accessible::Property::Label(&asker.head())]);
         v.opinion_slot.append(&head);
+        if !matches!(c, Opinion::Failed { .. } | Opinion::Handed) {
+            v.opinion_slot.append(&para(
+                "Only the facts above were sent, never file contents.",
+                &["foil-muted", "foil-small"],
+            ));
+        }
         match &c {
             Opinion::Writing(_) | Opinion::Answered(_) => {
                 // Room for the answer from the start, so it fills a space

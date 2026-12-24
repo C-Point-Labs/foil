@@ -734,6 +734,19 @@ button.foil-b.foil-square { min-width: 28px; padding: 0; }
 .foil-notice.bad { color: @foil_bad; }
 .foil-code { border-top: 1px solid @foil_hair; border-bottom: 1px solid @foil_hair; padding: 2px 0 2px 2px; }
 .foil-code + .foil-code { border-top: none; }
+/* What an agent wrote: a card of its own, apart from what Foil says. */
+.foil-ai {
+  padding: 12px 14px 14px 14px; border-radius: 6px;
+  background-color: alpha(@foil_accent, 0.07);
+  border: 1px solid alpha(@foil_accent, 0.28); border-left: 3px solid @foil_accent;
+}
+.foil-ai-spark { color: @foil_accent; }
+.foil-ai-verdict { padding: 7px 10px; border-radius: 4px; background-color: alpha(@foil_fg, 0.06); }
+.foil-ai-verdict.ok { background-color: alpha(@foil_ok, 0.14); }
+.foil-ai-verdict.warn { background-color: alpha(@foil_warn, 0.14); }
+.foil-ai-verdict.bad { background-color: alpha(@foil_bad, 0.14); }
+.foil-ai .foil-code { border: none; border-radius: 4px; padding: 4px 4px 4px 10px; background-color: alpha(@foil_fg, 0.07); }
+.foil-ai .foil-code + .foil-code { margin-top: -4px; }
 .foil-mono { font-family: monospace; }
 button.foil-icon { min-height: 22px; min-width: 22px; padding: 2px; color: @foil_muted; }
 button.foil-icon:hover { color: @foil_strong; background: none; }
