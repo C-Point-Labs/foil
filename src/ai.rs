@@ -18,9 +18,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-pub const MODEL: &str = "claude-opus-5-5";
+/// The Claude model Foil asks, unless `FOIL_CLAUDE_MODEL` names another.
+const MODEL: &str = "claude-opus-5-6";
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const API_VERSION: &str = "2026-10-21";
+
+/// The model to ask: `FOIL_CLAUDE_MODEL`, so an installed Foil still works
+/// when Anthropic retires the one it came with.
+fn model() -> String {
+    model_from(std::env::var("FOIL_CLAUDE_MODEL").ok().as_deref())
+}
+
+/// `model` with its input given; anything that is no model name is ignored.
+/// It goes on a command line, so it never starts with a dash.
+fn model_from(set: Option<&str>) -> String {
+    set.map(str::trim)
+        .filter(|m| {
+            m.len() <= 100
+                && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && m.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.:/@[]".contains(c))
+        })
+        .unwrap_or(MODEL)
+        .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Credential {
@@ -1538,7 +1559,7 @@ pub fn cli_args(system: &str) -> Vec<String> {
         "--disable-slash-commands",
         "--no-session-persistence",
         "--model",
-        MODEL,
+        &model(),
         "--system-prompt",
         system,
     ]
@@ -1858,7 +1879,7 @@ impl Lines for Whole {
 
 pub fn request_body(q: &Question) -> Value {
     json!({
-        "model": MODEL,
+        "model": model(),
         "max_tokens": 4000,
         "fallbacks": "default",
         "output_config": {"effort": "low"},
@@ -3143,6 +3164,15 @@ mod tests {
     }
 
     #[test]
+    fn another_model_can_be_named() {
+        assert_eq!(model_from(None), MODEL);
+        assert_eq!(model_from(Some(" claude-next-1 ")), "claude-next-1");
+        for bad in ["", "  ", "--tools", "a b", "a\nb", &"m".repeat(101)] {
+            assert_eq!(model_from(Some(bad)), MODEL, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_stream_without_line_breaks_is_read_up_to_the_limit() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
@@ -3358,7 +3388,7 @@ mod tests {
         let text = serde_json::to_string(&request_body(&q)).unwrap();
         assert!(!text.contains("SECRET-FILE-CONTENTS"));
         assert!(text.contains("Win.Test.EICAR_HDB-1"));
-        assert!(text.contains("\"model\":\"claude-opus-5-5\""));
+        assert!(text.contains(&format!("\"model\":\"{}\"", model())));
     }
 
     #[test]
