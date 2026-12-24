@@ -239,10 +239,11 @@ impl Tuple {
             }
             "in" if anywhere(&self.dst) => {
                 let proto = Proto::parse(&self.proto)?;
-                if !self.dport.bytes().all(|b| b.is_ascii_digit()) {
+                let port = single(&self.dport)?;
+                if !port.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                match self.dport.parse().ok()? {
+                match port.parse().ok()? {
                     0 => None,
                     n => Some(Target::Port(n, proto)),
                 }
@@ -251,9 +252,24 @@ impl Tuple {
         }
     }
 
+    /// The port is written twice ("53317,53317"), as Foil writes it now.
+    pub fn doubled(&self) -> bool {
+        self.dport.contains(',') && single(&self.dport).is_some()
+    }
+
     /// Set when the rule carries Foil's label.
     pub fn life(&self) -> Option<Life> {
         Life::from_comment(self.comment.as_deref()?)
+    }
+}
+
+/// One port, from a rule's port field: "53317", or the same port twice
+/// ("53317,53317"), which is how Foil writes it (see `add_args`).
+fn single(dport: &str) -> Option<&str> {
+    match dport.split_once(',') {
+        None => Some(dport),
+        Some((a, b)) if a == b => Some(a),
+        Some(_) => None,
     }
 }
 
@@ -262,6 +278,18 @@ impl Tuple {
 pub struct Change {
     pub target: Target,
     pub life: Life,
+    /// A port block from an older Foil has its port written once; it is
+    /// removed in the words it was added with.
+    pub form: Form,
+}
+
+/// How a port block names its port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// "53317": what Foil wrote before.
+    Once,
+    /// "53317,53317": what Foil writes.
+    Twice,
 }
 
 /// ufw's rule files, as read.
@@ -286,7 +314,8 @@ impl Files {
             if let (Some(target), Some(life)) = (t.target(), t.life())
                 && !out.iter().any(|c| c.target == target)
             {
-                out.push(Change { target, life });
+                let form = if t.doubled() { Form::Twice } else { Form::Once };
+                out.push(Change { target, life, form });
             }
         }
         out
@@ -325,7 +354,20 @@ pub fn enabled(conf: &str) -> bool {
 
 /// The arguments for `ufw` that add a block. Foil's rules go first so a
 /// broader "allow" further down does not win.
+///
+/// A port is written twice ("53317,53317"). To ufw a rule that differs
+/// from an existing one only in allow or deny is the same rule, and it
+/// skips adding it: so a plain "deny 53317" is never added on a port that
+/// has an "allow 53317", which is the very port one wants to close. Written
+/// twice it is a rule of its own, placed above the allow, and removing it
+/// leaves the allow as it was.
 pub fn add_args(target: Target, life: &Life) -> Vec<String> {
+    let mut a = block_args(target, Form::Twice);
+    a.extend(["comment".into(), life.comment()]);
+    a
+}
+
+fn block_args(target: Target, form: Form) -> Vec<String> {
     let mut a: Vec<String> = vec!["prepend".into(), "deny".into()];
     match target {
         Target::Address(ip) => a.extend(["out".into(), "to".into(), ip.to_string()]),
@@ -333,17 +375,19 @@ pub fn add_args(target: Target, life: &Life) -> Vec<String> {
             ["in", "proto", p.name(), "to", "any", "port"]
                 .map(String::from)
                 .into_iter()
-                .chain([n.to_string()]),
+                .chain([match form {
+                    Form::Once => n.to_string(),
+                    Form::Twice => format!("{n},{n}"),
+                }]),
         ),
     }
-    a.extend(["comment".into(), life.comment()]);
     a
 }
 
-/// The arguments for `ufw` that take a block out again.
-pub fn delete_args(target: Target) -> Vec<String> {
-    let mut a = add_args(target, &Life::Keep);
-    a.truncate(a.len() - 2);
+/// The arguments for `ufw` that take a block out again, in the form it
+/// was written in.
+pub fn delete_args(target: Target, form: Form) -> Vec<String> {
+    let mut a = block_args(target, form);
     a[0] = "delete".into();
     a.insert(0, "--force".into());
     a
@@ -640,7 +684,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            delete_args(ip),
+            delete_args(ip, Form::Twice),
             ["--force", "delete", "deny", "out", "to", "203.0.113.7"]
         );
         let port = Target::Port(7073, Proto::Tcp);
@@ -655,16 +699,79 @@ mod tests {
                 "to",
                 "any",
                 "port",
-                "7073",
+                "7073,7073",
                 "comment",
                 "foil:keep"
             ]
         );
         assert_eq!(
-            delete_args(port),
+            delete_args(port, Form::Twice),
             [
-                "--force", "delete", "deny", "in", "proto", "tcp", "to", "any", "port", "7073"
+                "--force",
+                "delete",
+                "deny",
+                "in",
+                "proto",
+                "tcp",
+                "to",
+                "any",
+                "port",
+                "7073,7073"
             ]
         );
+    }
+
+    #[test]
+    fn a_port_block_is_a_rule_of_its_own_beside_an_allow() {
+        // ufw skips "deny 53317" when "allow 53317" is there: to ufw they
+        // are one rule. Written twice, the port makes another rule.
+        let port = Target::Port(53317, Proto::Tcp);
+        let args = add_args(port, &Life::Keep);
+        assert_eq!(args[args.len() - 3], "53317,53317");
+        let allow = "### tuple ### allow tcp 53317 0.0.0.0/0 any 0.0.0.0/0 in\n";
+        let ours = format!(
+            "### tuple ### deny tcp 53317,53317 0.0.0.0/0 any 0.0.0.0/0 in comment={}\n",
+            hex("foil:keep")
+        );
+        let files = Files {
+            v4: format!("{ours}{allow}"),
+            v6: String::new(),
+        };
+        // Read back as a block of that one port, and removed as written.
+        let changes = files.changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].target, port);
+        assert_eq!(changes[0].form, Form::Twice);
+        assert_eq!(
+            delete_args(port, changes[0].form)
+                .last()
+                .map(String::as_str),
+            Some("53317,53317")
+        );
+        // The allow is nobody's block.
+        assert!(!files.foreign(port));
+    }
+
+    #[test]
+    fn a_block_of_an_older_foil_is_removed_as_it_was_written() {
+        let port = Target::Port(7073, Proto::Tcp);
+        let files = Files {
+            v4: format!(
+                "### tuple ### deny tcp 7073 0.0.0.0/0 any 0.0.0.0/0 in comment={}\n",
+                hex("foil:keep")
+            ),
+            v6: String::new(),
+        };
+        let changes = files.changes();
+        assert_eq!(changes[0].form, Form::Once);
+        assert_eq!(
+            delete_args(port, changes[0].form)
+                .last()
+                .map(String::as_str),
+            Some("7073")
+        );
+        // Two different ports are not one port.
+        let two = "### tuple ### deny tcp 7073,7074 0.0.0.0/0 any 0.0.0.0/0 in\n";
+        assert_eq!(tuples(two)[0].target(), None);
     }
 }

@@ -17,6 +17,11 @@ export HOME=$tmp/home GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@localhost
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@localhost
 unset FOIL_REF FOIL_SRC
+# bin/get asks which Rust is here; in this empty home rustup has none.
+mkdir "$tmp/bin"
+printf '#!/bin/sh\necho "rustc 1.89.0 (test)"\n' >"$tmp/bin/rustc"
+chmod +x "$tmp/bin/rustc"
+export PATH=$tmp/bin:$PATH
 # file://, so that a shallow clone is really shallow.
 export FOIL_REPO=file://$tmp/foil
 origin=$tmp/foil src=$HOME/.local/src/foil

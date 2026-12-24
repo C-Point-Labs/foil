@@ -105,7 +105,7 @@ pub enum Step {
 
 pub fn plan(op: &Op, state: &State, facts: &Facts) -> Result<Vec<Step>, String> {
     let changes = state.files.changes();
-    let remove = |c: &Change| Step::Ufw(rules::delete_args(c.target));
+    let remove = |c: &Change| Step::Ufw(rules::delete_args(c.target, c.form));
     match op {
         Op::Block { keep, targets } => {
             if !state.enabled {
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(
             steps,
             [Step::Ufw(args(
-                "prepend deny in proto tcp to any port 7073 comment foil:keep"
+                "prepend deny in proto tcp to any port 7073,7073 comment foil:keep"
             ))]
         );
     }

@@ -907,7 +907,7 @@ pub fn sample(request: &Request) -> Preview {
         }
         Request::Remove(targets) => targets
             .iter()
-            .map(|t| ufw(rules::delete_args(*t)))
+            .map(|t| ufw(rules::delete_args(*t, rules::Form::Twice)))
             .collect(),
         Request::RemoveAll => vec!["ufw --force delete …".into()],
         Request::FirewallOn => vec!["ufw --force enable".into()],
