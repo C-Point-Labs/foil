@@ -1,8 +1,8 @@
 //! Files a scan found clean, so the next scan can skip the unchanged ones.
 //!
 //! `$XDG_STATE_HOME/foil/scan-cache` (0600) holds, per file, its size,
-//! modification time and inode when it was scanned clean, and the version of
-//! the signatures it was scanned with. A file whose stamp still matches is
+//! modification time, inode and change time when it was scanned clean, and
+//! the version of the signatures it was scanned with. A file whose stamp still matches is
 //! skipped; any change scans it again. New signatures make the whole cache
 //! void. Findings, unreadable files and errors are never cached. At most
 //! `MAX_ENTRIES` files are kept. A full scan ignores the cache.
@@ -15,9 +15,10 @@
 //! processes may share it (the window, `foil --scan`, the background
 //! watch): every change holds `.scan-cache.lock`.
 //!
-//! Format: a first line `foil-scan-cache 1 <version>`, then one line per
-//! file, `size mtime nsec ino path`, with `\` and newlines in the path
-//! written as `\\` and `\n`. A later line for the same path wins.
+//! Format: a first line `foil-scan-cache 2 <version>`, then one line per
+//! file, `size mtime nsec ino ctime nsec path`, with `\` and newlines in the
+//! path written as `\\` and `\n`. A later line for the same path wins. A
+//! file in another format (1 had no change time) is void as a whole.
 
 use crate::folders::FileStamp;
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_ENTRIES: usize = crate::folders::MAX_FILES as usize;
-const MAGIC: &str = "foil-scan-cache 1";
+const MAGIC: &str = "foil-scan-cache 2";
 
 pub fn path() -> PathBuf {
     crate::scan::state_dir().join("scan-cache")
@@ -109,7 +110,13 @@ fn header(version: &str) -> Vec<u8> {
 }
 
 fn write_line(out: &mut Vec<u8>, path: &[u8], s: &FileStamp) {
-    out.extend_from_slice(format!("{} {} {} {} ", s.size, s.mtime, s.nsec, s.ino).as_bytes());
+    out.extend_from_slice(
+        format!(
+            "{} {} {} {} {} {} ",
+            s.size, s.mtime, s.nsec, s.ino, s.ctime, s.ctime_nsec
+        )
+        .as_bytes(),
+    );
     for b in path {
         match b {
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -189,12 +196,14 @@ pub fn merge<'a>(
 }
 
 fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp)> {
-    let mut parts = line.splitn(5, |b| *b == b' ');
+    let mut parts = line.splitn(7, |b| *b == b' ');
     let mut num = || std::str::from_utf8(parts.next()?).ok();
     let size = num()?.parse().ok()?;
     let mtime = num()?.parse().ok()?;
     let nsec = num()?.parse().ok()?;
     let ino = num()?.parse().ok()?;
+    let ctime = num()?.parse().ok()?;
+    let ctime_nsec = num()?.parse().ok()?;
     let raw = parts.next()?;
     let mut p = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -221,6 +230,8 @@ fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp)> {
             mtime,
             nsec,
             ino,
+            ctime,
+            ctime_nsec,
         },
     ))
 }
@@ -262,6 +273,8 @@ mod tests {
             mtime,
             nsec: 5,
             ino: 77,
+            ctime: 9,
+            ctime_nsec: 6,
         }
     }
 
@@ -299,6 +312,12 @@ mod tests {
             !c.unchanged(Path::new("/d/a.pdf"), &other_inode),
             "replaced"
         );
+        let mut rewritten = stamp(10, 100);
+        rewritten.ctime_nsec = 7;
+        assert!(
+            !c.unchanged(Path::new("/d/a.pdf"), &rewritten),
+            "written over, its modification time put back"
+        );
         assert!(!c.unchanged(Path::new("/d/b.pdf"), &stamp(10, 100)), "miss");
         use std::os::unix::ffi::OsStrExt;
         assert!(
@@ -317,6 +336,24 @@ mod tests {
         std::fs::write(&p, "garbage").unwrap();
         assert_eq!(ScanCache::load(&p, "1.5.5/28212").len(), 0);
         assert_eq!(ScanCache::load(&tmp.path().join("none"), "x").len(), 0);
+    }
+
+    #[test]
+    fn a_record_without_change_times_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scan-cache");
+        let file = tmp.path().join("5 6 name");
+        std::fs::write(&file, "x").unwrap();
+        // As the format before wrote it.
+        let old = format!("foil-scan-cache 1 v/1\n1 100 5 77 {}\n", file.display());
+        std::fs::write(&p, &old).unwrap();
+        assert_eq!(ScanCache::load(&p, "v/1").len(), 0);
+        assert!(!knows(&p, &file));
+        // Also when a scan only adds to it.
+        merge(&p, "v/1", &[], [entry("/d/new", 1)]).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.starts_with("foil-scan-cache 2 v/1\n"), "{now}");
+        assert_eq!(ScanCache::load(&p, "v/1").len(), 1);
     }
 
     #[test]

@@ -28,14 +28,18 @@ pub struct FolderCount {
     pub capped: bool,
 }
 
-/// What identifies one state of a file: size, modification time, inode.
-/// Taken during the walk; the scan cache compares it.
+/// What identifies one state of a file: size, modification time, inode and
+/// change time. Anyone can set the modification time back after writing to a
+/// file (`touch -d`); the change time is the kernel's own and moves with
+/// every write. Taken during the walk; the scan cache compares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
     pub size: u64,
     pub mtime: i64,
     pub nsec: i64,
     pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
 }
 
 impl FileStamp {
@@ -45,6 +49,8 @@ impl FileStamp {
             mtime: m.mtime(),
             nsec: m.mtime_nsec(),
             ino: m.ino(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
         }
     }
 }
@@ -574,6 +580,29 @@ mod tests {
             }
         }
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_file_written_over_with_its_time_put_back_has_another_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("f");
+        std::fs::write(&p, "good").unwrap();
+        let stamp = || FileStamp::of(&std::fs::metadata(&p).unwrap());
+        let before = stamp();
+        assert_eq!(before, stamp());
+        let was = std::fs::metadata(&p).unwrap().modified().unwrap();
+        // The kernel's clock for this moves every few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&p, "evil").unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(was).unwrap();
+        let after = stamp();
+        assert_eq!(
+            (after.size, after.mtime, after.nsec, after.ino),
+            (before.size, before.mtime, before.nsec, before.ino),
+            "all that can be put back is"
+        );
+        assert_ne!(after, before);
     }
 
     fn home_with(dirs: &[&str]) -> tempfile::TempDir {

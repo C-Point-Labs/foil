@@ -89,7 +89,7 @@ pub struct Warnings {
     #[serde(default)]
     pub missing: Vec<String>,
     /// Files skipped because they were found clean before and have not
-    /// changed since (same size, time and inode, same signatures).
+    /// changed since (same size, times and inode, same signatures).
     #[serde(default)]
     pub unchanged: u64,
     /// Files skipped because they are over the scanner's size limit.
@@ -3006,6 +3006,23 @@ mod tests {
             assert_eq!(r.outcome, Outcome::Clean, "{name:?}: {r:?}");
             assert_eq!(scan_for_real(&[dir], &cache).warnings.unchanged, 1);
         }
+        // Written over by a threat of the same size, its time put back.
+        let sly = t.join("sly");
+        std::fs::create_dir(&sly).unwrap();
+        std::fs::write(sly.join("f"), "a".repeat(EICAR.len())).unwrap();
+        let was = std::fs::metadata(sly.join("f"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let r = scan_for_real(std::slice::from_ref(&sly), &cache);
+        assert_eq!(r.outcome, Outcome::Clean);
+        std::fs::write(sly.join("f"), EICAR).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(sly.join("f"))
+            .unwrap();
+        f.set_modified(was).unwrap();
+        assert_eq!(scan_for_real(&[sly], &cache).outcome, Outcome::Infected);
         // A folder that is a link to one with a threat in it.
         std::fs::write(t.join("d0/e"), EICAR).unwrap();
         std::os::unix::fs::symlink(t.join("d0"), t.join("Downloads")).unwrap();
