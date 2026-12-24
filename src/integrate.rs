@@ -433,7 +433,7 @@ pub fn cli(args: &[String]) -> ExitCode {
             "remove" | "--no-menu" | "--no-bar" | "--no-watch"
         )
     }) {
-        eprintln!(
+        crate::err!(
             "foil: --integrate takes remove, --no-menu, --no-bar and --no-watch, not {unknown}"
         );
         return ExitCode::from(3);
@@ -442,19 +442,19 @@ pub fn cli(args: &[String]) -> ExitCode {
         return remove();
     }
     let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file()) else {
-        eprintln!("foil: could not find its own program to point the desktop at");
+        crate::err!("foil: could not find its own program to point the desktop at");
         return ExitCode::from(2);
     };
     let failed = std::cell::Cell::new(false);
     let fail = |what: &str, e: std::io::Error| {
         failed.set(true);
-        eprintln!("foil: could not add Foil to {what}: {e}");
+        crate::err!("foil: could not add Foil to {what}: {e}");
     };
 
     if has("--no-menu") {
         // Nor is it added later to a file manager that is new here.
         let _ = std::fs::remove_file(menus_path());
-        println!("File manager: left alone.");
+        crate::out!("File manager: left alone.");
     } else {
         let (folio, nautilus) = (has_folio(), has_nautilus());
         // The file managers that were dealt with, for `keep_up`.
@@ -463,7 +463,7 @@ pub fn cli(args: &[String]) -> ExitCode {
             match install_folio(&exe) {
                 Ok(()) => {
                     noted.push("Folio".to_string());
-                    println!(
+                    crate::out!(
                         "File manager: \"Scan With Foil\" is in Folio's right-click menu. A Folio window that is open shows it after F5."
                     )
                 }
@@ -475,13 +475,13 @@ pub fn cli(args: &[String]) -> ExitCode {
                 Ok(how) => {
                     noted.push("Files".to_string());
                     match how {
-                        InFiles::Menu => println!(
+                        InFiles::Menu => crate::out!(
                             "File manager: \"Scan With Foil\" is in the right-click menu of Files, in windows opened from now on."
                         ),
-                        InFiles::Scripts => println!(
+                        InFiles::Scripts => crate::out!(
                             "File manager: \"Scan With Foil\" is under Scripts in the right-click menu of Files."
                         ),
-                        InFiles::Taken(path) => println!(
+                        InFiles::Taken(path) => crate::out!(
                             "File manager: {} is not Foil's, so it was left as it is and Files has no \"Scan With Foil\".",
                             path.display()
                         ),
@@ -492,7 +492,7 @@ pub fn cli(args: &[String]) -> ExitCode {
         }
         let _ = note_menus(&menus_path(), &noted);
         if !folio && !nautilus {
-            println!(
+            crate::out!(
                 "File manager: neither Folio nor Files (Nautilus) is here. Any file manager that can run a program on what is selected can run: {} --menu",
                 exe.display()
             );
@@ -501,23 +501,23 @@ pub fn cli(args: &[String]) -> ExitCode {
 
     // The watch first: the mark then starts out with it running.
     if has("--no-watch") {
-        println!("Background watch: left as it is.");
+        crate::out!("Background watch: left as it is.");
     } else if !crate::settings::current().watch {
-        println!("Background watch: switched off in Foil's settings, so not started.");
+        crate::out!("Background watch: switched off in Foil's settings, so not started.");
     } else {
         match crate::watch::enable() {
-            Ok(()) => println!("{}", watch_line(crate::scan::can_scan())),
+            Ok(()) => crate::out!("{}", watch_line(crate::scan::can_scan())),
             Err(e) => {
                 failed.set(true);
-                eprintln!("foil: {e}");
+                crate::err!("foil: {e}");
             }
         }
     }
 
     if has("--no-bar") {
-        println!("Bar: left alone.");
+        crate::out!("Bar: left alone.");
     } else if !on_path("omarchy") {
-        println!("Bar: this is not Omarchy's shell, so there is no bar to add to.");
+        crate::out!("Bar: this is not Omarchy's shell, so there is no bar to add to.");
     } else {
         match install_bar(&exe) {
             Ok(fresh) => {
@@ -525,15 +525,15 @@ pub fn cli(args: &[String]) -> ExitCode {
                 // whether they take it off the bar, is theirs to decide.
                 let placed = bar_placed();
                 if !fresh && placed.exists() {
-                    println!("Bar: Foil's mark is up to date.");
+                    crate::out!("Bar: Foil's mark is up to date.");
                 } else if put_on_bar() {
                     let _ = std::fs::create_dir_all(crate::scan::state_dir())
                         .and_then(|()| std::fs::write(&placed, ""));
-                    println!(
+                    crate::out!(
                         "Bar: Foil's mark is on the bar. It shows which of Foil's three sheets needs you; a click opens Foil."
                     );
                 } else {
-                    println!(
+                    crate::out!(
                         "Bar: Foil's mark is installed, but the bar did not answer, so it is not on it yet. The next install puts it there."
                     );
                 }
@@ -552,7 +552,7 @@ fn remove() -> ExitCode {
     let mut failed = false;
     if let Err(e) = crate::watch::disable() {
         failed = true;
-        eprintln!("foil: {e}");
+        crate::err!("foil: {e}");
     }
     let bar = bar_dir();
     if bar.exists() {
@@ -563,7 +563,7 @@ fn remove() -> ExitCode {
         match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 failed = true;
-                eprintln!("foil: could not remove {}: {e}", dir.display());
+                crate::err!("foil: could not remove {}: {e}", dir.display());
             }
             _ => {}
         }
@@ -575,10 +575,10 @@ fn remove() -> ExitCode {
     for file in [nautilus_extension_path(), nautilus_script_path()] {
         if let Err(e) = remove_ours(&file) {
             failed = true;
-            eprintln!("foil: could not remove {}: {e}", file.display());
+            crate::err!("foil: could not remove {}: {e}", file.display());
         }
     }
-    println!(
+    crate::out!(
         "Removed Foil from the file manager's menu and the bar, and stopped its background watch."
     );
     if failed {

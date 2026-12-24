@@ -122,7 +122,8 @@ impl Scan {
     ) -> Scan {
         let end = match (stopped, r.outcome) {
             (true, _) => End::Stopped,
-            (false, Outcome::Clean) => End::Clean,
+            // What was left out is in the counts, and said with them.
+            (false, Outcome::Clean | Outcome::Incomplete) => End::Clean,
             (false, Outcome::Infected) => End::Threats,
             (false, Outcome::Failed) => End::Failed,
         };
@@ -248,7 +249,20 @@ impl Scan {
             format!("{}, ", files(self.files))
         };
         match self.end {
-            End::Clean => format!("{lead}: {count}no threats."),
+            End::Clean => match self.too_large + self.unreadable {
+                0 => format!("{lead}: {count}no threats."),
+                n if n >= self.files => {
+                    format!("{lead}: {count}none scanned, too large or unreadable.")
+                }
+                n => format!(
+                    "{lead}: {count}no threats found, but {} not scanned.",
+                    if n == 1 {
+                        "1 file was".to_string()
+                    } else {
+                        format!("{} were", files(n))
+                    }
+                ),
+            },
             End::Threats => format!("{lead}: {count}{}.", self.threat_words()),
             End::Failed => format!(
                 "Could not scan {what}: {}",

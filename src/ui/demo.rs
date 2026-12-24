@@ -119,7 +119,7 @@ pub fn model(variant: &str) -> Model {
                     "/home/demo/Downloads/installers/driver-backup.bin".into(),
                 ],
                 unreadable_count: 2,
-                missing: Vec::new(),
+                ..Default::default()
             };
         }
         "first" => first_run(&mut m),

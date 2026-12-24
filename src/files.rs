@@ -265,15 +265,15 @@ impl Went {
 
 /// What was chosen, as full paths: a file manager's script may name files
 /// from the folder it runs in.
-fn full_paths(paths: &[String]) -> Vec<PathBuf> {
+fn full_paths<P: AsRef<Path>>(paths: &[P]) -> Vec<PathBuf> {
     paths
         .iter()
-        .map(|p| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p)))
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.as_ref().to_path_buf()))
         .collect()
 }
 
 /// Scan what was chosen in the file manager, as every scan goes.
-fn scan_chosen(paths: &[String]) -> headless::Done {
+fn scan_chosen<P: AsRef<Path>>(paths: &[P]) -> headless::Done {
     let done = headless::scan(
         headless::Request {
             targets: full_paths(paths),
@@ -372,13 +372,17 @@ fn open_foil_when_needed(done: &headless::Done) -> Option<Missing> {
 
 /// `foil --menu PATH…`: what a file manager's "Scan With Foil" entry runs.
 /// Exit 0 when clean, 1 on a threat, 2 when it could not scan.
-pub fn menu_cli(paths: &[String]) -> ExitCode {
+pub fn menu_cli(paths: &[std::ffi::OsString]) -> ExitCode {
     if paths.is_empty() {
-        eprintln!("foil: --menu takes the files and folders to scan");
+        crate::err!("foil: --menu takes the files and folders to scan");
         return ExitCode::from(3);
     }
     let chosen = paths.to_vec();
-    let name = chosen_name(paths, &headless::home());
+    let shown: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let name = chosen_name(&shown, &headless::home());
     scan_and_tell(&name, move || scan_chosen(&chosen))
 }
 
@@ -392,13 +396,13 @@ pub fn list_cli(args: &[String]) -> ExitCode {
             return if desk::start_apart(&["--scan-list".into(), "--here".into()]) {
                 ExitCode::SUCCESS
             } else {
-                eprintln!("foil: could not start the scan");
+                crate::err!("foil: could not start the scan");
                 ExitCode::from(2)
             };
         }
         [here] if here == "--here" => {}
         _ => {
-            eprintln!("foil: --scan-list takes nothing else; foil --scan PATH… scans a folder");
+            crate::err!("foil: --scan-list takes nothing else; foil --scan PATH… scans a folder");
             return ExitCode::from(3);
         }
     }
@@ -480,7 +484,7 @@ fn scan_and_tell(name: &str, scan: impl FnOnce() -> headless::Done + Send + 'sta
         }
         None => w.note(&done.entry.subject(&home)),
     };
-    println!("{title}. {body}");
+    crate::out!("{title}. {body}");
     desk::tell(shown, &title, &body, urgency);
     match done.entry.end {
         End::Clean if !w.bad() => ExitCode::SUCCESS,
@@ -528,11 +532,11 @@ pub fn folio_cli(args: &[String]) -> ExitCode {
             None => json!([]),
         },
         _ => {
-            eprintln!("foil: --folio takes scan, places or details");
+            crate::err!("foil: --folio takes scan, places or details");
             return ExitCode::from(3);
         }
     };
-    println!("{out}");
+    headless::say_json_line(&out);
     ExitCode::SUCCESS
 }
 

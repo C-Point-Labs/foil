@@ -363,41 +363,41 @@ pub fn cli(args: &[String]) -> ExitCode {
         None => run(),
         Some("on") => match set(true) {
             Ok(()) => {
-                println!("Foil's background watch is on. It starts with every login.");
+                crate::out!("Foil's background watch is on. It starts with every login.");
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("foil: {e}");
+                crate::err!("foil: {e}");
                 ExitCode::from(2)
             }
         },
         Some("off") => match set(false) {
             Ok(()) => {
-                println!(
+                crate::out!(
                     "Foil's background watch is off. Foil now only checks while its window is open."
                 );
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("foil: {e}");
+                crate::err!("foil: {e}");
                 ExitCode::from(2)
             }
         },
         Some("pause") => match pause() {
             Ok(()) => {
-                println!(
+                crate::out!(
                     "Foil checks no files until you resume (foil --watch resume). What comes in is checked then."
                 );
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("foil: {e}");
+                crate::err!("foil: {e}");
                 ExitCode::from(2)
             }
         },
         Some("resume") => match resume() {
             Ok(was) => {
-                println!(
+                crate::out!(
                     "{}",
                     if was {
                         "Foil checks files again, those that came in meanwhile first."
@@ -408,7 +408,7 @@ pub fn cli(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("foil: {e}");
+                crate::err!("foil: {e}");
                 ExitCode::from(2)
             }
         },
@@ -423,7 +423,7 @@ pub fn cli(args: &[String]) -> ExitCode {
         }
         Some("status") => {
             for line in facts() {
-                println!("{line}");
+                crate::out!("{line}");
             }
             match state() {
                 State::Running | State::Paused(_) => ExitCode::SUCCESS,
@@ -431,7 +431,7 @@ pub fn cli(args: &[String]) -> ExitCode {
             }
         }
         Some(other) => {
-            eprintln!("foil: --watch takes on, off, status, pause or resume, not {other}");
+            crate::err!("foil: --watch takes on, off, status, pause or resume, not {other}");
             ExitCode::from(3)
         }
     }
@@ -1042,7 +1042,7 @@ struct Watcher {
 /// `foil --watch`: watch until told to stop.
 pub fn run() -> ExitCode {
     if !crate::settings::current().watch {
-        println!("The background watch is switched off in Foil's settings.");
+        crate::out!("The background watch is switched off in Foil's settings.");
         return ExitCode::SUCCESS;
     }
     // One watch at a time. A look at the lock by another Foil lasts a
@@ -1062,7 +1062,7 @@ pub fn run() -> ExitCode {
     let lock = match lock {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("foil: could not start the background watch: {e}");
+            crate::err!("foil: could not start the background watch: {e}");
             return ExitCode::from(2);
         }
     };
@@ -1075,13 +1075,13 @@ pub fn run() -> ExitCode {
         std::thread::sleep(Duration::from_millis(200));
     }
     if !held {
-        println!("Foil's background watch is already running.");
+        crate::out!("Foil's background watch is already running.");
         return ExitCode::SUCCESS;
     }
 
     // A file manager that came after Foil was installed gets its entry.
     for name in crate::integrate::keep_up() {
-        println!("Added \"Scan With Foil\" to {name}, which is new on this computer.");
+        crate::out!("Added \"Scan With Foil\" to {name}, which is new on this computer.");
         if crate::settings::current().notifications {
             crate::desk::tell(
                 None,

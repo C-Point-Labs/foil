@@ -925,12 +925,12 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     let request = match args.split_first() {
         Some((verb, [])) if verb == "--firewall" => {
             for line in facts(&crate::net::snapshot()) {
-                println!("{line}");
+                crate::out!("{line}");
             }
             return ExitCode::SUCCESS;
         }
         Some((verb, _)) if verb == "--firewall" => Err("--firewall takes nothing more.".into()),
-        Some((verb, rest)) if verb == "--block" && !rest.is_empty() => {
+        Some((verb, rest)) if verb == "--block" && !rest.is_empty() && rest != ["--keep"] => {
             let keep = rest[0] == "--keep";
             parse(&rest[usize::from(keep)..]).map(|targets| Request::Block { keep, targets })
         }
@@ -940,7 +940,14 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
         }
         _ => Err("Name what to block or unblock: an address, or a port like 8080/tcp.".into()),
     };
-    let done = request.and_then(|r| {
+    let r = match request {
+        Ok(r) => r,
+        Err(wrong) => {
+            crate::err!("foil: {wrong}");
+            return ExitCode::from(crate::WRONG_USE);
+        }
+    };
+    let run = || {
         let p = preview(&r)?;
         for line in p
             .commands
@@ -948,28 +955,28 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
             .map(|c| format!("will run: {c}"))
             .chain(p.notes.clone())
         {
-            println!("{line}");
+            crate::out!("{line}");
         }
         if p.commands.is_empty() {
             return Ok(vec![]);
         }
         if p.set_up {
-            println!(
+            crate::out!(
                 "First use: Foil sets up its firewall helper first, so your password is asked twice."
             );
         }
         apply(&r)
-    });
-    match done {
+    };
+    match run() {
         Ok(notes) => {
             for n in notes {
-                println!("{n}");
+                crate::out!("{n}");
             }
-            println!("Done.");
+            crate::out!("Done.");
             ExitCode::SUCCESS
         }
         Err(sentence) => {
-            eprintln!("foil: {sentence}");
+            crate::err!("foil: {sentence}");
             ExitCode::from(2)
         }
     }

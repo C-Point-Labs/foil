@@ -1582,23 +1582,27 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     let r = latest();
     let bad = r.counted().next().is_some() || !r.preload_all.is_empty();
     if json {
-        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        crate::headless::say_json(&r);
     } else {
-        println!(
+        let mut out = Vec::new();
+        out.push(format!(
             "{} programs running; of {} only the name and command line could be checked (other users').",
             r.running, r.partly
-        );
+        ));
         if !r.packages {
-            println!(
+            out.push(
                 "No package list: programs in the system folders were not checked against it."
+                    .to_string(),
             );
         }
         for lib in &r.preload_all {
-            println!("! /etc/ld.so.preload forces {lib} into every program");
+            out.push(format!(
+                "! /etc/ld.so.preload forces {lib} into every program"
+            ));
         }
         let shown: Vec<&Program> = r.with_signs().filter(|s| all || s.counts()).collect();
         if shown.is_empty() {
-            println!("No program looks suspicious.");
+            out.push("No program looks suspicious.".to_string());
         }
         for s in shown {
             let mark = match (s.expected, s.standing) {
@@ -1607,30 +1611,37 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
                 (_, Some(Standing::Doubtful)) => "doubtful",
                 _ => "unusual",
             };
-            println!("\n{} (pid {}, {}) — {mark}", s.name, s.pid, s.user);
+            out.push(String::new());
+            out.push(format!("{} (pid {}, {}) — {mark}", s.name, s.pid, s.user));
             if let Some(e) = &s.exe {
-                println!("  program: {e}");
+                out.push(format!("  program: {e}"));
             }
             if !s.args.is_empty() {
-                println!("  command: {}", crate::ai::clean(&s.command_line()));
+                // Command lines run to thousands of characters: the start does.
+                out.push(format!(
+                    "  command: {}",
+                    crate::ai::clean(&s.command_line())
+                ));
             }
             for sign in &s.signs {
                 let w = match sign.weight() {
                     Weight::Strong => "strong",
                     Weight::Notable => "notable",
                 };
-                println!("  - {} ({w}): {}", sign.title(), sign.detail());
+                out.push(format!("  - {} ({w}): {}", sign.title(), sign.detail()));
             }
             for r in &s.remotes {
-                println!("  connected to {r}");
+                out.push(format!("  connected to {r}"));
             }
         }
         let more = r.with_signs().filter(|s| !s.counts()).count();
         if !all && more > 0 {
-            println!(
-                "\n{more} more with a single notable sign or marked expected: foil --processes --all"
-            );
+            out.push(String::new());
+            out.push(format!(
+                "{more} more with a single notable sign or marked expected: foil --processes --all"
+            ));
         }
+        crate::headless::say(&out);
     }
     if bad {
         std::process::ExitCode::from(1)

@@ -28,14 +28,18 @@ pub struct FolderCount {
     pub capped: bool,
 }
 
-/// What identifies one state of a file: size, modification time, inode.
-/// Taken during the walk; the scan cache compares it.
+/// What identifies one state of a file: size, modification time, inode and
+/// change time. Anyone can set the modification time back after writing to a
+/// file (`touch -d`); the change time is the kernel's own and moves with
+/// every write. Taken during the walk; the scan cache compares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
     pub size: u64,
     pub mtime: i64,
     pub nsec: i64,
     pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
 }
 
 impl FileStamp {
@@ -45,6 +49,8 @@ impl FileStamp {
             mtime: m.mtime(),
             nsec: m.mtime_nsec(),
             ino: m.ino(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
         }
     }
 }
@@ -56,12 +62,17 @@ pub struct Listing {
     pub files: Vec<(PathBuf, FileStamp)>,
     /// Sockets, pipes and device files: never sent to the scanner.
     pub special: u64,
+    /// Files that could not be looked at and folders that could not be
+    /// opened, with whether it is a folder. Each counts as one file, so
+    /// what is in there is never taken for scanned.
+    pub unread: Vec<(PathBuf, bool)>,
 }
 
 impl Listing {
     fn push(&mut self, path: PathBuf, meta: Option<std::fs::Metadata>) {
-        if let Some(m) = meta {
-            self.files.push((path, FileStamp::of(&m)));
+        match meta {
+            Some(m) => self.files.push((path, FileStamp::of(&m))),
+            None => self.unread.push((path, false)),
         }
     }
 }
@@ -169,8 +180,19 @@ impl Walker<'_> {
             children: Vec::new(),
             capped: false,
         };
-        let Ok(meta) = std::fs::symlink_metadata(target) else {
-            return out;
+        // The target itself may be a link (`~/Downloads` on another disk):
+        // it was asked for by name, so it is followed. Links inside are not.
+        let meta = match std::fs::metadata(target) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    out.files = 1;
+                    if let Some(l) = list {
+                        l.unread.push((target.to_path_buf(), true));
+                    }
+                }
+                return out;
+            }
         };
         if meta.is_file() {
             out.files = 1;
@@ -186,7 +208,14 @@ impl Walker<'_> {
         let dev = meta.dev();
         let mut loose = 0;
         let mut subdirs = Vec::new();
-        for entry in read_sorted(target) {
+        let (entries, whole) = read_sorted(target);
+        if !whole {
+            loose += 1;
+            if let Some(l) = list.as_deref_mut() {
+                l.unread.push((target.to_path_buf(), true));
+            }
+        }
+        for entry in entries {
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_file() {
                 if *budget == 0 {
@@ -245,7 +274,14 @@ impl Walker<'_> {
                 continue;
             }
             (self.tick)(*budget, &d);
-            for entry in read_sorted(&d) {
+            let (entries, whole) = read_sorted(&d);
+            if !whole {
+                *n += 1;
+                if let Some(l) = list.as_deref_mut() {
+                    l.unread.push((d.clone(), true));
+                }
+            }
+            for entry in entries {
                 // DirEntry::file_type does not follow symlinks.
                 let Ok(ft) = entry.file_type() else { continue };
                 if ft.is_file() {
@@ -273,12 +309,24 @@ impl Walker<'_> {
     }
 }
 
-fn read_sorted(dir: &Path) -> Vec<std::fs::DirEntry> {
-    let mut v: Vec<_> = std::fs::read_dir(dir)
-        .map(|r| r.flatten().collect())
-        .unwrap_or_default();
+/// What is in `dir`, by name, and whether that is all of it: false when the
+/// folder could not be read (one that is gone holds nothing).
+fn read_sorted(dir: &Path) -> (Vec<std::fs::DirEntry>, bool) {
+    let mut v = Vec::new();
+    let mut whole = true;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for e in entries {
+                match e {
+                    Ok(e) => v.push(e),
+                    Err(_) => whole = false,
+                }
+            }
+        }
+        Err(e) => whole = e.kind() == std::io::ErrorKind::NotFound,
+    }
     v.sort_by_key(|e| e.file_name());
-    v
+    (v, whole)
 }
 
 // ---------------------------------------------------------------- the list
@@ -501,6 +549,60 @@ mod tests {
         assert_eq!(c.children.iter().map(|c| c.1).sum::<u64>(), c.files);
         assert_eq!(list.len(), 5);
         assert!(!c.capped);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_is_noted_and_a_linked_target_is_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        touch(&t.join("real/sub/a"));
+        std::os::unix::fs::symlink(t.join("real"), t.join("link")).unwrap();
+        let look = |p: &Path| {
+            let mut list = Listing::default();
+            let c = count_except(p, &mut 100, Some(&mut list), &[], &|_, _| {});
+            (c.files, list)
+        };
+        let (n, list) = look(&t.join("link"));
+        assert_eq!(n, 1);
+        assert_eq!(list.files[0].0, t.join("link/sub/a"));
+        let closed = t.join("real/sub");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root opens everything.
+        if std::fs::read_dir(&closed).is_err() {
+            for (target, at) in [
+                (t.join("real"), closed.clone()),
+                (closed.clone(), closed.clone()),
+            ] {
+                let (n, list) = look(&target);
+                assert_eq!(list.unread, [(at, true)]);
+                assert_eq!((n, list.files.len()), (1, 0));
+            }
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_file_written_over_with_its_time_put_back_has_another_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("f");
+        std::fs::write(&p, "good").unwrap();
+        let stamp = || FileStamp::of(&std::fs::metadata(&p).unwrap());
+        let before = stamp();
+        assert_eq!(before, stamp());
+        let was = std::fs::metadata(&p).unwrap().modified().unwrap();
+        // The kernel's clock for this moves every few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&p, "evil").unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(was).unwrap();
+        let after = stamp();
+        assert_eq!(
+            (after.size, after.mtime, after.nsec, after.ino),
+            (before.size, before.mtime, before.nsec, before.ino),
+            "all that can be put back is"
+        );
+        assert_ne!(after, before);
     }
 
     fn home_with(dirs: &[&str]) -> tempfile::TempDir {

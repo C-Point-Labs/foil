@@ -61,7 +61,11 @@ impl Finding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
+    /// Every file was scanned (or is unchanged since it was) and is fine.
     Clean,
+    /// Nothing was found, but not every file was scanned: some could not be
+    /// read or are too large (`Warnings::left_out`). Never called clean.
+    Incomplete,
     Infected,
     Failed,
 }
@@ -77,16 +81,23 @@ pub struct Warnings {
     /// How many files could not be read in all.
     #[serde(default)]
     pub unreadable_count: u64,
+    /// How many of those are folders that could not be opened: nothing in
+    /// them was scanned.
+    #[serde(default)]
+    pub unreadable_folders: u64,
     /// Folders in the list that no longer exist, so were not scanned.
     #[serde(default)]
     pub missing: Vec<String>,
     /// Files skipped because they were found clean before and have not
-    /// changed since (same size, time and inode, same signatures).
+    /// changed since (same size, times and inode, same signatures).
     #[serde(default)]
     pub unchanged: u64,
     /// Files skipped because they are over the scanner's size limit.
     #[serde(default)]
     pub too_large: u64,
+    /// Which those are; at most `MAX_LISTED`.
+    #[serde(default)]
+    pub oversized: Vec<String>,
     /// Sockets, pipes and device files, which hold nothing to scan.
     #[serde(default)]
     pub special: u64,
@@ -95,6 +106,11 @@ pub struct Warnings {
 impl Warnings {
     pub fn is_empty(&self) -> bool {
         *self == Warnings::default()
+    }
+
+    /// Files that are there and were not scanned.
+    pub fn left_out(&self) -> u64 {
+        self.unreadable_count + self.too_large
     }
 
     /// Plain sentences for the window, one per kind of warning.
@@ -121,12 +137,21 @@ impl Warnings {
         }
         match self.unreadable_count {
             0 => {}
+            1 if self.unreadable_folders > 0 => out.push(format!(
+                "1 folder could not be opened, so nothing in it was scanned: {}.",
+                self.unreadable.first().map_or("", String::as_str)
+            )),
             1 => out.push(format!(
                 "1 file could not be read: {}. It may have been removed during the scan, still be downloading, or belong to another user.",
                 self.unreadable.first().map_or("", String::as_str)
             )),
             n => out.push(format!(
-                "{n} files could not be read. They may have been removed during the scan, still be downloading, or belong to another user."
+                "{n} files could not be read. They may have been removed during the scan, still be downloading, or belong to another user.{}",
+                match self.unreadable_folders {
+                    0 => String::new(),
+                    1 => " 1 of them is a folder, and nothing in it was scanned.".into(),
+                    f => format!(" {f} of them are folders, and nothing in those was scanned."),
+                }
             )),
         }
         match self.missing.as_slice() {
@@ -407,30 +432,21 @@ pub enum Line<'a> {
     Other,
 }
 
-/// Classify one line of clamscan or clamdscan output (stdout or stderr).
+/// Classify one line of clamscan or clamdscan output (stdout or stderr). A
+/// name may end in a space and may itself read as a result ("x: OK"), so
+/// nothing is trimmed off it and what the line starts with goes first.
 pub fn classify(line: &[u8]) -> Line<'_> {
-    let line = line.trim_ascii();
-    for ok in [&b": OK"[..], b": Empty file"] {
-        if let Some(path) = line.strip_suffix(ok) {
-            return Line::Ok(path);
-        }
-    }
-    if let Some(rest) = line.strip_suffix(b" FOUND")
-        && let Some(at) = rest.windows(2).rposition(|w| w == b": ")
-    {
-        return Line::Found(
-            &rest[..at],
-            String::from_utf8_lossy(&rest[at + 2..]).into_owned(),
-        );
-    }
     if let Some(path) = line.strip_prefix(b"ERROR: Can't access file ") {
         return Line::Unreadable(path);
     }
-    if let Some(at) = find(line, b"lstat() failed") {
-        let after = &line[at..];
-        if let Some(on) = find(after, b"on: ") {
-            return Line::Unreadable(after[on + 4..].trim_ascii());
-        }
+    let message = [&b"ERROR"[..], b"WARNING", b"LibClamAV"]
+        .iter()
+        .any(|m| line.starts_with(m));
+    if !message && let Some(result) = result_line(line) {
+        return result;
+    }
+    if message && let Some(at) = find(line, b"lstat() failed on: ") {
+        return Line::Unreadable(&line[at + b"lstat() failed on: ".len()..]);
     }
     let body = line
         .strip_suffix(b" ERROR")
@@ -460,6 +476,21 @@ pub fn classify(line: &[u8]) -> Line<'_> {
         return Line::Error(String::from_utf8_lossy(line).into_owned());
     }
     Line::Other
+}
+
+/// `PATH: OK` or `PATH: Signature FOUND`.
+fn result_line(line: &[u8]) -> Option<Line<'_>> {
+    for ok in [&b": OK"[..], b": Empty file"] {
+        if let Some(path) = line.strip_suffix(ok) {
+            return Some(Line::Ok(path));
+        }
+    }
+    let rest = line.strip_suffix(b" FOUND")?;
+    let at = rest.windows(2).rposition(|w| w == b": ")?;
+    Some(Line::Found(
+        &rest[..at],
+        String::from_utf8_lossy(&rest[at + 2..]).into_owned(),
+    ))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -563,19 +594,22 @@ pub fn parse_output(stdout: &[u8], stderr: &[u8]) -> Tally {
 
 /// The outcome of a scan from the scanner's exit code (0 clean, 1 virus
 /// found, 2 error; `None` when killed by a signal) and what its output
-/// said. An exit 2 caused only by files that could not be read is a clean
-/// scan with warnings. Returns an error sentence to add, if any.
+/// said. `unreadable` files explain an exit 2; with any file `left_out`
+/// (those, and the ones too large to scan) a scan that found nothing is
+/// incomplete, never clean. Returns an error sentence to add, if any.
 pub fn conclude(
     code: Option<i32>,
     findings: usize,
     errors: &[String],
     unreadable: u64,
+    left_out: u64,
     engine: &str,
 ) -> (Outcome, Option<String>) {
     match code {
         _ if findings > 0 => (Outcome::Infected, None),
-        Some(0) => (Outcome::Clean, None),
-        Some(2) if errors.is_empty() && unreadable > 0 => (Outcome::Clean, None),
+        Some(0) if left_out == 0 => (Outcome::Clean, None),
+        Some(0) => (Outcome::Incomplete, None),
+        Some(2) if errors.is_empty() && unreadable > 0 => (Outcome::Incomplete, None),
         Some(2) if errors.is_empty() => (
             Outcome::Failed,
             Some(format!("{engine} exited with an error")),
@@ -1011,6 +1045,202 @@ pub fn merge_codes(codes: &[Option<i32>]) -> Option<i32> {
     Some(codes.into_iter().max().unwrap_or(0))
 }
 
+// ------------------------------------------------------- names and output
+
+/// A folder or file to scan: as it was asked for and is reported, and where
+/// it really is. The scanner is only given real paths: clamdscan answers
+/// "OK" for a symbolic link without looking at what it leads to, and prints
+/// a path without the links in it.
+#[derive(Debug, Clone, PartialEq)]
+struct Place {
+    shown: PathBuf,
+    real: PathBuf,
+}
+
+impl Place {
+    fn of(abs: PathBuf) -> Place {
+        let real = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+        // What a link to one file leads to is what is scanned, flagged and
+        // moved to quarantine, so that is what the report names.
+        let link_to_file = abs.is_symlink() && !real.is_dir();
+        let winding = abs
+            .components()
+            .any(|c| c == std::path::Component::ParentDir);
+        Place {
+            shown: if link_to_file || winding {
+                real.clone()
+            } else {
+                abs
+            },
+            real,
+        }
+    }
+}
+
+/// `path` with the longest `from` it lies in replaced by its `to`.
+fn rebase<'a>(path: &Path, roots: impl Iterator<Item = (&'a Path, &'a Path)>) -> PathBuf {
+    roots
+        .filter_map(|(from, to)| Some((from, to, path.strip_prefix(from).ok()?)))
+        .max_by_key(|(from, ..)| from.as_os_str().len())
+        .map_or_else(
+            || path.to_path_buf(),
+            |(_, to, rest)| {
+                if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                }
+            },
+        )
+}
+
+fn real_path(places: &[Place], shown: &Path) -> PathBuf {
+    rebase(shown, places.iter().map(|p| (&*p.shown, &*p.real)))
+}
+
+fn shown_path(places: &[Place], real: &Path) -> PathBuf {
+    rebase(real, places.iter().map(|p| (&*p.real, &*p.shown)))
+}
+
+/// Longer paths do not fit on a line of the scanner's file list (it reads
+/// 1,024 bytes at a time).
+const MAX_LIST_LINE: usize = 1000;
+
+/// Whether a path can go in a file list, which is one path per line and
+/// loses a carriage return at the end. Any other path is given to the
+/// scanner as an argument of its own, see `answers`.
+fn fits_in_list(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let b = path.as_os_str().as_bytes();
+    b.len() < MAX_LIST_LINE && !b.iter().any(u8::is_ascii_control)
+}
+
+/// `paths` in parts that each fit on one command line.
+fn argument_parts(paths: &[PathBuf]) -> Vec<&[PathBuf]> {
+    const FILES: usize = 200;
+    const BYTES: usize = 100_000;
+    let mut out = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        let len = p.as_os_str().len() + 1;
+        if i > from && (i - from == FILES || bytes + len > BYTES) {
+            out.push(&paths[from..i]);
+            (from, bytes) = (i, 0);
+        }
+        bytes += len;
+    }
+    if from < paths.len() {
+        out.push(&paths[from..]);
+    }
+    out
+}
+
+/// What the scanner printed (stdout) about the files it was given as
+/// arguments, in the order they were given. Names here may hold line breaks
+/// and anything that looks like a result, so the output is not read by the
+/// line: each answer has to start with the exact path it is about.
+/// `Unreadable` for a file without an answer, or with any other than fine
+/// or found.
+fn answers<'a>(out: &[u8], given: &'a [PathBuf]) -> Vec<Line<'a>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut rest = out;
+    given
+        .iter()
+        .map(|p| {
+            let path = p.as_os_str().as_bytes();
+            let Some(said) = rest.strip_prefix(path).and_then(|r| r.strip_prefix(b": ")) else {
+                return Line::Unreadable(path);
+            };
+            let end = said.iter().position(|b| *b == b'\n').unwrap_or(said.len());
+            rest = said.get(end + 1..).unwrap_or_default();
+            match &said[..end] {
+                b"OK" | b"Empty file" => Line::Ok(path),
+                v => match v.strip_suffix(b" FOUND") {
+                    Some(sig) => Line::Found(path, String::from_utf8_lossy(sig).into_owned()),
+                    None => Line::Unreadable(path),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Puts results back together when the scanner walks the folders itself and
+/// a name with a line break spreads one over several lines. A line that
+/// does not start as a result does (with a scanned folder, or as a message)
+/// belongs to the one before; so does one that together with it names a
+/// file that is there.
+struct Joiner {
+    roots: Vec<Vec<u8>>,
+    held: Option<Vec<u8>>,
+}
+
+impl Joiner {
+    fn new(roots: &[PathBuf]) -> Joiner {
+        use std::os::unix::ffi::OsStrExt;
+        Joiner {
+            roots: roots
+                .iter()
+                .map(|r| r.as_os_str().as_bytes().to_vec())
+                .collect(),
+            held: None,
+        }
+    }
+
+    /// Take in a line; returns the result before it, once that is whole.
+    fn push(&mut self, line: &[u8]) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(held) = &mut self.held {
+            let mut joined = held.clone();
+            joined.push(b'\n');
+            joined.extend_from_slice(line);
+            let starts = self.roots.iter().any(|r| line.starts_with(r))
+                || [&b"ERROR: "[..], b"WARNING: ", b"LibClamAV"]
+                    .iter()
+                    .any(|m| line.starts_with(m));
+            let there = || match classify(&joined) {
+                Line::Ok(p) | Line::Found(p, _) | Line::Unreadable(p) => {
+                    std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(p)).is_ok()
+                }
+                _ => false,
+            };
+            if !starts || there() {
+                *held = joined;
+                return None;
+            }
+        }
+        self.held.replace(line.to_vec())
+    }
+}
+
+/// The lists of files written for one run of the scanner, deleted when it
+/// is over, however it ends.
+#[derive(Default)]
+struct Lists(Vec<PathBuf>);
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        for l in &self.0 {
+            let _ = std::fs::remove_file(l);
+        }
+    }
+}
+
+/// The scanner, set to say one thing about every file it is given.
+fn per_file_command(engine: Engine) -> Command {
+    match engine {
+        Engine::Daemon => {
+            let mut c = Command::new("clamdscan");
+            c.args(["--fdpass", "--no-summary"]);
+            c
+        }
+        Engine::Standalone => {
+            let mut c = Command::new("clamscan");
+            c.args(["--no-summary", "--max-filesize=100M", "--max-scansize=400M"]);
+            c
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the scan
 
 /// Run a scan, reporting progress and stopping early when `stop` is set.
@@ -1051,15 +1281,18 @@ fn run_in(
     use std::os::unix::ffi::OsStrExt;
     let started = std::time::Instant::now();
     let mut warnings = Warnings::default();
-    let mut present = Vec::new();
+    let mut places: Vec<Place> = Vec::new();
     for t in targets {
         let abs = std::path::absolute(t).unwrap_or_else(|_| t.clone());
-        if std::fs::symlink_metadata(&abs).is_ok() {
-            present.push(abs);
-        } else {
-            warnings.missing.push(t.display().to_string());
+        match std::fs::metadata(&abs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warnings.missing.push(t.display().to_string());
+            }
+            // One that is there but cannot be looked at is counted as such.
+            _ => places.push(Place::of(abs)),
         }
     }
+    let present: Vec<PathBuf> = places.iter().map(|p| p.shown.clone()).collect();
     let paths: Vec<String> = present.iter().map(|p| p.display().to_string()).collect();
     let failed = |engine: &str, errors: Vec<String>, folders, warnings| ScanReport {
         time: now(),
@@ -1163,48 +1396,80 @@ fn run_in(
     );
     meter.per_file = complete || engine == Engine::Standalone;
     let mut clean: Vec<(Vec<u8>, FileStamp)> = Vec::new();
+    // By their real paths, which is how the scanner names them.
     let mut to_scan: Vec<PathBuf> = Vec::new();
-    let mut pending: std::collections::HashMap<Vec<u8>, FileStamp> = Default::default();
+    // Every file that needs a result, with whether it has one. What is left
+    // without one when the scanner is done was not scanned.
+    let mut pending: std::collections::HashMap<Vec<u8>, (FileStamp, bool)> = Default::default();
+    let too_large = |w: &mut Warnings, meter: &mut Meter, path: &Path, size: u64| {
+        meter.done(path.as_os_str().as_bytes(), size, Done::Skipped);
+        w.too_large += 1;
+        if w.oversized.len() < MAX_LISTED {
+            w.oversized.push(path.display().to_string());
+        }
+    };
     for (p, s) in listing.files {
         let bytes = p.as_os_str().as_bytes();
         if cache.unchanged(&p, &s) {
             meter.done(bytes, s.size, Done::Unchanged);
             clean.push((bytes.to_vec(), s));
         } else if limits.max_file_size.is_some_and(|m| s.size > m) {
-            meter.done(bytes, s.size, Done::Skipped);
-            warnings.too_large += 1;
+            too_large(&mut warnings, &mut meter, &p, s.size);
         } else {
-            pending.insert(bytes.to_vec(), s);
-            to_scan.push(p);
+            let real = real_path(&places, &p);
+            let new = pending
+                .insert(real.as_os_str().as_bytes().to_vec(), (s, false))
+                .is_none();
+            if new {
+                to_scan.push(real);
+            } else {
+                // Inside two of the folders: scanned once, counted in both.
+                meter.done(bytes, s.size, Done::Unchanged);
+                meter.p.unchanged -= 1;
+            }
         }
     }
     drop(cache);
     warnings.unchanged = meter.p.unchanged;
     warnings.special = listing.special;
     meter.p.skipped += listing.special;
+    // Folders the walk could not open, files it could not look at.
+    let mut unread = Tally::default();
+    for (p, is_folder) in &listing.unread {
+        let path = p.as_os_str().as_bytes();
+        if unread.take(&Line::Unreadable(path)) {
+            warnings.unreadable_folders += u64::from(*is_folder);
+            meter.done(path, 0, Done::Unreadable);
+        }
+    }
     progress(meter.snapshot(started.elapsed().as_secs_f64()));
 
-    let (tally, code, stopped) = loop {
-        // A file list lets the scanner report per file and leaves out what
-        // needs no scan; without one (the walk was capped) the scanner
-        // walks the folders itself.
-        let mut lists = Vec::new();
+    let (mut tally, code, stopped) = loop {
+        // Told by name, the scanner reports per file and leaves out what
+        // needs no scan; when the walk was capped it walks the folders
+        // itself.
+        let mut lists = Lists::default();
+        let mut by_argument: Vec<PathBuf> = Vec::new();
         let cmds: Vec<Command> = if complete {
+            let (listed, odd): (Vec<PathBuf>, Vec<PathBuf>) =
+                to_scan.iter().cloned().partition(|p| fits_in_list(p));
+            by_argument = odd;
+            // A name that another one starts with comes after it, so the
+            // answer to the longer one is never read as that of the shorter.
+            by_argument
+                .sort_unstable_by(|a, b| b.as_os_str().as_bytes().cmp(a.as_os_str().as_bytes()));
             let parts = match engine {
                 Engine::Daemon => {
                     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-                    split_chunks(&to_scan, workers(cpus, limits.max_threads, to_scan.len()))
+                    split_chunks(&listed, workers(cpus, limits.max_threads, listed.len()))
                 }
-                Engine::Standalone => vec![&to_scan[..]],
+                Engine::Standalone => vec![&listed[..]],
             };
             let mut cmds = Vec::new();
-            for (i, part) in parts.into_iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-                let list = match write_file_list(part, i) {
+            for part in parts.into_iter().filter(|p| !p.is_empty()) {
+                let list = match write_file_list(part) {
                     Ok(l) => l,
                     Err(e) => {
-                        for l in &lists {
-                            let _ = std::fs::remove_file(l);
-                        }
                         return failed(
                             engine.label(),
                             vec![format!("Could not write the list of files to scan: {e}")],
@@ -1213,50 +1478,95 @@ fn run_in(
                         );
                     }
                 };
-                let mut c = match engine {
-                    Engine::Daemon => {
-                        let mut c = Command::new("clamdscan");
-                        c.args(["--fdpass", "--no-summary"]);
-                        c
-                    }
-                    Engine::Standalone => {
-                        let mut c = Command::new("clamscan");
-                        c.args(["--no-summary", "--max-filesize=100M", "--max-scansize=400M"]);
-                        c
-                    }
-                };
+                let mut c = per_file_command(engine);
                 c.arg(format!("--file-list={}", list.display()));
-                lists.push(list);
+                lists.0.push(list);
                 cmds.push(c);
             }
             cmds
         } else {
-            command_for(engine, &present, &skip).into_iter().collect()
+            let real: Vec<PathBuf> = places.iter().map(|p| p.real.clone()).collect();
+            command_for(engine, &real, &skip).into_iter().collect()
         };
         let mut tally = Tally::default();
-        let result = stream_all(cmds, stop, |line| {
-            let l = classify(line);
-            if tally.take(&l) {
-                let (path, how) = match &l {
-                    Line::Ok(p) => (*p, Done::Clean),
-                    Line::Found(p, _) => (*p, Done::Found),
-                    Line::Unreadable(p) => (*p, Done::Unreadable),
-                    _ => unreachable!("only per-file lines count"),
-                };
-                let stamp = pending.remove(path);
-                if how == Done::Clean
-                    && let Some(s) = stamp
-                {
-                    clean.push((path.to_vec(), s));
+        let mut take = |tally: &mut Tally, l: &Line| {
+            let (path, how) = match l {
+                Line::Ok(p) => (*p, Done::Clean),
+                Line::Found(p, _) => (*p, Done::Found),
+                Line::Unreadable(p) => (*p, Done::Unreadable),
+                _ => {
+                    tally.take(l);
+                    return;
                 }
-                meter.done(path, stamp.map_or(0, |s| s.size), how);
+            };
+            let entry = pending.get_mut(path);
+            // The scanner stumbled over a name that is not one of the files
+            // it was given; the file that is meant stays without a result.
+            if complete && entry.is_none() && how != Done::Found {
+                return;
+            }
+            let shown = shown_path(&places, Path::new(std::ffi::OsStr::from_bytes(path)));
+            let shown = shown.as_os_str().as_bytes();
+            if tally.take(&match l {
+                Line::Ok(_) => Line::Ok(shown),
+                Line::Found(_, sig) => Line::Found(shown, sig.clone()),
+                _ => Line::Unreadable(shown),
+            }) {
+                let mut size = 0;
+                if let Some((stamp, answered)) = entry {
+                    *answered = true;
+                    size = stamp.size;
+                    if how == Done::Clean {
+                        clean.push((shown.to_vec(), *stamp));
+                    }
+                }
+                meter.done(shown, size, how);
             }
             if due() {
                 progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
+        };
+        let mut joiner = Joiner::new(&places.iter().map(|p| p.real.clone()).collect::<Vec<_>>());
+        let mut result = stream_all(cmds, stop, |from, line| {
+            if complete || from == Source::Stderr {
+                take(&mut tally, &classify(line));
+            } else if let Some(whole) = joiner.push(line) {
+                take(&mut tally, &classify(&whole));
+            }
         });
-        for l in &lists {
-            let _ = std::fs::remove_file(l);
+        if let Some(last) = joiner.held.take() {
+            take(&mut tally, &classify(&last));
+        }
+        drop(lists);
+        // The files a list cannot name, one command after the other.
+        for part in argument_parts(&by_argument) {
+            let Ok(Some(codes)) = &mut result else { break };
+            if tally.daemon_unreachable() {
+                break;
+            }
+            let mut c = per_file_command(engine);
+            c.arg("--").args(part);
+            let mut out = Vec::new();
+            match stream_all(vec![c], stop, |from, line| match from {
+                Source::Stdout => {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                }
+                // Paths are only taken from the answers.
+                Source::Stderr => {
+                    if let l @ Line::Error(_) = classify(line) {
+                        take(&mut tally, &l);
+                    }
+                }
+            }) {
+                Ok(Some(more)) => codes.extend(more),
+                other => result = other,
+            }
+            if matches!(result, Ok(Some(_))) && !tally.daemon_unreachable() {
+                for l in answers(&out, part) {
+                    take(&mut tally, &l);
+                }
+            }
         }
         match result {
             Ok(None) => break (tally, None, true),
@@ -1272,6 +1582,19 @@ fn run_in(
                 // Shown in the window: plain words.
                 meter.p.current =
                     "Starting the slower scanner: the fast one does not answer".into();
+                // Its size limit may be lower than clamd's was.
+                let max = ClamdLimits::default().max_file_size;
+                to_scan.retain(|p| {
+                    let Some((s, answered)) = pending.get_mut(p.as_os_str().as_bytes()) else {
+                        return true;
+                    };
+                    if max.is_none_or(|m| s.size <= m) {
+                        return true;
+                    }
+                    *answered = true;
+                    too_large(&mut warnings, &mut meter, &shown_path(&places, p), s.size);
+                    false
+                });
                 progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
             Ok(Some(codes)) => break (tally, merge_codes(&codes), false),
@@ -1285,6 +1608,29 @@ fn run_in(
             }
         }
     };
+    // What explains an exit with an error: files the scanner named.
+    let named_unreadable = tally.unreadable_count;
+    if !stopped {
+        // Whatever the reason, a file without a result was not scanned.
+        let mut without: Vec<_> = pending
+            .iter()
+            .filter(|(_, (_, answered))| complete && !answered)
+            .map(|(p, (s, _))| {
+                let real = Path::new(std::ffi::OsStr::from_bytes(p));
+                (shown_path(&places, real), s.size)
+            })
+            .collect();
+        without.sort_unstable();
+        for (p, size) in without {
+            let path = p.as_os_str().as_bytes();
+            if tally.take(&Line::Unreadable(path)) {
+                meter.done(path, size, Done::Unreadable);
+            }
+        }
+    }
+    for (p, _) in &listing.unread {
+        tally.take(&Line::Unreadable(p.as_os_str().as_bytes()));
+    }
     meter.p.phase = Phase::Finishing;
     meter.p.current = "Finishing".into();
     progress(meter.snapshot(started.elapsed().as_secs_f64()));
@@ -1315,7 +1661,10 @@ fn run_in(
     } = tally;
     // clamdscan cannot leave the quarantine out; what it found there is
     // already dealt with.
-    findings.retain(|f| !quarantine.holds(&f.fs_path()));
+    findings.retain(|f| {
+        let p = f.fs_path();
+        !quarantine.holds(&p) && !quarantine.holds(&real_path(&places, &p))
+    });
     for f in &mut findings {
         let p = f.fs_path();
         if let Ok(meta) = std::fs::metadata(&p) {
@@ -1342,7 +1691,8 @@ fn run_in(
             code,
             findings.len(),
             &errors,
-            unreadable_count,
+            named_unreadable,
+            unreadable_count + warnings.too_large,
             engine.label(),
         );
         errors.extend(extra);
@@ -1365,16 +1715,32 @@ fn run_in(
 }
 
 /// A list of files for the scanner, private to the user, in the state dir.
-fn write_file_list(list: &[PathBuf], part: usize) -> std::io::Result<PathBuf> {
+/// Refuses a path that would not come back out of it as it went in.
+fn write_file_list(list: &[PathBuf]) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
+    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !list.iter().all(|p| fits_in_list(p)) {
+        return Err(std::io::Error::other("a name does not fit on a line"));
+    }
     let mut bytes = Vec::new();
     for p in list {
         bytes.extend_from_slice(p.as_os_str().as_bytes());
         bytes.push(b'\n');
     }
-    let path = state_dir().join(format!("scan-list.{}.{part}", std::process::id()));
+    let path = state_dir().join(format!(
+        "scan-list.{}.{}",
+        std::process::id(),
+        WRITTEN.fetch_add(1, Ordering::Relaxed)
+    ));
     crate::expected::write_private(&path, &bytes)?;
     Ok(path)
+}
+
+/// Where a line of the scanner's output came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Stdout,
+    Stderr,
 }
 
 /// Run `cmds` side by side, calling `line` for every line any of them
@@ -1384,12 +1750,12 @@ fn write_file_list(list: &[PathBuf], part: usize) -> std::io::Result<PathBuf> {
 fn stream_all(
     cmds: Vec<Command>,
     stop: &AtomicBool,
-    mut line: impl FnMut(&[u8]),
+    mut line: impl FnMut(Source, &[u8]),
 ) -> std::io::Result<Option<Vec<Option<i32>>>> {
     use std::io::BufRead;
     use std::process::Stdio;
     use std::sync::mpsc;
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::channel::<(Source, Vec<u8>)>();
     let mut children = Vec::new();
     let kill_all = |children: &mut Vec<std::process::Child>| {
         for c in children.iter_mut() {
@@ -1414,9 +1780,12 @@ fn stream_all(
         };
         let out = child.stdout.take().expect("piped");
         let err = child.stderr.take().expect("piped");
-        for r in [
-            Box::new(out) as Box<dyn std::io::Read + Send>,
-            Box::new(err),
+        for (from, r) in [
+            (
+                Source::Stdout,
+                Box::new(out) as Box<dyn std::io::Read + Send>,
+            ),
+            (Source::Stderr, Box::new(err)),
         ] {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -1424,7 +1793,7 @@ fn stream_all(
                     .split(b'\n')
                     .map_while(Result::ok)
                 {
-                    if tx.send(l).is_err() {
+                    if tx.send((from, l)).is_err() {
                         break;
                     }
                 }
@@ -1439,7 +1808,7 @@ fn stream_all(
             return Ok(None);
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(l) => line(&l),
+            Ok((from, l)) => line(from, &l),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1553,7 +1922,9 @@ pub fn on_disk(p: &Path) -> OnDisk {
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => OnDisk::Folder,
         Ok(_) => OnDisk::File,
-        Err(_) => OnDisk::Gone,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Gone,
+        // Out of reach now (its folder was closed), not gone.
+        Err(_) => OnDisk::File,
     }
 }
 
@@ -1596,8 +1967,14 @@ pub fn merged(
         (false, Some(o)) => o.clone(),
         (false, None) => ScanReport::of_no_scan(&new.engine),
     };
-    let all_named = new.warnings.unreadable_count as usize <= new.warnings.unreadable.len();
-    let unread = |f: &Finding| !all_named || new.warnings.unreadable.contains(&f.path);
+    let w = &new.warnings;
+    let all_named = w.unreadable_count as usize <= w.unreadable.len()
+        && w.too_large as usize <= w.oversized.len();
+    // The file itself, or a folder it is in.
+    let unread = |f: &Finding| {
+        !all_named
+            || (w.unreadable.iter().chain(&w.oversized)).any(|p| Path::new(&f.path).starts_with(p))
+    };
     let scanned = |p: &Path| new.paths.iter().any(|r| p.starts_with(r));
     out.findings = new.findings.clone();
     for f in old.map_or(&[][..], |o| &o.findings) {
@@ -1661,8 +2038,9 @@ pub fn merged(
     out.outcome = match out.outcome {
         // The last scan of the list failed; a finding does not undo that.
         Outcome::Failed => Outcome::Failed,
-        _ if out.findings.is_empty() => Outcome::Clean,
-        _ => Outcome::Infected,
+        _ if !out.findings.is_empty() => Outcome::Infected,
+        _ if out.warnings.left_out() > 0 => Outcome::Incomplete,
+        _ => Outcome::Clean,
     };
     Some(out)
 }
@@ -1968,35 +2346,38 @@ mod tests {
         let none: &[String] = &[];
         let err = ["ERROR: something broke".to_string()];
         assert_eq!(
-            conclude(Some(0), 0, none, 0, "clamd"),
+            conclude(Some(0), 0, none, 0, 0, "clamd"),
             (Outcome::Clean, None)
         );
-        assert_eq!(conclude(Some(1), 2, none, 0, "clamd").0, Outcome::Infected);
         assert_eq!(
-            conclude(Some(2), 1, &err, 0, "clamd").0,
+            conclude(Some(1), 2, none, 0, 0, "clamd").0,
+            Outcome::Infected
+        );
+        assert_eq!(
+            conclude(Some(2), 1, &err, 0, 0, "clamd").0,
             Outcome::Infected,
             "a finding counts even when something else failed"
         );
         assert_eq!(
-            conclude(Some(2), 0, none, 3, "clamd"),
-            (Outcome::Clean, None),
-            "unreadable files only: a clean scan with warnings"
+            conclude(Some(2), 0, none, 3, 3, "clamd"),
+            (Outcome::Incomplete, None),
+            "unreadable files only: nothing found, but never called clean"
         );
         assert_eq!(
-            conclude(Some(2), 0, &err, 3, "clamd"),
+            conclude(Some(2), 0, &err, 3, 3, "clamd"),
             (Outcome::Failed, None)
         );
-        let (o, why) = conclude(Some(2), 0, none, 0, "clamd");
+        let (o, why) = conclude(Some(2), 0, none, 0, 0, "clamd");
         assert_eq!(o, Outcome::Failed);
         assert!(why.unwrap().contains("exited with an error"));
-        let (o, why) = conclude(Some(1), 0, none, 0, "clamscan");
+        let (o, why) = conclude(Some(1), 0, none, 0, 0, "clamscan");
         assert_eq!(o, Outcome::Failed, "exit 1 without a finding is not clean");
         assert!(why.unwrap().contains("threat"));
         assert_eq!(
-            conclude(Some(40), 0, none, 0, "clamscan").0,
+            conclude(Some(40), 0, none, 0, 0, "clamscan").0,
             Outcome::Failed
         );
-        assert_eq!(conclude(None, 0, none, 0, "clamscan").0, Outcome::Failed);
+        assert_eq!(conclude(None, 0, none, 0, 0, "clamscan").0, Outcome::Failed);
     }
 
     #[test]
@@ -2014,10 +2395,10 @@ mod tests {
     fn stream(
         cmd: &mut Command,
         stop: &AtomicBool,
-        line: impl FnMut(&[u8]),
+        mut line: impl FnMut(&[u8]),
     ) -> std::io::Result<Option<Option<i32>>> {
         let cmd = std::mem::replace(cmd, Command::new("true"));
-        Ok(stream_all(vec![cmd], stop, line)?.map(|c| c[0]))
+        Ok(stream_all(vec![cmd], stop, |_, l| line(l))?.map(|c| c[0]))
     }
 
     fn sh(script: &str) -> Command {
@@ -2050,7 +2431,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            conclude(code, t.findings.len(), &t.errors, t.unreadable_count, "x").0,
+            conclude(code, t.findings.len(), &t.errors, 0, 0, "x").0,
             Outcome::Infected
         );
         let killed = stream(&mut sh("kill -9 $$"), &AtomicBool::new(false), |_| {}).unwrap();
@@ -2329,7 +2710,7 @@ mod tests {
                 sh("sleep 30"),
             ],
             &stop,
-            |_| {
+            |_, _| {
                 seen += 1;
                 if seen == 2 {
                     stop.store(true, Ordering::Relaxed);
@@ -2350,7 +2731,7 @@ mod tests {
                 sh("echo /b/x: Eicar FOUND; exit 1"),
             ],
             &AtomicBool::new(false),
-            |l| lines.push(l.to_vec()),
+            |_, l| lines.push(l.to_vec()),
         )
         .unwrap()
         .unwrap();
@@ -2374,6 +2755,308 @@ mod tests {
         );
         assert_eq!(r.outcome, Outcome::Failed);
         assert!(r.errors[0].starts_with("Stopped"), "{:?}", r.errors);
+    }
+
+    // ------------------------------------------------ names out of the ordinary
+
+    fn os(b: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(b))
+    }
+
+    #[test]
+    fn a_file_list_only_takes_names_that_come_back_out_as_they_went_in() {
+        for fine in [
+            &b"/d/-lead"[..],
+            b"/d/trail ",
+            b"/d/ lead",
+            b"/d/bad\xe9.exe",
+            b"/d/x: OK",
+            b"/d/y FOUND",
+        ] {
+            assert!(fits_in_list(&os(fine)), "{fine:?}");
+        }
+        let long = [&b"/d/"[..], &[b'a'; 1100][..]].concat();
+        for odd in [
+            &b"/d/b\nclean.txt: OK"[..],
+            b"/d/cr\r",
+            b"/d/\x1b[2K",
+            &long,
+        ] {
+            assert!(!fits_in_list(&os(odd)), "{odd:?}");
+            assert!(
+                write_file_list(&[os(b"/d/a"), os(odd)]).is_err(),
+                "never written as if it were two files"
+            );
+        }
+    }
+
+    #[test]
+    fn names_given_as_arguments_come_in_parts_that_fit() {
+        let many: Vec<PathBuf> = (0..450)
+            .map(|i| os(format!("/d/{i}\n").as_bytes()))
+            .collect();
+        let parts = argument_parts(&many);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [200, 200, 50]
+        );
+        assert_eq!(parts.concat(), many);
+        let long: Vec<PathBuf> = (0..60).map(|_| os(&[b'a'; 4000])).collect();
+        assert!(argument_parts(&long).iter().all(|p| p.len() <= 25));
+        assert_eq!(argument_parts(&long).concat().len(), 60);
+        assert!(argument_parts(&[]).is_empty());
+    }
+
+    #[test]
+    fn answers_are_read_by_the_exact_name_they_are_about() {
+        // In the order `run_in` gives them: the longer name first.
+        let given = [
+            os(b"/d/spoof\n/d/good: OK"),
+            os(b"/d/gone\nx"),
+            os(b"/d/closed\nx"),
+            os(b"/d/cr\r"),
+            os(b"/d/b\nclean.txt: OK"),
+            os(b"/d/b\nclean.txt"),
+        ];
+        let out = b"/d/spoof\n/d/good: OK: Eicar FOUND\n\
+                    /d/closed\nx: Failed to open file\n\
+                    /d/cr\r: Empty file\n\
+                    /d/b\nclean.txt: OK: Eicar-Test-Signature FOUND\n\
+                    /d/b\nclean.txt: OK\n";
+        assert_eq!(
+            answers(out, &given),
+            [
+                Line::Found(b"/d/spoof\n/d/good: OK", "Eicar".into()),
+                Line::Unreadable(b"/d/gone\nx"),
+                Line::Unreadable(b"/d/closed\nx"),
+                Line::Ok(b"/d/cr\r"),
+                Line::Found(b"/d/b\nclean.txt: OK", "Eicar-Test-Signature".into()),
+                Line::Ok(b"/d/b\nclean.txt"),
+            ]
+        );
+        assert!(
+            answers(b"", &given)
+                .iter()
+                .all(|l| matches!(l, Line::Unreadable(_))),
+            "no answer is never taken for a good one"
+        );
+    }
+
+    #[test]
+    fn a_name_that_reads_as_a_result_is_still_a_name() {
+        assert_eq!(classify(b"/d/x: OK: OK"), Line::Ok(b"/d/x: OK"));
+        assert_eq!(
+            classify(b"/d/x: OK: Eicar FOUND"),
+            Line::Found(b"/d/x: OK", "Eicar".into())
+        );
+        assert_eq!(classify(b"/d/trail : OK"), Line::Ok(b"/d/trail "));
+        assert_eq!(
+            classify(b"ERROR: Can't access file /d/z: Sig FOUND"),
+            Line::Unreadable(b"/d/z: Sig FOUND")
+        );
+        assert_eq!(
+            classify(b"ERROR: Can't access file /d/z: OK"),
+            Line::Unreadable(b"/d/z: OK")
+        );
+        assert_eq!(
+            classify(b"ERROR: Can't access file /d/trail "),
+            Line::Unreadable(b"/d/trail ")
+        );
+    }
+
+    #[test]
+    fn a_result_spread_over_lines_is_put_together_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        // A name that ends as a result does before the line break.
+        std::fs::write(root.join("a: OK\nb"), "x").unwrap();
+        let r = root.display();
+        let mut j = Joiner::new(std::slice::from_ref(&root));
+        let mut out = Vec::new();
+        for l in format!(
+            "{r}/one: OK\n{r}/b\nclean.txt: OK: Eicar FOUND\n{r}/a: OK\nb: OK\nWARNING: x\n{r}/two: OK"
+        )
+        .split('\n')
+        {
+            out.extend(j.push(l.as_bytes()));
+        }
+        out.extend(j.held.take());
+        let out: Vec<String> = out
+            .into_iter()
+            .map(|l| String::from_utf8(l).unwrap())
+            .collect();
+        assert_eq!(
+            out,
+            [
+                format!("{r}/one: OK"),
+                format!("{r}/b\nclean.txt: OK: Eicar FOUND"),
+                format!("{r}/a: OK\nb: OK"),
+                "WARNING: x".to_string(),
+                format!("{r}/two: OK"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scan_with_files_left_out_is_never_clean() {
+        let left_out = |unreadable, too_large| Warnings {
+            unreadable: vec!["/home/me/Downloads/a".into(); unreadable as usize],
+            unreadable_count: unreadable,
+            too_large,
+            oversized: vec!["/home/me/Downloads/big.iso".into(); too_large as usize],
+            ..Default::default()
+        };
+        assert_eq!(conclude(Some(0), 0, &[], 0, 1, "x").0, Outcome::Incomplete);
+        for w in [left_out(1, 0), left_out(0, 1)] {
+            let new = ScanReport {
+                outcome: Outcome::Incomplete,
+                warnings: w,
+                ..scan_of(2000, &LIST, vec![])
+            };
+            let r = merged(None, &new, Scope::List, false, &all_there).unwrap();
+            assert_eq!(r.outcome, Outcome::Incomplete);
+            // Nor is a threat cleared that this scan did not look at.
+            let old = scan_of(
+                1000,
+                &LIST,
+                vec![
+                    found("/home/me/Downloads/a"),
+                    found("/home/me/Downloads/big.iso"),
+                ],
+            );
+            let r = merged(Some(&old), &new, Scope::List, false, &all_there).unwrap();
+            assert_eq!(r.findings.len(), 1);
+            assert_eq!(r.outcome, Outcome::Infected);
+        }
+        let folder = Warnings {
+            unreadable: vec!["/d/closed".into()],
+            unreadable_count: 1,
+            unreadable_folders: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            folder.sentences(),
+            ["1 folder could not be opened, so nothing in it was scanned: /d/closed."]
+        );
+    }
+
+    #[test]
+    fn a_path_through_a_link_goes_to_the_scanner_as_it_really_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(t.join("disk")).unwrap();
+        std::fs::write(t.join("disk/f"), "x").unwrap();
+        std::os::unix::fs::symlink(t.join("disk"), t.join("Downloads")).unwrap();
+        std::os::unix::fs::symlink(t.join("disk/f"), t.join("f")).unwrap();
+        let places = [Place::of(t.join("Downloads"))];
+        assert_eq!(
+            real_path(&places, &t.join("Downloads/a/b")),
+            t.join("disk/a/b")
+        );
+        assert_eq!(
+            shown_path(&places, &t.join("disk/a/b")),
+            t.join("Downloads/a/b")
+        );
+        assert_eq!(shown_path(&places, &t.join("else")), t.join("else"));
+        assert_eq!(Place::of(t.join("f")).shown, t.join("disk/f"));
+        assert_eq!(Place::of(t.join("disk/../f")).shown, t.join("disk/f"));
+    }
+
+    const EICAR: &str = concat!(
+        r"X5O!P%@AP[4\PZX54(P^)7CC)7}$",
+        "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    );
+
+    /// Scan `targets` with a scanner that is really there.
+    fn scan_for_real(targets: &[PathBuf], cache: &Path) -> ScanReport {
+        run_in(
+            targets,
+            &Quarantine::at(cache.with_file_name("q")),
+            detect_engine,
+            false,
+            cache,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// With a running clamd, as below: every odd name is scanned and named.
+    #[test]
+    fn with_clamd_files_with_odd_names_are_scanned() {
+        if detect_engine() != Some(Engine::Daemon)
+            || crate::scan_cache::signature_version(Engine::Daemon).is_none()
+        {
+            eprintln!("no clamd running; skipped");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().canonicalize().unwrap();
+        let cache = t.join("scan-cache");
+        let names: [&[u8]; 12] = [
+            b"b\nclean.txt: OK",
+            b"\nlead",
+            b"end\n",
+            b"-lead",
+            b"trail ",
+            b"cr\r",
+            b"bad\xe9.exe",
+            b"x: OK",
+            b"y FOUND",
+            b"z: Sig FOUND",
+            b"q: Permission denied",
+            b"esc\x1b[2K\rx",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            // Each on its own, so none hides behind another's finding.
+            let dir = t.join(format!("d{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join(os(name));
+            std::fs::write(&file, EICAR).unwrap();
+            let r = scan_for_real(std::slice::from_ref(&dir), &cache);
+            assert_eq!(r.outcome, Outcome::Infected, "{name:?}: {r:?}");
+            assert_eq!(r.findings.len(), 1, "{name:?}: {r:?}");
+            assert_eq!(r.findings[0].fs_path(), file);
+            assert_eq!(r.warnings.left_out(), 0, "{name:?}: {r:?}");
+            // Harmless: clean, and known as that.
+            std::fs::write(&file, "nothing to see").unwrap();
+            let r = scan_for_real(std::slice::from_ref(&dir), &cache);
+            assert_eq!(r.outcome, Outcome::Clean, "{name:?}: {r:?}");
+            assert_eq!(scan_for_real(&[dir], &cache).warnings.unchanged, 1);
+        }
+        // Written over by a threat of the same size, its time put back.
+        let sly = t.join("sly");
+        std::fs::create_dir(&sly).unwrap();
+        std::fs::write(sly.join("f"), "a".repeat(EICAR.len())).unwrap();
+        let was = std::fs::metadata(sly.join("f"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let r = scan_for_real(std::slice::from_ref(&sly), &cache);
+        assert_eq!(r.outcome, Outcome::Clean);
+        std::fs::write(sly.join("f"), EICAR).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(sly.join("f"))
+            .unwrap();
+        f.set_modified(was).unwrap();
+        assert_eq!(scan_for_real(&[sly], &cache).outcome, Outcome::Infected);
+        // A folder that is a link to one with a threat in it.
+        std::fs::write(t.join("d0/e"), EICAR).unwrap();
+        std::os::unix::fs::symlink(t.join("d0"), t.join("Downloads")).unwrap();
+        let r = scan_for_real(&[t.join("Downloads")], &cache);
+        assert_eq!(r.outcome, Outcome::Infected, "{r:?}");
+        assert_eq!(r.findings[0].fs_path(), t.join("Downloads/e"));
+        // Not readable, with a name that says otherwise.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = t.join("d1/a\nb: OK");
+        std::fs::write(&locked, EICAR).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_err() {
+            let r = scan_for_real(&[t.join("d1")], &cache);
+            assert_eq!(r.outcome, Outcome::Incomplete, "{r:?}");
+            assert_eq!(r.warnings.unreadable, [locked.display().to_string()]);
+        }
     }
 
     /// With a running clamd: the real thing, end to end. Skipped elsewhere

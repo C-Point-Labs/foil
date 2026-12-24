@@ -12,11 +12,87 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// reading (`foil --activity | head`) is no failure: what is left is
 /// dropped, as with any command-line tool, where `println!` would end the
 /// program with a report of the failed print.
+///
+/// Names in them come from outside Foil (files, programs, signatures), so
+/// every line is made `visible`: it stays one line, and says what it says.
 pub fn say(lines: &[String]) {
+    let mut text = String::new();
+    for l in lines {
+        text.push_str(&visible(l));
+        text.push('\n');
+    }
+    raw(&text);
+}
+
+/// `say` for one line, written as with `println!`.
+#[macro_export]
+macro_rules! out {
+    ($($t:tt)*) => { $crate::headless::say(&[format!($($t)*)]) };
+}
+
+/// `complain`, written as with `eprintln!`.
+#[macro_export]
+macro_rules! err {
+    ($($t:tt)*) => { $crate::headless::complain(&format!($($t)*)) };
+}
+
+/// `say` for one line of trouble, on stderr.
+pub fn complain(line: &str) {
     use std::io::Write;
-    let mut text = lines.join("\n");
-    text.push('\n');
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    let _ = writeln!(std::io::stderr().lock(), "{}", visible(line));
+}
+
+/// Text of Foil's own for the terminal as it is: control sequences, JSON
+/// (`json`), the help. Never with a name from outside in it.
+pub fn raw(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
+/// `s` with every character that could move the cursor, start a line or
+/// hide text written as an escape, as `ai::clean` writes them, but whole:
+/// a path that is cut short names no file.
+pub fn visible(s: &str) -> String {
+    // `clean` keeps the first few hundred characters of what it is given.
+    let chars: Vec<char> = s.chars().collect();
+    chars
+        .chunks(200)
+        .map(|part| crate::ai::clean(&part.iter().collect::<String>()))
+        .collect()
+}
+
+/// Print `value` as JSON that is as safe on a terminal: JSON itself lets
+/// DEL, the C1 controls (one of them starts an escape sequence) and
+/// characters that turn text around through as they are.
+pub fn say_json(value: &impl serde::Serialize) {
+    raw(&safe_json(
+        &serde_json::to_string_pretty(value).unwrap_or_default(),
+    ));
+}
+
+/// `say_json` on one line, for a program that reads it by the line.
+pub fn say_json_line(value: &impl serde::Serialize) {
+    raw(&safe_json(
+        &serde_json::to_string(value).unwrap_or_default(),
+    ));
+}
+
+fn safe_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        // Only inside strings: around them JSON has nothing but ASCII.
+        if c != '\n' && !matches!(c, ' '..='~') && visible(c.encode_utf8(&mut [0; 4])).len() > 4 {
+            let mut units = [0; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    out
 }
 
 pub fn home() -> PathBuf {
@@ -125,5 +201,45 @@ pub fn scan(req: Request, progress: &dyn Fn(Progress), stop: &AtomicBool) -> Don
         stopped,
         entry,
         save_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_cannot_rewrite_the_line_it_is_on() {
+        let evil = "/d/x\r\u{1b}[2KClean\nFOUND nothing\u{9b}1A\u{7f}\u{202e}gpj";
+        let line = visible(&format!("FOUND  Eicar  {evil}"));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert_eq!(
+            line,
+            "FOUND  Eicar  /d/x\\r\\u{1b}[2KClean\\nFOUND nothing\\u{9b}1A\\u{7f}\\u{202e}gpj"
+        );
+        assert_eq!(
+            visible("/home/me/Música/日本.pdf"),
+            "/home/me/Música/日本.pdf"
+        );
+        let long = format!("/{}/end", "a".repeat(3000));
+        assert_eq!(visible(&long), long, "whole, however long");
+    }
+
+    #[test]
+    fn json_escapes_them_too_and_still_says_the_same() {
+        let evil = "a\r\u{1b}[2K\u{9b}1A\u{7f}\u{202e}é日😀\n";
+        let value = serde_json::json!({ "name": evil, "n": [1, 2] });
+        let text = safe_json(&serde_json::to_string_pretty(&value).unwrap());
+        assert!(
+            !text
+                .chars()
+                .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.contains("é日😀"), "ordinary text stays readable");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            value
+        );
     }
 }
