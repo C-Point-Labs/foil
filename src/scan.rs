@@ -1396,6 +1396,11 @@ fn run_in(
     );
     meter.per_file = complete || engine == Engine::Standalone;
     let mut clean: Vec<(Vec<u8>, FileStamp)> = Vec::new();
+    // Unchanged files, scanned with older signatures, whose turn with the
+    // new ones is another day: they stay on record as they were.
+    let mut waiting: Vec<(Vec<u8>, FileStamp, crate::scan_cache::Mark)> = Vec::new();
+    let began = now();
+    let today = crate::scan_cache::day_of(began);
     // By their real paths, which is how the scanner names them.
     let mut to_scan: Vec<PathBuf> = Vec::new();
     // Every file that needs a result, with whether it has one. What is left
@@ -1410,9 +1415,14 @@ fn run_in(
     };
     for (p, s) in listing.files {
         let bytes = p.as_os_str().as_bytes();
-        if cache.unchanged(&p, &s) {
+        use crate::scan_cache::Known;
+        let known = cache.for_scan(&p, &s, began);
+        if known == Known::Current {
             meter.done(bytes, s.size, Done::Unchanged);
             clean.push((bytes.to_vec(), s));
+        } else if let Known::Older(mark) = known {
+            meter.done(bytes, s.size, Done::Unchanged);
+            waiting.push((bytes.to_vec(), s, mark));
         } else if limits.max_file_size.is_some_and(|m| s.size > m) {
             too_large(&mut warnings, &mut meter, &p, s.size);
         } else {
@@ -1644,11 +1654,13 @@ fn run_in(
         } else {
             present.iter().filter(|p| p.is_dir()).cloned().collect()
         };
-        let _ = crate::scan_cache::merge(
+        let _ = crate::scan_cache::merge_at(
             cache_path,
             v,
+            today,
             &finished,
             clean.iter().map(|(p, s)| (&p[..], *s)),
+            waiting.iter().map(|(p, s, m)| (&p[..], *s, m.clone())),
         );
     }
     let duration_ms = started.elapsed().as_millis() as u64;

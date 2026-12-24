@@ -1,11 +1,20 @@
 //! Files a scan found clean, so the next scan can skip the unchanged ones.
 //!
 //! `$XDG_STATE_HOME/foil/scan-cache` (0600) holds, per file, its size,
-//! modification time, inode and change time when it was scanned clean, and
-//! the version of the signatures it was scanned with. A file whose stamp still matches is
-//! skipped; any change scans it again. New signatures make the whole cache
-//! void. Findings, unreadable files and errors are never cached. At most
-//! `MAX_ENTRIES` files are kept. A full scan ignores the cache.
+//! modification time, inode and change time when it was scanned clean, the
+//! day of that scan and the version of the signatures it was scanned with.
+//! A file whose stamp still matches and that was scanned with the
+//! signatures of now is skipped; any change scans it again. Findings,
+//! unreadable files and errors are never cached. At most `MAX_ENTRIES`
+//! files are kept. A full scan ignores the cache.
+//!
+//! New signatures come every day, and scanning everything again for them
+//! every day is most of the work a scan does. So an unchanged file that was
+//! scanned with older signatures is scanned again at once only when it is
+//! the kind malware comes as (`risky`): a program, a script, an archive, a
+//! document that can carry code, or anything changed in the last
+//! `RECENT_DAYS`. The others take turns over `SPREAD_DAYS` (`turn`), so
+//! every file has met the signatures of at most that many days ago.
 //!
 //! A scan only changes what it covered: a finished scan of a folder
 //! replaces that folder's files, and everything else stays, so scanning one
@@ -15,50 +24,95 @@
 //! processes may share it (the window, `foil --scan`, the background
 //! watch): every change holds `.scan-cache.lock`.
 //!
-//! Format: a first line `foil-scan-cache 2 <version>`, then one line per
-//! file, `size mtime nsec ino ctime nsec path`, with `\` and newlines in the
-//! path written as `\\` and `\n`. A later line for the same path wins. A
-//! file in another format (1 had no change time) is void as a whole.
+//! Format: a first line `foil-scan-cache 3`, then one line per file,
+//! `size mtime nsec ino ctime nsec exec day signatures path`, with `\` and
+//! newlines in the path written as `\\` and `\n`. A later line for the same
+//! path wins. A file in another format (2 had one signature version for
+//! the whole file) is void as a whole.
 
 use crate::folders::FileStamp;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const MAX_ENTRIES: usize = crate::folders::MAX_FILES as usize;
-const MAGIC: &str = "foil-scan-cache 2";
+const MAGIC: &str = "foil-scan-cache 3";
+/// Within this many days every unchanged file meets new signatures.
+pub const SPREAD_DAYS: u32 = 3;
+/// A file changed this recently is scanned with every new set.
+pub const RECENT_DAYS: u32 = 30;
+const DAY_SECS: u64 = 86_400;
 
 pub fn path() -> PathBuf {
     crate::scan::state_dir().join("scan-cache")
 }
 
+/// The day of `secs` since the epoch.
+pub fn day_of(secs: u64) -> u32 {
+    (secs / DAY_SECS) as u32
+}
+
+/// When a file was scanned clean, and with which signatures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub day: u32,
+    pub signatures: Arc<str>,
+}
+
+/// How a file stands in the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Known {
+    /// Not on record, or changed since.
+    No,
+    /// Scanned clean as it is now, with the signatures of now.
+    Current,
+    /// Scanned clean as it is now, with older signatures.
+    Older(Mark),
+}
+
 #[derive(Debug, Default)]
 pub struct ScanCache {
-    entries: HashMap<Vec<u8>, FileStamp>,
+    version: String,
+    entries: HashMap<Vec<u8>, (FileStamp, Mark)>,
+}
+
+fn read_entries(path: &Path) -> HashMap<Vec<u8>, (FileStamp, Mark)> {
+    let mut entries = HashMap::new();
+    let Ok(bytes) = std::fs::read(path) else {
+        return entries;
+    };
+    let mut lines = bytes.split(|b| *b == b'\n');
+    if lines.next().unwrap_or_default() != MAGIC.as_bytes() {
+        return entries;
+    }
+    // A handful of versions for all the lines: each is kept once.
+    let mut versions: Vec<Arc<str>> = Vec::new();
+    for line in lines {
+        if let Some((p, s, day, v)) = parse_line(line) {
+            let signatures = match versions.iter().find(|k| &***k == v) {
+                Some(k) => k.clone(),
+                None => {
+                    versions.push(Arc::from(v));
+                    versions[versions.len() - 1].clone()
+                }
+            };
+            if entries.len() < MAX_ENTRIES || entries.contains_key(&p) {
+                entries.insert(p, (s, Mark { day, signatures }));
+            }
+        }
+    }
+    entries
 }
 
 impl ScanCache {
-    /// The cache at `path` when it was written for signatures `version`;
-    /// empty otherwise (missing, unreadable, or older signatures).
+    /// The record at `path`, to be asked about signatures `version`. Empty
+    /// when it is missing, unreadable or in an older format.
     pub fn load(path: &Path, version: &str) -> ScanCache {
-        let Ok(bytes) = std::fs::read(path) else {
-            return ScanCache::default();
-        };
-        let mut lines = bytes.split(|b| *b == b'\n');
-        let header = lines.next().unwrap_or_default();
-        if header != format!("{MAGIC} {version}").as_bytes() {
-            return ScanCache::default();
+        ScanCache {
+            version: version.to_string(),
+            entries: read_entries(path),
         }
-        let mut entries = HashMap::new();
-        for line in lines {
-            if let Some((p, s)) = parse_line(line) {
-                entries.insert(p, s);
-            }
-            if entries.len() >= MAX_ENTRIES {
-                break;
-            }
-        }
-        ScanCache { entries }
     }
 
     #[cfg(test)]
@@ -66,10 +120,109 @@ impl ScanCache {
         self.entries.len()
     }
 
-    /// Whether `path` was scanned clean as it is now.
-    pub fn unchanged(&self, path: &Path, now: &FileStamp) -> bool {
-        self.entries.get(path.as_os_str().as_bytes()) == Some(now)
+    /// How `path`, as it is `now`, stands in the record.
+    pub fn known(&self, path: &Path, now: &FileStamp) -> Known {
+        match self.entries.get(path.as_os_str().as_bytes()) {
+            Some((s, _)) if s != now => Known::No,
+            Some((_, m)) if *m.signatures == *self.version => Known::Current,
+            Some((_, m)) => Known::Older(m.clone()),
+            None => Known::No,
+        }
     }
+
+    /// What a scan at `secs` does with `path`: `Current` is skipped,
+    /// `Older` is left for its turn, `No` is scanned. An unchanged file
+    /// scanned with older signatures is scanned when it is risky or its
+    /// turn has come.
+    pub fn for_scan(&self, path: &Path, now: &FileStamp, secs: u64) -> Known {
+        let bytes = path.as_os_str().as_bytes();
+        match self.known(path, now) {
+            Known::Older(m) if risky(bytes, now, secs) || turn(bytes, m.day, day_of(secs)) => {
+                Known::No
+            }
+            known => known,
+        }
+    }
+
+    /// Whether `path` was scanned clean as it is now, with the signatures
+    /// of now.
+    #[cfg(test)]
+    pub fn unchanged(&self, path: &Path, now: &FileStamp) -> bool {
+        self.known(path, now) == Known::Current
+    }
+}
+
+/// Endings of what malware comes as: programs and scripts, archives and
+/// disk images, and documents that can carry code.
+const RISKY_ENDINGS: &[&str] = &[
+    "exe", "dll", "scr", "com", "pif", "cpl", "msi", "msp", "sys", "drv", "ocx", "bat", "cmd",
+    "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "jar", "class", "apk", "dex",
+    "elf", "so", "ko", "bin", "run", "sh", "bash", "py", "pl", "rb", "php", "appimage", "deb",
+    "rpm", "dmg", "pkg", "app", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab",
+    "arj", "lzh", "ace", "iso", "img", "vhd", "vhdx", "doc", "docm", "docx", "dot", "dotm", "xls",
+    "xlsm", "xlsb", "xlsx", "xlt", "xltm", "xlam", "ppt", "pptm", "pptx", "pps", "ppsm", "rtf",
+    "pdf", "odt", "ods", "odp", "one", "chm", "hwp", "swf", "html", "htm", "svg", "eml", "msg",
+];
+
+/// Whether new signatures should see this unchanged file at once, without
+/// waiting for its turn: one that can be run, one of a kind malware comes
+/// as, or one changed in the last `RECENT_DAYS`.
+pub fn risky(path: &[u8], stamp: &FileStamp, now: u64) -> bool {
+    if stamp.exec {
+        return true;
+    }
+    let since = now.saturating_sub(RECENT_DAYS as u64 * DAY_SECS) as i64;
+    if stamp.mtime >= since || stamp.ctime >= since {
+        return true;
+    }
+    let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path);
+    let mut parts = name.rsplitn(2, |b| *b == b'.');
+    let (Some(ending), Some(_)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    RISKY_ENDINGS
+        .iter()
+        .any(|e| e.as_bytes().eq_ignore_ascii_case(ending))
+}
+
+/// Whether it is the turn of an unchanged file, last scanned on `day`, to
+/// meet the signatures of `today`: a third of them each day, by name, and
+/// in any case after `SPREAD_DAYS` (a computer that was off on its day).
+pub fn turn(path: &[u8], day: u32, today: u32) -> bool {
+    let name = path.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ *b as u32).wrapping_mul(0x0100_0193)
+    });
+    today.saturating_sub(day) >= SPREAD_DAYS || name % SPREAD_DAYS == today % SPREAD_DAYS
+}
+
+/// How the record stands, for the settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    /// Files on record as scanned clean.
+    pub files: usize,
+    /// Of those, scanned with the signatures of now.
+    pub current: usize,
+}
+
+pub fn standing(path: &Path, version: Option<&str>) -> Standing {
+    let entries = read_entries(path);
+    Standing {
+        files: entries.len(),
+        current: version.map_or(0, |v| {
+            entries
+                .values()
+                .filter(|(_, m)| &*m.signatures == v)
+                .count()
+        }),
+    }
+}
+
+/// Forget every file, so the next scan looks at all of them again.
+pub fn clear(path: &Path) -> std::io::Result<()> {
+    crate::expected::with_lock(path, || match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    })
 }
 
 /// Whether the file at `path` is on record as scanned clean in the state
@@ -87,7 +240,7 @@ pub fn knows(cache: &Path, path: &Path) -> bool {
     let want = path.as_os_str().as_bytes();
     let mut lines = std::io::BufReader::new(file).split(b'\n');
     match lines.next() {
-        Some(Ok(header)) if header.starts_with(MAGIC.as_bytes()) => {}
+        Some(Ok(header)) if header == MAGIC.as_bytes() => {}
         _ => return false,
     }
     // A path with a backslash or a newline is written differently.
@@ -96,7 +249,7 @@ pub fn knows(cache: &Path, path: &Path) -> bool {
     let mut known = false;
     for line in lines.map_while(Result::ok) {
         if (!plain || line.ends_with(want))
-            && let Some((p, s)) = parse_line(&line)
+            && let Some((p, s, ..)) = parse_line(&line)
             && p == want
         {
             known = s == now;
@@ -105,15 +258,11 @@ pub fn knows(cache: &Path, path: &Path) -> bool {
     known
 }
 
-fn header(version: &str) -> Vec<u8> {
-    format!("{MAGIC} {version}\n").into_bytes()
-}
-
-fn write_line(out: &mut Vec<u8>, path: &[u8], s: &FileStamp) {
+fn write_line(out: &mut Vec<u8>, path: &[u8], s: &FileStamp, day: u32, signatures: &str) {
     out.extend_from_slice(
         format!(
-            "{} {} {} {} {} {} ",
-            s.size, s.mtime, s.nsec, s.ino, s.ctime, s.ctime_nsec
+            "{} {} {} {} {} {} {} {} {} ",
+            s.size, s.mtime, s.nsec, s.ino, s.ctime, s.ctime_nsec, s.exec as u8, day, signatures
         )
         .as_bytes(),
     );
@@ -134,31 +283,49 @@ fn inside(path: &[u8], root: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
-/// Take in what a scan found clean, with the stamps the files had when
-/// listed. `replaced` are the folders the scan went through to the end:
-/// what was on record inside them makes way for `clean` (so files that are
-/// gone are forgotten); everything else on record stays. Without one (a
-/// scan of single files, or a stopped scan) the clean files are only
-/// added. Signatures other than `version` on record start it afresh. At
-/// most `MAX_ENTRIES` are kept, the files of this scan first.
+/// `merge_at` today, with no file waiting for its turn.
+#[cfg(test)]
 pub fn merge<'a>(
     path: &Path,
     version: &str,
     replaced: &[PathBuf],
     clean: impl IntoIterator<Item = (&'a [u8], FileStamp)>,
 ) -> std::io::Result<()> {
+    let today = day_of(crate::scan::now());
+    merge_at(path, version, today, replaced, clean, [])
+}
+
+/// Take in what a scan found clean with signatures `version` on day
+/// `today`, with the stamps the files had when listed. `waiting` are the
+/// unchanged files it left for their turn: they stay on record as they
+/// were. `replaced` are the folders the scan went through to the end: what
+/// was on record inside them makes way for `clean` and `waiting` (so files
+/// that are gone are forgotten); everything else on record stays. Without
+/// one (a scan of single files, or a stopped scan) the clean files are
+/// only added. At most `MAX_ENTRIES` are kept, the files of this scan
+/// first.
+pub fn merge_at<'a>(
+    path: &Path,
+    version: &str,
+    today: u32,
+    replaced: &[PathBuf],
+    clean: impl IntoIterator<Item = (&'a [u8], FileStamp)>,
+    waiting: impl IntoIterator<Item = (&'a [u8], FileStamp, Mark)>,
+) -> std::io::Result<()> {
+    // The version is one word of a line.
+    let version: String = version.split_whitespace().collect();
     crate::expected::with_lock(path, || {
-        let head = header(version);
-        let same_version = std::fs::File::open(path).is_ok_and(|f| {
+        let same_format = std::fs::File::open(path).is_ok_and(|f| {
             use std::io::Read;
-            let mut have = vec![0; head.len()];
-            std::io::BufReader::new(f).read_exact(&mut have).is_ok() && have == head
+            let mut have = vec![0; MAGIC.len() + 1];
+            std::io::BufReader::new(f).read_exact(&mut have).is_ok()
+                && have == format!("{MAGIC}\n").as_bytes()
         });
-        if replaced.is_empty() && same_version {
+        if replaced.is_empty() && same_format {
             use std::io::Write;
             let mut out = Vec::new();
             for (p, s) in clean {
-                write_line(&mut out, p, &s);
+                write_line(&mut out, p, &s, today, &version);
             }
             if out.is_empty() {
                 return Ok(());
@@ -168,42 +335,55 @@ pub fn merge<'a>(
                 .open(path)?
                 .write_all(&out);
         }
-        let kept = if same_version {
-            ScanCache::load(path, version).entries
+        let kept = if same_format {
+            read_entries(path)
         } else {
             HashMap::new()
         };
         let clean: Vec<(&[u8], FileStamp)> = clean.into_iter().collect();
+        let waiting: Vec<(&[u8], FileStamp, Mark)> = waiting.into_iter().collect();
         let roots: Vec<&[u8]> = replaced.iter().map(|r| r.as_os_str().as_bytes()).collect();
-        let mut out = head;
+        let mut out = format!("{MAGIC}\n").into_bytes();
         let mut written: std::collections::HashSet<&[u8]> = Default::default();
         // A file listed twice (two targets hold it) is written once.
         for (p, s) in clean.iter().rev() {
             if written.len() < MAX_ENTRIES && written.insert(*p) {
-                write_line(&mut out, p, s);
+                write_line(&mut out, p, s, today, &version);
             }
         }
-        for (p, s) in &kept {
+        for (p, s, m) in &waiting {
+            if written.len() < MAX_ENTRIES && written.insert(*p) {
+                write_line(&mut out, p, s, m.day, &m.signatures);
+            }
+        }
+        for (p, (s, m)) in &kept {
             if written.len() >= MAX_ENTRIES {
                 break;
             }
             if !roots.iter().any(|r| inside(p, r)) && written.insert(&p[..]) {
-                write_line(&mut out, p, s);
+                write_line(&mut out, p, s, m.day, &m.signatures);
             }
         }
         crate::expected::write_private(path, &out)
     })
 }
 
-fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp)> {
-    let mut parts = line.splitn(7, |b| *b == b' ');
-    let mut num = || std::str::from_utf8(parts.next()?).ok();
-    let size = num()?.parse().ok()?;
-    let mtime = num()?.parse().ok()?;
-    let nsec = num()?.parse().ok()?;
-    let ino = num()?.parse().ok()?;
-    let ctime = num()?.parse().ok()?;
-    let ctime_nsec = num()?.parse().ok()?;
+fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp, u32, &str)> {
+    let mut parts = line.splitn(10, |b| *b == b' ');
+    let mut word = || std::str::from_utf8(parts.next()?).ok();
+    let size = word()?.parse().ok()?;
+    let mtime = word()?.parse().ok()?;
+    let nsec = word()?.parse().ok()?;
+    let ino = word()?.parse().ok()?;
+    let ctime = word()?.parse().ok()?;
+    let ctime_nsec = word()?.parse().ok()?;
+    let exec = match word()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let day = word()?.parse().ok()?;
+    let signatures = word()?;
     let raw = parts.next()?;
     let mut p = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -223,7 +403,7 @@ fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp)> {
             }
         }
     }
-    (!p.is_empty()).then_some((
+    (!p.is_empty() && !signatures.is_empty()).then_some((
         p,
         FileStamp {
             size,
@@ -232,7 +412,10 @@ fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp)> {
             ino,
             ctime,
             ctime_nsec,
+            exec,
         },
+        day,
+        signatures,
     ))
 }
 
@@ -275,6 +458,7 @@ mod tests {
             ino: 77,
             ctime: 9,
             ctime_nsec: 6,
+            exec: false,
         }
     }
 
@@ -327,33 +511,209 @@ mod tests {
     }
 
     #[test]
-    fn new_signatures_void_the_whole_cache() {
+    fn new_signatures_see_the_risky_files_at_once_and_the_others_in_turn() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("scan-cache");
-        merge(&p, "1.5.5/28212", &[], [(&b"/d/a"[..], stamp(1, 1))]).unwrap();
-        assert_eq!(ScanCache::load(&p, "1.5.5/28213").len(), 0);
-        assert_eq!(ScanCache::load(&p, "1.5.5/28212").len(), 1);
+        merge_at(
+            &p,
+            "1.5.5/28212",
+            100,
+            &[],
+            [(&b"/d/a"[..], stamp(1, 1))],
+            [],
+        )
+        .unwrap();
+        let a = Path::new("/d/a");
+        assert_eq!(
+            ScanCache::load(&p, "1.5.5/28212").known(a, &stamp(1, 1)),
+            Known::Current
+        );
+        let newer = ScanCache::load(&p, "1.5.5/28213");
+        let Known::Older(mark) = newer.known(a, &stamp(1, 1)) else {
+            panic!("scanned with older signatures");
+        };
+        assert_eq!((mark.day, &*mark.signatures), (100, "1.5.5/28212"));
+        assert_eq!(newer.known(a, &stamp(2, 1)), Known::No, "changed since");
         std::fs::write(&p, "garbage").unwrap();
         assert_eq!(ScanCache::load(&p, "1.5.5/28212").len(), 0);
         assert_eq!(ScanCache::load(&tmp.path().join("none"), "x").len(), 0);
+
+        // What malware comes as does not wait.
+        let now = 400 * DAY_SECS;
+        let old = stamp(1, 1);
+        assert!(!risky(b"/d/notes.txt", &old, now));
+        assert!(!risky(b"/d/photo.JPG", &old, now));
+        assert!(!risky(b"/d/.hidden", &old, now));
+        assert!(!risky(b"/d.zip/plain", &old, now));
+        for name in ["/d/setup.EXE", "/d/a.tar.gz", "/d/invoice.pdf", "/d/x.docm"] {
+            assert!(risky(name.as_bytes(), &old, now), "{name}");
+        }
+        let mut program = old;
+        program.exec = true;
+        assert!(risky(b"/d/tool", &program, now), "can be run");
+        let recent = (now - 5 * DAY_SECS) as i64;
+        assert!(
+            risky(b"/d/notes.txt", &stamp(1, recent), now),
+            "changed lately"
+        );
+        let mut renamed = old;
+        renamed.ctime = recent;
+        assert!(risky(b"/d/notes.txt", &renamed, now), "moved here lately");
+
+        // The others: each on one day in `SPREAD_DAYS`, none later.
+        for name in [&b"/d/a"[..], b"/d/b", b"/home/me/notes.txt"] {
+            let turns = (0..SPREAD_DAYS)
+                .filter(|d| turn(name, 1000, 1000 + d))
+                .count();
+            assert_eq!(turns, 1, "one day of its own");
+            assert!(turn(name, 1000, 1000 + SPREAD_DAYS), "never later");
+        }
+        let days: std::collections::HashSet<u32> = (0..60)
+            .map(|i| format!("/d/{i}"))
+            .map(|n| {
+                (0..SPREAD_DAYS)
+                    .find(|d| turn(n.as_bytes(), 1000, 1000 + d))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(days.len(), SPREAD_DAYS as usize, "spread over the days");
     }
 
     #[test]
-    fn a_record_without_change_times_is_dropped() {
+    fn a_file_left_for_its_turn_stays_on_record_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scan-cache");
+        let d = [PathBuf::from("/d")];
+        merge_at(
+            &p,
+            "v/1",
+            100,
+            &d,
+            [entry("/d/a", 1), entry("/d/b", 2), entry("/d/gone", 3)],
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            standing(&p, Some("v/1")),
+            Standing {
+                files: 3,
+                current: 3
+            }
+        );
+        // The next day, new signatures: a is scanned, b waits, gone is gone.
+        let c = ScanCache::load(&p, "v/2");
+        let Known::Older(mark) = c.known(Path::new("/d/b"), &stamp(2, 1)) else {
+            panic!()
+        };
+        merge_at(
+            &p,
+            "v/2",
+            101,
+            &d,
+            [entry("/d/a", 1)],
+            [(&b"/d/b"[..], stamp(2, 1), mark)],
+        )
+        .unwrap();
+        assert_eq!(
+            standing(&p, Some("v/2")),
+            Standing {
+                files: 2,
+                current: 1
+            }
+        );
+        assert_eq!(standing(&p, None).current, 0);
+        let c = ScanCache::load(&p, "v/2");
+        assert_eq!(c.known(Path::new("/d/a"), &stamp(1, 1)), Known::Current);
+        assert_eq!(
+            c.known(Path::new("/d/b"), &stamp(2, 1)),
+            Known::Older(Mark {
+                day: 100,
+                signatures: "v/1".into()
+            })
+        );
+        clear(&p).unwrap();
+        assert_eq!(standing(&p, Some("v/2")), Standing::default());
+        clear(&p).unwrap();
+    }
+
+    #[test]
+    fn a_scan_after_new_signatures_takes_what_is_risky_or_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scan-cache");
+        let day = 1000;
+        // Three plain files, one for each day, and a program.
+        let plain: Vec<String> = (0..40).map(|i| format!("/d/{i}.txt")).collect();
+        let mut tool = stamp(1, 1);
+        tool.exec = true;
+        merge_at(
+            &p,
+            "v/1",
+            day,
+            &[],
+            plain
+                .iter()
+                .map(|n| (n.as_bytes(), stamp(1, 1)))
+                .chain([(&b"/d/tool"[..], tool), (&b"/d/a.zip"[..], stamp(1, 1))]),
+            [],
+        )
+        .unwrap();
+        let at = |d: u32| (day + d) as u64 * DAY_SECS;
+        let same = ScanCache::load(&p, "v/1");
+        let new = ScanCache::load(&p, "v/2");
+        assert_eq!(
+            same.for_scan(Path::new("/d/tool"), &tool, at(1)),
+            Known::Current
+        );
+        assert_eq!(new.for_scan(Path::new("/d/tool"), &tool, at(1)), Known::No);
+        assert_eq!(
+            new.for_scan(Path::new("/d/a.zip"), &stamp(1, 1), at(1)),
+            Known::No
+        );
+        assert_eq!(
+            new.for_scan(Path::new("/d/new"), &stamp(1, 1), at(1)),
+            Known::No
+        );
+        let scanned = |d| {
+            plain
+                .iter()
+                .filter(|n| new.for_scan(Path::new(n), &stamp(1, 1), at(d)) == Known::No)
+                .count()
+        };
+        let (one, two) = (scanned(1), scanned(2));
+        assert!(
+            one > 0 && one < plain.len(),
+            "some of them the first day: {one}"
+        );
+        assert!(two > 0 && two < plain.len(), "others the second: {two}");
+        assert_eq!(scanned(SPREAD_DAYS), plain.len(), "all of them by then");
+        // The same signatures: nothing is scanned again, however long ago.
+        assert!(
+            plain
+                .iter()
+                .all(|n| { same.for_scan(Path::new(n), &stamp(1, 1), at(90)) == Known::Current })
+        );
+    }
+
+    #[test]
+    fn a_record_in_an_older_format_is_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("scan-cache");
         let file = tmp.path().join("5 6 name");
         std::fs::write(&file, "x").unwrap();
-        // As the format before wrote it.
-        let old = format!("foil-scan-cache 1 v/1\n1 100 5 77 {}\n", file.display());
-        std::fs::write(&p, &old).unwrap();
-        assert_eq!(ScanCache::load(&p, "v/1").len(), 0);
-        assert!(!knows(&p, &file));
-        // Also when a scan only adds to it.
-        merge(&p, "v/1", &[], [entry("/d/new", 1)]).unwrap();
-        let now = std::fs::read_to_string(&p).unwrap();
-        assert!(now.starts_with("foil-scan-cache 2 v/1\n"), "{now}");
-        assert_eq!(ScanCache::load(&p, "v/1").len(), 1);
+        // As the formats before wrote it.
+        for old in [
+            format!("foil-scan-cache 1 v/1\n1 100 5 77 {}\n", file.display()),
+            format!("foil-scan-cache 2 v/1\n1 100 5 77 9 6 {}\n", file.display()),
+        ] {
+            std::fs::write(&p, &old).unwrap();
+            assert_eq!(ScanCache::load(&p, "v/1").len(), 0);
+            assert!(!knows(&p, &file));
+            // Also when a scan only adds to it.
+            merge(&p, "v/1", &[], [entry("/d/new", 1)]).unwrap();
+            let now = std::fs::read_to_string(&p).unwrap();
+            assert!(now.starts_with("foil-scan-cache 3\n"), "{now}");
+            assert_eq!(ScanCache::load(&p, "v/1").len(), 1);
+        }
     }
 
     #[test]
@@ -446,10 +806,12 @@ mod tests {
         // The next finished scan of the folder writes it afresh.
         merge(&p, "v/1", &docs, [entry("/d/a", 9)]).unwrap();
         assert_eq!(std::fs::read(&p).unwrap().split(|b| *b == b'\n').count(), 3);
-        // New signatures: what was on record is void, also when only adding.
+        // New signatures: what was on record stays, with the old ones.
         merge(&p, "v/2", &[], [entry("/e/x", 1)]).unwrap();
-        assert_eq!(ScanCache::load(&p, "v/1").len(), 0);
-        assert_eq!(ScanCache::load(&p, "v/2").len(), 1);
+        let c = ScanCache::load(&p, "v/2");
+        assert_eq!(c.len(), 2);
+        assert!(c.unchanged(Path::new("/e/x"), &stamp(1, 1)));
+        assert!(!c.unchanged(Path::new("/d/a"), &stamp(9, 1)));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 mod activity;
 mod ai;
 mod beacon;
+mod clam;
 mod desk;
 mod expected;
 mod files;

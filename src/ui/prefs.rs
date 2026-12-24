@@ -104,6 +104,14 @@ pub struct Prefs {
     endpoint_url: gtk::Entry,
     endpoint_model: gtk::Entry,
     language: Seg,
+    /// The virus scanner: the value beside each of its four lines, the
+    /// lines themselves (for their tooltips), and the button under them.
+    clam_values: [gtk::Label; 4],
+    clam_rows: [gtk::Box; 4],
+    clam_offer: gtk::Button,
+    /// What the button does when pressed.
+    clam_job: Rc<Cell<crate::clam::Offer>>,
+    demo: bool,
     /// Set while the widgets are being brought in line with the model, so
     /// that does not send the same values back.
     syncing: Rc<Cell<bool>>,
@@ -684,6 +692,56 @@ impl Prefs {
             true,
         ));
 
+        // The virus scanner. What stands beside each name is read when
+        // the sheet opens (`show_scanner`).
+        body.append(&section("Virus scanner"));
+        let first = crate::clam::demo().lines(&super::text::ago);
+        let clam_values: [gtk::Label; 4] = std::array::from_fn(|_| {
+            let l = gtk::Label::new(Some("…"));
+            l.add_css_class("foil-muted");
+            l.set_xalign(1.0);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l.set_justify(gtk::Justification::Right);
+            l
+        });
+        let clam_rows: [gtk::Box; 4] =
+            std::array::from_fn(|i| setting(first[i].name, &first[i].hint, &clam_values[i], true));
+        for row in &clam_rows {
+            body.append(row);
+        }
+        let clam_job = Rc::new(Cell::new(crate::clam::Offer::UpdateNow));
+        let clam_offer = inspector::button(clam_job.get().label(), None);
+        clam_offer.set_halign(gtk::Align::Start);
+        clam_offer.set_tooltip_text(Some("Says what it does, then asks for your password"));
+        {
+            let weak = Rc::downgrade(app);
+            let job = clam_job.clone();
+            clam_offer.connect_clicked(move |_| {
+                use crate::clam::Offer;
+                use crate::firewall::software::Job;
+                let Some(app) = weak.upgrade() else { return };
+                let job = match job.get() {
+                    Offer::UpdateNow => Job::UpdateSignatures,
+                    Offer::SetUp | Offer::TurnUpdatesOn => Job::SetUpScanner,
+                };
+                app.close_prefs();
+                app.run(inspector::Cmd::Ask(crate::protect::Act::Software(job)));
+            });
+        }
+        let offer_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        offer_row.add_css_class("foil-set");
+        offer_row.append(&clam_offer);
+        body.append(&offer_row);
+        body.append(&action_row(
+            Rc::downgrade(app),
+            "Scan every file again",
+            "Foil forgets which files it found clean. The next scan looks at all of them.",
+            "Forget which files were found clean? The next scan takes as long as the first one.",
+            "Forget them",
+            |_| (Action::ForgetScanned, None),
+        ));
+
         // Scan.
         body.append(&section("Reset"));
         body.append(&action_row(
@@ -1010,6 +1068,11 @@ impl Prefs {
             endpoint_url,
             endpoint_model,
             language,
+            clam_values,
+            clam_rows,
+            clam_offer,
+            clam_job,
+            demo: app.demo,
             syncing,
         }
     }
@@ -1155,6 +1218,7 @@ impl Prefs {
             self.update.set_label(CHECK);
             self.update_status.set_label(&crate::update::build_line());
         }
+        self.read_scanner();
         self.root.set_visible(true);
         self.scroll.vadjustment().set_value(0.0);
         self.opacity.grab_focus();
@@ -1172,6 +1236,47 @@ impl Prefs {
                 && let Some(p) = agents.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
             {
                 scroll.vadjustment().set_value(p.y() as f64 - 80.0);
+            }
+        });
+    }
+
+    /// Read how the virus scanner stands, off the main thread, and show it.
+    fn read_scanner(&self) {
+        let (values, rows) = (self.clam_values.clone(), self.clam_rows.clone());
+        let (offer, job) = (self.clam_offer.clone(), self.clam_job.clone());
+        let show = move |s: crate::clam::Standing| {
+            for (i, line) in s.lines(&super::text::ago).into_iter().enumerate() {
+                values[i].set_label(&line.value);
+                if line.warn {
+                    values[i].add_css_class("warn");
+                } else {
+                    values[i].remove_css_class("warn");
+                }
+                rows[i].set_tooltip_text(Some(&line.hint));
+                rows[i].update_property(&[gtk::accessible::Property::Description(&line.hint)]);
+            }
+            job.set(s.offer());
+            offer.set_label(s.offer().label());
+        };
+        if self.demo {
+            show(crate::clam::demo());
+            return;
+        }
+        glib::spawn_future_local(async move {
+            if let Ok(s) = gtk::gio::spawn_blocking(crate::clam::read).await {
+                show(s);
+            }
+        });
+    }
+
+    /// Scroll the sheet to the virus scanner (for screenshots).
+    pub fn show_scanner(&self) {
+        let (scroll, row) = (self.scroll.clone(), self.clam_rows[0].clone());
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            if let Some(child) = scroll.child()
+                && let Some(p) = row.compute_point(&child, &gtk::graphene::Point::new(0.0, 0.0))
+            {
+                scroll.vadjustment().set_value(p.y() as f64 - 60.0);
             }
         });
     }

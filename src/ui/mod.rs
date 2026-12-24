@@ -4148,6 +4148,11 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     w.prefs.show_agents();
                 }
             }
+            "prefs-scanner" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.prefs.show_scanner();
+                }
+            }
             "prefs-background" => {
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.prefs.show_background();

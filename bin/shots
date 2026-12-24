@@ -18,7 +18,8 @@
 # before setting up the scanner) and sign-in (a second opinion that failed
 # because the agent is not signed in),
 # agents (the sheet at its agent list), background (the sheet at the
-# switches for the background watch; not in the default set), opacity (the sheet open at 85 % over a busy
+# switches for the background watch; not in the default set), scanner (the
+# sheet at the virus scanner; not in the default set), opacity (the sheet open at 85 % over a busy
 # backdrop), translucent (the window at 80 % over that backdrop),
 # quarantine (the overview's Quarantine list open), quarantined (one file in
 # quarantine), restore (the page that asks before putting one back), first
@@ -143,6 +144,7 @@ steps_for() {
     opinion|claude) echo "$settle;r;wait:600;a;wait:4000;window:$png;quit" ;;
     agents) echo "$settle;prefs;prefs-agents;wait:600;window:$png;quit" ;;
     background) echo "$settle;prefs;prefs-background;wait:600;window:$png;quit" ;;
+    scanner) echo "$settle;prefs;prefs-scanner;wait:600;window:$png;quit" ;;
     agent-off) echo "$settle;agent:off;r;wait:900;window:$png;quit" ;;
     agent-terminal) echo "$settle;agent:omarchy;r;wait:600;a;wait:1500;window:$png;quit" ;;
     # The demo's scan stands a third of the way through a big folder; a

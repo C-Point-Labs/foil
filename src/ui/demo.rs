@@ -680,6 +680,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             m.timeline.signature_updates.clear();
             m.activity.clear();
         }
+        Action::ForgetScanned => {}
         Action::ResetExpected => {
             for p in &mut m.open_ports {
                 p.expected = false;

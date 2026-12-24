@@ -40,6 +40,9 @@ pub struct FileStamp {
     pub ino: u64,
     pub ctime: i64,
     pub ctime_nsec: i64,
+    /// Whether anyone may run it. Changing that moves the change time, so
+    /// it never differs alone.
+    pub exec: bool,
 }
 
 impl FileStamp {
@@ -51,6 +54,7 @@ impl FileStamp {
             ino: m.ino(),
             ctime: m.ctime(),
             ctime_nsec: m.ctime_nsec(),
+            exec: m.mode() & 0o111 != 0,
         }
     }
 }

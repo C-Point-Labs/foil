@@ -552,6 +552,9 @@ pub enum Action {
     ClearHistory,
     /// Forget every port marked as expected.
     ResetExpected,
+    /// Forget which files were found clean, so the next scan looks at
+    /// every file again.
+    ForgetScanned,
     /// Read the network and the firewall again now, not at the next interval.
     Refresh,
     /// End the pause of the background watch.

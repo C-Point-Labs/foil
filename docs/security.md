@@ -40,7 +40,7 @@ To read a release before you take it, look at its tag on GitHub, or run `bin/ins
 | `~/.config/foil/expected-programs.json` | Programs you marked as expected: their program file, or their name. |
 | `~/.local/state/foil/history.jsonl` | 24 hours of history: connection counts per program, when ports opened, scans, signature updates. **Settings → Keep history** turns recording off. |
 | `~/.local/state/foil/last-scan.json` | The last scan's result: its folders, and per finding the file path, signature, SHA-256 and size. |
-| `~/.local/state/foil/scan-cache` | Per file found clean: its path, size, modification time, change time and inode, and the signature version. Never file contents. |
+| `~/.local/state/foil/scan-cache` | Per file found clean: its path, size, modification time, change time and inode, the day of that scan and the signature version. Never file contents. |
 | `~/.local/share/foil/quarantine/index.json` | Per quarantined file: where it was (exactly), SHA-256, signature, size, permissions and when it moved. |
 | `~/.local/share/foil/dbip-city-lite.mmdb` | The city database, once it is downloaded. |
 | `~/.local/state/foil/claude-cwd` | The empty folder an agent runs in, with the last question for a terminal agent. |

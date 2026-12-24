@@ -423,6 +423,9 @@ impl Live {
                     None
                 })
                 .map_err(|e| format!("Could not forget the expected ports: {e}")),
+            Action::ForgetScanned => crate::scan_cache::clear(&crate::scan_cache::path())
+                .map(|()| None)
+                .map_err(|e| format!("Could not forget the files found clean: {e}")),
             Action::Refresh => {
                 *lock(&self.net) = None;
                 Ok(None)
