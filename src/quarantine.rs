@@ -182,7 +182,7 @@ impl Default for Quarantine {
 
 /// Moves a file; `rename` is a parameter so tests can act as if the two
 /// places were on different filesystems.
-type Rename = dyn Fn(&Path, &Path) -> std::io::Result<()>;
+type Rename<'a> = dyn Fn(&Path, &Path) -> std::io::Result<()> + 'a;
 
 impl Quarantine {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -293,7 +293,9 @@ impl Quarantine {
         rename: &Rename,
     ) -> std::io::Result<Entry> {
         use std::os::unix::ffi::OsStrExt;
-        let meta = std::fs::symlink_metadata(path)?;
+        // From here on it is this one file, whatever happens to its name.
+        let file = Pinned::open(path)?;
+        let meta = file.meta.clone();
         if !meta.is_file() {
             return Err(std::io::Error::other(
                 "only regular files can be quarantined",
@@ -301,7 +303,7 @@ impl Quarantine {
         }
         self.create_dir()?;
         crate::expected::with_lock(&self.index_path(), || {
-            let sha256 = sha256.or_else(|| crate::scan::sha256_file(path));
+            let sha256 = sha256.or_else(|| crate::scan::sha256_file(&file.path()));
             let mode = meta.mode() & 0o7777;
             let name = path
                 .file_name()
@@ -310,16 +312,14 @@ impl Quarantine {
             let time = crate::scan::now();
             let dest = reserve(&self.dir, time, &name)?;
             // Strip execute and write bits before moving, so it is never runnable.
-            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)) {
+            if let Err(e) = file.chmod(0o400) {
                 let _ = std::fs::remove_file(&dest);
                 return Err(e);
             }
-            if let Err(e) = move_into(path, &dest, rename) {
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+            if let Err(e) = take(&file, path, &dest, rename) {
+                let _ = file.chmod(mode);
                 return Err(e);
             }
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o400))?;
             let raw = path.as_os_str().as_bytes();
             let entry = Entry {
                 id: dest
@@ -340,7 +340,7 @@ impl Quarantine {
             if let Err(e) = self.save(&index) {
                 // Unrecorded, it could never be restored: put it back.
                 if move_into(&dest, path, rename).is_ok() {
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+                    let _ = Pinned::open(path).and_then(|f| f.chmod(mode));
                 }
                 return Err(e);
             }
@@ -400,7 +400,7 @@ impl Quarantine {
                 let _ = std::fs::remove_file(&original);
                 return Err(e);
             }
-            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(entry.mode))?;
+            Pinned::open(&original)?.chmod(entry.mode)?;
             index.entries.retain(|e| e.id != entry.id);
             self.save(&index)?;
             Ok(original)
@@ -551,13 +551,115 @@ fn reserve(dir: &Path, time: u64, name: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free name in the quarantine"))
 }
 
+const O_PATH: i32 = 0o10000000;
+/// "Do not follow a link"; its number differs per processor.
+const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o100000
+} else {
+    0o400000
+};
+
+/// One file, held on to by a descriptor: a name can come to mean another
+/// file (or a link to one) at any moment, this cannot. Opened without
+/// reading, so a file its owner may not read can be held too.
+struct Pinned {
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+}
+
+impl Pinned {
+    /// What is at `path` itself: a link is opened as the link it is.
+    fn open(path: &Path) -> std::io::Result<Pinned> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(path)?;
+        let meta = file.metadata()?;
+        Ok(Pinned { file, meta })
+    }
+
+    /// A path that leads to exactly this file, whatever it is called now.
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        // By number, not "self": sha256sum, a process of its own, reads it.
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.file.as_raw_fd()
+        ))
+    }
+
+    /// Set its permissions. Never a link's: that would be its target's.
+    fn chmod(&self, mode: u32) -> std::io::Result<()> {
+        if !self.meta.is_file() {
+            return Err(changed());
+        }
+        std::fs::set_permissions(self.path(), std::fs::Permissions::from_mode(mode))
+    }
+
+    /// Whether `path` is this file (and no link to it).
+    fn is_at(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == (self.meta.dev(), self.meta.ino()))
+    }
+}
+
+fn changed() -> std::io::Error {
+    std::io::Error::other(
+        "The file was replaced by another one while Foil was moving it, so Foil left it alone. Scan again.",
+    )
+}
+
+/// Move `file`, last seen at `path`, onto `dest` (a placeholder), and make
+/// sure that it is this file that arrived. When not, everything is put back
+/// and the placeholder is gone.
+fn take(file: &Pinned, path: &Path, dest: &Path, rename: &Rename) -> std::io::Result<()> {
+    let drop_dest = |e| {
+        let _ = std::fs::remove_file(dest);
+        Err(e)
+    };
+    if !file.is_at(path) {
+        return drop_dest(changed());
+    }
+    match rename(path, dest) {
+        Ok(()) if file.is_at(dest) => file.chmod(0o400),
+        Ok(()) => {
+            // Something else took the name just before: back with it, unless
+            // the name is taken again. Then it stays here, listed.
+            if std::fs::symlink_metadata(path).is_err() {
+                let _ = std::fs::rename(dest, path);
+            }
+            Err(changed())
+        }
+        Err(e) if crosses(&e) => {
+            let copied = std::fs::copy(file.path(), dest)
+                .and_then(|_| std::fs::File::open(dest)?.sync_all())
+                .and_then(|()| Pinned::open(dest)?.chmod(0o400))
+                .and_then(|()| {
+                    if file.is_at(path) {
+                        std::fs::remove_file(path)
+                    } else {
+                        Err(changed())
+                    }
+                });
+            copied.or_else(drop_dest)
+        }
+        Err(e) => drop_dest(e),
+    }
+}
+
+/// The two places are on different filesystems.
+fn crosses(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::CrossesDevices || e.raw_os_error() == Some(18)
+}
+
 /// Move `from` onto `to` (a placeholder this module created). Across
 /// filesystems: copy, flush, then remove the original; when the original
 /// cannot be removed, the copy is taken back and the move fails.
 fn move_into(from: &Path, to: &Path, rename: &Rename) -> std::io::Result<()> {
     match rename(from, to) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::CrossesDevices || e.raw_os_error() == Some(18) => {
+        Err(e) if crosses(&e) => {
             std::fs::copy(from, to)?;
             std::fs::File::open(to)?.sync_all()?;
             if let Err(e) = std::fs::remove_file(from) {
@@ -810,5 +912,54 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
         assert!(q.add(&link, "X", None).is_err());
         assert!(q.add(tmp.path(), "X", None).is_err());
+    }
+
+    #[test]
+    fn a_link_put_in_the_files_place_never_reaches_what_it_points_to() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("bad");
+        let precious = tmp.path().join("precious");
+        std::fs::write(&precious, "mine").unwrap();
+        std::fs::set_permissions(&precious, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // The name turns into a link right before the move, on one
+        // filesystem and across two.
+        let swap = || {
+            std::fs::rename(&f, tmp.path().join("moved-away")).unwrap();
+            std::os::unix::fs::symlink(&precious, &f).unwrap();
+        };
+        let near = |a: &Path, b: &Path| {
+            swap();
+            std::fs::rename(a, b)
+        };
+        let far = |a: &Path, b: &Path| {
+            swap();
+            cross_device(a, b)
+        };
+        let ways: [&Rename; 2] = [&near, &far];
+        for rename in ways {
+            std::fs::write(&f, "bad").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let e = q.add_with(&f, "X", None, rename).unwrap_err();
+            assert!(e.to_string().contains("replaced"), "{e}");
+            assert_eq!(std::fs::read_to_string(&precious).unwrap(), "mine");
+            assert_eq!(mode(&precious), 0o640, "its permissions stay");
+            assert!(f.is_symlink(), "the link is back where it was");
+            assert_eq!(mode(&tmp.path().join("moved-away")), 0o755);
+            assert!(q.list().is_empty(), "{:?}", q.list());
+            std::fs::remove_file(&f).unwrap();
+            std::fs::remove_file(tmp.path().join("moved-away")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_its_owner_may_not_read_goes_too() {
+        let (tmp, q) = setup();
+        let f = tmp.path().join("tool");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let e = q.add(&f, "X", None).unwrap();
+        assert_eq!((e.mode, mode(&q.dir().join(&e.id))), (0o111, 0o400));
+        q.restore(&e.id).unwrap();
+        assert_eq!(mode(&f), 0o111);
     }
 }
