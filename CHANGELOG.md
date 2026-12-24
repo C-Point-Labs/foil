@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.2.0 (date to be filled in)
+## 0.2.0 (2026-12-24)
 
 ### The window
 
