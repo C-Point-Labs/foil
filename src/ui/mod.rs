@@ -113,6 +113,11 @@ pub struct App {
     pub tones: Cell<Tones>,
     /// Colours for programs and folders, from the theme.
     pub cats: RefCell<theme::Categories>,
+    /// The program whose page is open, as Foil last saw it running: its
+    /// page stays when it stops.
+    last_seen: RefCell<Option<crate::procs::Program>>,
+    /// The colours are the strong ones (a setting), not the theme's.
+    vivid: Cell<bool>,
     /// The program picked in the legend: its arcs and its part of the
     /// timeline stay, the rest dims. Let go when the program leaves the
     /// legend, and on Esc.
@@ -413,6 +418,10 @@ impl App {
             return;
         }
         self.notice.replace(None);
+        self.last_seen.replace(match &t {
+            Some(Target::Process(key)) => self.model.borrow().processes.find(key).cloned(),
+            _ => None,
+        });
         let old = self.sel.replace(t.clone());
         if self.showing_programs() {
             self.reload();
@@ -1063,6 +1072,18 @@ impl App {
                 c.queue_draw();
             }
         }
+        if self.vivid.get() != m.settings.vivid {
+            self.vivid.set(m.settings.vivid);
+            let (palette, _) = theme::load_active();
+            self.cats.replace(theme::Categories::new(
+                &palette,
+                &self.tones.get(),
+                m.settings.vivid,
+            ));
+            for c in &w.canvases {
+                c.queue_draw();
+            }
+        }
         // The side panel as wide as it was dragged, or its usual width.
         if let Some(mode) = w.mode.get()
             && !mode.stacked()
@@ -1162,8 +1183,31 @@ impl App {
             t.as_ref()
                 .is_none_or(|t| inspector::detail(&self.model.borrow(), t).is_some())
         };
-        if !exists(&self.sel.borrow()) {
-            self.sel.replace(None);
+        // A program that is being read stays to read when it stops: its
+        // page keeps what Foil last saw of it, until the user leaves it.
+        let open = match self.sel.borrow().as_ref() {
+            Some(Target::Process(key)) => Some(key.clone()),
+            _ => None,
+        };
+        match open {
+            Some(key) => {
+                if let Some(s) = self.model.borrow().processes.find(&key) {
+                    self.last_seen.replace(Some(s.clone()));
+                } else if self
+                    .last_seen
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|s| s.key != key)
+                {
+                    self.sel.replace(None);
+                }
+            }
+            None => {
+                self.last_seen.replace(None);
+                if !exists(&self.sel.borrow()) {
+                    self.sel.replace(None);
+                }
+            }
         }
         if !exists(&self.focus.borrow()) {
             self.focus.replace(None);
@@ -1514,9 +1558,16 @@ impl App {
                 }
                 Page::Detail(d)
             }
-            None => match self.search.borrow().as_deref() {
-                Some(q) => Page::Detail(inspector::search_page(&m, q)),
-                None => Page::Overview(self.overview(&m)),
+            None => match (
+                self.sel.borrow().as_ref(),
+                self.last_seen.borrow().as_ref(),
+                self.search.borrow().as_deref(),
+            ) {
+                (Some(Target::Process(key)), Some(s), _) if s.key == *key => {
+                    Page::Detail(inspector::stopped_page(&m, s))
+                }
+                (_, _, Some(q)) => Page::Detail(inspector::search_page(&m, q)),
+                _ => Page::Overview(self.overview(&m)),
             },
         }
     }
@@ -2551,6 +2602,17 @@ impl App {
             opinion: subject.and_then(|s| self.opinion_for(&self.model.borrow(), &s)),
             asker: Asker::of(&self.model.borrow()),
             notice: self.notice.borrow().clone(),
+            // A question or a review step is a page of its own.
+            thing: self
+                .sel
+                .borrow()
+                .as_ref()
+                .filter(|_| {
+                    matches!(page, Page::Detail(_))
+                        && self.asked.borrow().is_none()
+                        && self.triage.borrow().is_none()
+                })
+                .map(|t| format!("thing\u{1}{}", target_uri(t))),
         };
         w.inspector.show(
             self,
@@ -2576,6 +2638,7 @@ impl App {
                 } else {
                     None
                 },
+                thing: None,
             };
             drop(m);
             w.list.show(
@@ -2627,8 +2690,11 @@ impl App {
     fn style(&self) {
         let (palette, _) = theme::load_active();
         self.tones.set(Tones::from_palette(&palette));
-        self.cats
-            .replace(theme::Categories::new(&palette, &self.tones.get()));
+        self.cats.replace(theme::Categories::new(
+            &palette,
+            &self.tones.get(),
+            self.vivid.get(),
+        ));
         let (font, rounding) = self.look.borrow().clone();
         if let Some(w) = self.w.borrow().as_ref() {
             let mut css = palette.to_css(font.as_deref(), gtk::minor_version() >= 16);
@@ -3030,6 +3096,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         model: RefCell::new(model),
         demo,
         sel: RefCell::new(None),
+        last_seen: RefCell::new(None),
         prev_sel: RefCell::new(None),
         fade_start: Cell::new(0),
         focus: RefCell::new(None),
@@ -3039,7 +3106,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         cats: RefCell::new(theme::Categories::new(
             &palette,
             &Tones::from_palette(&palette),
+            false,
         )),
+        vivid: Cell::new(false),
         hl: RefCell::new(None),
         arcs: RefCell::new(HashMap::new()),
         sweep: Cell::new(0.0),
@@ -3826,6 +3895,33 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.inspector.search.set_text(&s[7..]);
                 }
+            }
+            "vivid" => app.act(Action::SetSetting(model::Setting::Vivid(true))),
+            "sidepos" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    eprintln!("sidepos {}", w.inspector.scroll_pos());
+                }
+            }
+            s if s.starts_with("sidescroll:") => {
+                if let (Some(w), Ok(y)) = (app.w.borrow().as_ref(), s[11..].parse()) {
+                    w.inspector.scroll_to(y);
+                }
+            }
+            "updating" => {
+                if let Some(w) = app.w.borrow().as_ref() {
+                    w.prefs.show_updating();
+                }
+            }
+            // The program with this key stops, as far as Foil can tell.
+            s if s.starts_with("gone:") => {
+                let key = &s[5..];
+                {
+                    let mut m = app.model.borrow_mut();
+                    m.processes.programs.retain(|p| p.key != key);
+                    m.processes.running = m.processes.running.saturating_sub(1);
+                }
+                app.after_change();
+                app.render();
             }
             s if s.starts_with("side:") => {
                 if let Ok(w) = s[5..].parse() {

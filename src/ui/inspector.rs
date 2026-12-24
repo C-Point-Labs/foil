@@ -348,6 +348,10 @@ pub struct Extra {
     pub opinion: Option<Opinion>,
     pub asker: Asker,
     pub notice: Option<Notice>,
+    /// What the page is about, when it is the page of something picked: the
+    /// same thing is the same page whatever its title says now (a count, a
+    /// standing), so it refreshes in place and stays where it was scrolled.
+    pub thing: Option<String>,
 }
 
 /// Who a second opinion comes from: the agent in use, by its display name.
@@ -1474,7 +1478,32 @@ fn programs_page(m: &Model) -> Detail {
 /// A running program with signs of malware: what Foil saw, each sign in
 /// plain words, and what can be done (stop it, check its file, mark it).
 fn process_page(m: &Model, key: &str) -> Option<Detail> {
-    let s = m.processes.find(key)?;
+    m.processes.find(key).map(|s| program_page(m, s))
+}
+
+/// The page of a program that stopped while it was open: what Foil last
+/// saw of it stays to read, and what can still be done (its program file)
+/// stays to do. Nothing that needs the running program is offered.
+pub fn stopped_page(m: &Model, s: &Program) -> Detail {
+    let mut d = program_page(m, s);
+    d.kind = "Stopped program".into();
+    d.tone = Tone::Muted;
+    d.text = format!(
+        "It no longer runs. This is what Foil last saw of it. {}",
+        d.text
+    );
+    d.facts
+        .retain(|f| !matches!(f.key.as_str(), "Uses" | "Running for" | "State"));
+    d.actions.retain(|a| {
+        !matches!(
+            &a.cmd,
+            Cmd::Ask(_) | Cmd::Do(Action::Explain(_)) | Cmd::Do(Action::ExpectProgram { .. })
+        )
+    });
+    d
+}
+
+fn program_page(m: &Model, s: &Program) -> Detail {
     let (kind, _, tone) = standing_words(s);
     // Its name and number are the page's title: not said twice.
     let mut facts = Vec::new();
@@ -1633,7 +1662,7 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
         });
     }
     actions.push(explain(Subject::Process { key: s.key.clone() }));
-    Some(Detail {
+    Detail {
         kind: kind.into(),
         tone,
         title: format!("{} · {}", s.name, s.pid),
@@ -1654,7 +1683,7 @@ fn process_page(m: &Model, key: &str) -> Option<Detail> {
         told,
         actions,
         ..Default::default()
-    })
+    }
 }
 
 /// A block as the firewall names it, for the clipboard: "203.0.113.7" or
@@ -3228,6 +3257,20 @@ impl Inspector {
         self.root.set_size_request(w, -1);
     }
 
+    /// Where the page in view is scrolled to, and scrolling it: for checks.
+    pub fn scroll_pos(&self) -> f64 {
+        self.view
+            .borrow()
+            .as_ref()
+            .map_or(0.0, |v| v.scroll.vadjustment().value())
+    }
+
+    pub fn scroll_to(&self, y: f64) {
+        if let Some(v) = self.view.borrow().as_ref() {
+            v.scroll.vadjustment().set_value(y);
+        }
+    }
+
     pub fn show(&self, app: &App, page: Page, focus: Option<&Target>, extra: Extra) {
         let key = (page.clone(), extra.clone(), focus.cloned());
         if self.shown.borrow().as_ref() == Some(&key) {
@@ -3235,7 +3278,7 @@ impl Inspector {
         }
         self.shown.replace(Some(key));
         self.asker.replace(extra.asker.clone());
-        let id = page_id(&page);
+        let id = extra.thing.clone().unwrap_or_else(|| page_id(&page));
         let current = self.view.borrow().clone().filter(|v| v.id == id);
         let view = match current {
             Some(v) => {
@@ -3251,7 +3294,7 @@ impl Inspector {
                 v
             }
             None => {
-                let v = self.build(app, page, focus);
+                let v = self.build(app, id, page, focus);
                 let n = self.page.get() + 1;
                 self.page.set(n);
                 let name = format!("p{}", n % 2);
@@ -3301,7 +3344,7 @@ impl Inspector {
         view.col.append(&l);
     }
 
-    fn build(&self, app: &App, page: Page, focus: Option<&Target>) -> Rc<View> {
+    fn build(&self, app: &App, id: String, page: Page, focus: Option<&Target>) -> Rc<View> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let header = gtk::Box::new(gtk::Orientation::Vertical, 10);
         header.add_css_class("foil-insp-head");
@@ -3334,7 +3377,7 @@ impl Inspector {
             root.append(&footer);
         }
         let view = Rc::new(View {
-            id: page_id(&page),
+            id,
             page: RefCell::new(page),
             root,
             header,

@@ -146,10 +146,42 @@ fn plate(cr: &cairo::Context, g: &Geo, z: f64, t: &Tones) {
     let c = g.corners(0.0, 0.0, g.w, D, z);
     poly(cr, &c);
     // A pane of the same glass as the window: as the window lets more of
-    // the desktop through, so does the sheet.
-    pen::set_a(cr, t.bg.mix(t.fg, 0.07), 0.82 * pen::area_alpha());
+    // the desktop through, so does the sheet. Denser at its near edge,
+    // clearer and lighter toward the far one, as glass seen at an angle.
+    let aa = pen::area_alpha();
+    let (near, back) = (t.bg.mix(t.fg, 0.05), t.bg.mix(t.fg, 0.13));
+    let fill = cairo::LinearGradient::new(c[0].0, c[0].1, c[3].0, c[3].1);
+    fill.add_color_stop_rgba(0.0, near.0, near.1, near.2, 0.86 * aa);
+    fill.add_color_stop_rgba(1.0, back.0, back.1, back.2, 0.6 * aa);
+    let _ = cr.set_source(&fill);
     let _ = cr.fill_preserve();
     pen::set_a(cr, t.border, 0.9);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    // A band of light across it, and light caught on its far and left
+    // edges.
+    cr.save().ok();
+    poly(cr, &c);
+    cr.clip();
+    let band = |x0: f64, x1: f64| {
+        [
+            g.p(g.w * x0, 0.0, z),
+            g.p(g.w * x1, 0.0, z),
+            g.p(g.w * (x1 - 0.22), D, z),
+            g.p(g.w * (x0 - 0.22), D, z),
+        ]
+    };
+    poly(cr, &band(0.34, 0.47));
+    pen::set_a(cr, t.fg, 0.035);
+    let _ = cr.fill();
+    poly(cr, &band(0.5, 0.53));
+    pen::set_a(cr, t.fg, 0.045);
+    let _ = cr.fill();
+    cr.restore().ok();
+    cr.move_to(c[0].0, c[0].1);
+    cr.line_to(c[3].0, c[3].1);
+    cr.line_to(c[2].0, c[2].1);
+    pen::set_a(cr, t.fg, 0.3);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     let (a, b, e) = (g.p(0.0, 0.0, z), g.p(g.w, 0.0, z), g.p(g.w, D, z));

@@ -83,10 +83,12 @@ pub struct Prefs {
     /// The update button, its line, and where the update stands.
     update: gtk::Button,
     update_status: gtk::Label,
+    update_bar: gtk::ProgressBar,
     update_state: Rc<RefCell<Stage>>,
     opacity: gtk::Scale,
     opacity_value: gtk::Label,
     motion: Seg,
+    colours: Seg,
     refresh: Seg,
     show_local: gtk::Switch,
     keep_history: gtk::Switch,
@@ -481,6 +483,19 @@ impl Prefs {
             true,
         ));
 
+        let colours = {
+            let send = send.clone();
+            Seg::new("Colours", &["Theme", "Vivid"], move |i| {
+                send(Setting::Vivid(i == 1))
+            })
+        };
+        body.append(&setting(
+            "Colours",
+            "Theme draws programs and folders in your theme's own colours. Vivid gives each a strong colour of its own, whatever the theme has.",
+            &colours.root,
+            true,
+        ));
+
         // Network.
         body.append(&section("Network"));
         let refresh = {
@@ -725,23 +740,31 @@ impl Prefs {
         sheet.append(&scroll);
         // Foil itself, always in view under the settings: which one this
         // is, whether there is a newer one, and taking it off this computer.
-        let foot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        // Two lines: this Foil and the one thing to do about it, then how
+        // that stands, with About and Remove. A bar under them while an
+        // update runs.
+        let foot = gtk::Box::new(gtk::Orientation::Vertical, 6);
         foot.add_css_class("foil-sheet-foot");
-        let about_foil = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        about_foil.set_hexpand(true);
-        about_foil.set_valign(gtk::Align::Center);
-        let which = text("Foil", &["foil-small"]);
+        let first = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let second = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let which = text(&crate::update::name_line(), &["foil-strong", "foil-tnum"]);
         which.set_wrap(false);
-        about_foil.append(&which);
+        which.set_hexpand(true);
+        which.set_valign(gtk::Align::Center);
+        which.set_tooltip_text(Some(&crate::version()));
+        first.append(&which);
         let status = text(
             &crate::update::build_line(),
             &["foil-muted", "foil-small", "foil-tnum"],
         );
         status.set_wrap(false);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        status.set_tooltip_text(Some(&crate::version()));
-        about_foil.append(&status);
-        foot.append(&about_foil);
+        status.set_hexpand(true);
+        status.set_valign(gtk::Align::Center);
+        second.append(&status);
+        let bar = gtk::ProgressBar::new();
+        bar.add_css_class("foil-update-bar");
+        bar.set_visible(false);
         let update = gtk::Button::with_label(CHECK);
         update.add_css_class("foil-b");
         update.set_focus_on_click(false);
@@ -776,7 +799,7 @@ impl Prefs {
             type Shared<T> = std::sync::Arc<std::sync::Mutex<(&'static str, Option<T>)>>;
             let state = update_state.clone();
             let weak = Rc::downgrade(app);
-            let (status, said) = (status.clone(), said.clone());
+            let (status, said, bar) = (status.clone(), said.clone(), bar.clone());
             update.connect_clicked(move |btn| {
                 let Some(app) = weak.upgrade() else { return };
                 said.set_visible(false);
@@ -858,24 +881,36 @@ impl Prefs {
                             });
                         }
                         let began = std::time::Instant::now();
-                        let (btn, status, said, state, weak) = (
+                        let (btn, status, said, state, weak, bar) = (
                             btn.clone(),
                             status.clone(),
                             said.clone(),
                             state.clone(),
                             weak.clone(),
+                            bar.clone(),
                         );
-                        glib::timeout_add_local(Duration::from_millis(200), move || {
+                        bar.set_fraction(0.0);
+                        bar.set_visible(true);
+                        // The step now, and when it began.
+                        let mut at = ("", began);
+                        glib::timeout_add_local(Duration::from_millis(100), move || {
                             let (step, done) = {
                                 let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                                 (s.0, s.1.take())
                             };
                             let Some(done) = done else {
+                                if at.0 != step {
+                                    at = (step, std::time::Instant::now());
+                                }
+                                // Never back: a step may be told late.
+                                let p = crate::update::progress(step, at.1.elapsed().as_secs_f64());
+                                bar.set_fraction(p.max(bar.fraction()));
                                 let t = began.elapsed().as_secs();
-                                status.set_label(&format!("{step}… {}:{:02}", t / 60, t % 60));
+                                status.set_label(&format!("{step} · {}:{:02}", t / 60, t % 60));
                                 return glib::ControlFlow::Continue;
                             };
                             btn.set_sensitive(true);
+                            bar.set_visible(false);
                             match done {
                                 Ok(Outcome::Newest) => {
                                     state.replace(Stage::Newest);
@@ -913,9 +948,12 @@ impl Prefs {
                 }
             });
         }
-        foot.append(&about);
-        foot.append(&remove);
-        foot.append(&update);
+        first.append(&update);
+        second.append(&about);
+        second.append(&remove);
+        foot.append(&first);
+        foot.append(&second);
+        foot.append(&bar);
         sheet.append(&foot);
         // As wide as the side panel it takes the place of, and narrower with
         // the window.
@@ -954,10 +992,12 @@ impl Prefs {
             scroll,
             update,
             update_status: status,
+            update_bar: bar,
             update_state,
             opacity,
             opacity_value,
             motion,
+            colours,
             refresh,
             show_local,
             keep_history,
@@ -990,6 +1030,7 @@ impl Prefs {
             .set_label(&format!("{}%", s.background_opacity));
         self.motion
             .show(MOTIONS.iter().position(|m| *m == s.motion).unwrap_or(0));
+        self.colours.show(usize::from(s.vivid));
         self.refresh.show(
             REFRESH_CHOICES
                 .iter()
@@ -1096,6 +1137,16 @@ impl Prefs {
         }
     }
 
+    /// The foot as it stands partway through an update, for a still.
+    pub fn show_updating(&self) {
+        self.update.set_label("Updating…");
+        self.update.set_sensitive(false);
+        self.update_status.set_label("Building Foil · 0:21");
+        self.update_bar
+            .set_fraction(crate::update::progress("Building Foil", 21.0));
+        self.update_bar.set_visible(true);
+    }
+
     pub fn open(&self) {
         // "Up to date" was true when it was asked: a later look at the
         // settings may ask again.
@@ -1168,5 +1219,6 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::QuarantineNew(s.quarantine_new),
         Setting::FirstConnections(s.first_connections),
         Setting::SideWidth(s.side_width),
+        Setting::Vivid(s.vivid),
     ]
 }

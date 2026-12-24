@@ -57,29 +57,45 @@ pub fn version() -> String {
         .unwrap_or_else(|| format!("{} (built by hand)", env!("CARGO_PKG_VERSION")))
 }
 
-/// What the foot says when this Foil is the newest: "Up to date · 24 Dec
-/// 00:41".
+/// What the foot says when this Foil is the newest.
 pub fn newest_line() -> String {
+    "Up to date".into()
+}
+
+/// This Foil's name in the foot of Settings: "Foil · 24 Dec 15:41".
+pub fn name_line() -> String {
     match built()
         .map(|t| date(t, crate::scan::now(), false))
         .filter(|d| !d.is_empty())
     {
-        Some(when) => format!("Up to date · {when}"),
-        None => "Up to date".into(),
+        Some(when) => format!("Foil · {when}"),
+        None => "Foil".into(),
     }
 }
 
-/// Which Foil this is, for the foot of Settings: "24 Dec 00:41 · 8ff9f79".
+/// Under the name, until something was asked: "build 8ff9f79".
 pub fn build_line() -> String {
-    let short = commit().map(|c| &c[..c.len().min(7)]);
-    let when = built()
-        .map(|t| date(t, crate::scan::now(), false))
-        .filter(|d| !d.is_empty());
-    match (when, short) {
-        (Some(when), Some(c)) => format!("{when} · {c}"),
-        (None, Some(c)) => format!("build {c}"),
-        _ => "built by hand".into(),
+    match commit() {
+        Some(c) => format!("build {}", &c[..c.len().min(7)]),
+        None => "built by hand".into(),
     }
+}
+
+/// How far an update is, 0 to 1, for the bar: each step has its share of
+/// the whole, and within a step the bar moves on with the time, slower and
+/// slower, so it never stands still and never claims the step is done.
+pub fn progress(step: &str, secs_in_step: f64) -> f64 {
+    // (where the step starts, where it ends, seconds it usually takes)
+    let (from, to, usual) = match step {
+        "Looking for a newer Foil" => (0.0, 0.04, 2.0),
+        "Getting the newest" => (0.04, 0.12, 4.0),
+        "Building the helper" => (0.12, 0.22, 8.0),
+        "Building Foil" => (0.22, 0.9, 45.0),
+        "Installing" => (0.9, 0.97, 4.0),
+        "Getting the city database" => (0.97, 1.0, 6.0),
+        _ => (0.0, 0.04, 2.0),
+    };
+    from + (to - from) * (1.0 - (-secs_in_step.max(0.0) / usual).exp())
 }
 
 /// The newest commit of `listing` (what `git ls-remote` printed), when it
@@ -245,6 +261,26 @@ pub fn open_after_this_one(exe: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_only_moves_forward() {
+        let steps = [
+            "Looking for a newer Foil",
+            "Getting the newest",
+            "Building the helper",
+            "Building Foil",
+            "Installing",
+            "Getting the city database",
+        ];
+        let mut last = 0.0;
+        for s in steps {
+            for t in [0.0, 1.0, 30.0, 600.0] {
+                let p = progress(s, t);
+                assert!(p >= last && p <= 1.0, "{s} at {t}: {p} after {last}");
+                last = p;
+            }
+        }
+    }
 
     #[test]
     fn each_step_of_the_update_is_said_in_plain_words() {

@@ -16,7 +16,7 @@ use std::sync::{OnceLock, RwLock};
 
 /// How long the network part of the model is reused, in seconds.
 pub const REFRESH_CHOICES: [u64; 4] = [2, 5, 10, 30];
-pub const OPACITY_MIN: u8 = 40;
+pub const OPACITY_MIN: u8 = 25;
 pub const OPACITY_MAX: u8 = 100;
 /// The side panel's width when the user set one, in pixels.
 pub const SIDE_MIN: u16 = 300;
@@ -128,7 +128,7 @@ impl Language {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Window background opacity in percent, 40..=100. The interface applies it.
+    /// Window background opacity in percent, 25..=100. The interface applies it.
     pub background_opacity: u8,
     pub motion: Motion,
     /// Seconds between network readings: one of `REFRESH_CHOICES`.
@@ -165,6 +165,9 @@ pub struct Settings {
     /// The side panel's width in pixels, as dragged; 0 is the usual width
     /// for the window's size.
     pub side_width: u16,
+    /// Programs and folders in strong colours of every hue, in place of
+    /// the theme's own (which may be few, or pale).
+    pub vivid: bool,
     /// Keys from a newer Foil, kept as they are.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
@@ -187,6 +190,7 @@ impl Default for Settings {
             quarantine_new: false,
             first_connections: true,
             side_width: 0,
+            vivid: false,
             unknown: serde_json::Map::new(),
         }
     }
@@ -212,6 +216,7 @@ pub enum Setting {
     FirstConnections(bool),
     /// 0 for the usual width, else `SIDE_MIN..=SIDE_MAX`.
     SideWidth(u16),
+    Vivid(bool),
 }
 
 impl Settings {
@@ -256,6 +261,7 @@ impl Settings {
             Setting::Watch(b) => self.watch = b,
             Setting::QuarantineNew(b) => self.quarantine_new = b,
             Setting::FirstConnections(b) => self.first_connections = b,
+            Setting::Vivid(b) => self.vivid = b,
             Setting::SideWidth(w) => {
                 self.side_width = if w == 0 {
                     0
@@ -602,7 +608,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_refused_or_clamped() {
         let mut s = Settings::default();
-        assert!(s.set(Setting::BackgroundOpacity(30)).is_err());
+        assert!(s.set(Setting::BackgroundOpacity(10)).is_err());
         assert!(s.set(Setting::RefreshSecs(1)).is_err());
         s.set(Setting::BackgroundOpacity(85)).unwrap();
         assert_eq!(s.background_opacity, 85);
@@ -610,6 +616,6 @@ mod tests {
         let p = tmp.path().join("settings.json");
         std::fs::write(&p, r#"{"background_opacity": 10, "refresh_secs": 25}"#).unwrap();
         let (s, _) = Settings::load(&p);
-        assert_eq!((s.background_opacity, s.refresh_secs), (40, 30));
+        assert_eq!((s.background_opacity, s.refresh_secs), (25, 30));
     }
 }

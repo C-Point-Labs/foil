@@ -343,7 +343,10 @@ pub const STATUS_GAP: f64 = 0.1;
 pub const CAT_SLOTS: usize = 6;
 
 impl Categories {
-    pub fn new(p: &Palette, t: &Tones) -> Categories {
+    /// From the theme's own colours, or, when `vivid`, strong colours all
+    /// round the wheel whatever the theme has: for a theme of greys, or
+    /// for whoever wants to tell programs apart at a glance.
+    pub fn new(p: &Palette, t: &Tones, vivid: bool) -> Categories {
         let bg = t.bg;
         let status = [Lab::of(t.ok), Lab::of(t.warn), Lab::of(t.bad)];
         let mut keep: Vec<Rgb> = Vec::new();
@@ -354,7 +357,33 @@ impl Categories {
                 .all(|s| l.dist(*s) >= STATUS_GAP && !same_hue(l, *s))
                 && keep.iter().all(|k| l.dist(Lab::of(*k)) >= CAT_GAP)
         };
-        let theme: Vec<Lab> = p.hues.iter().map(|h| Lab::of(Rgb::parse(h))).collect();
+        if vivid {
+            let start = Lab::of(t.accent).hue();
+            let l = if t.dark { 0.78 } else { 0.56 };
+            // The golden angle puts each next hue far from all before it;
+            // one that lands on a status colour is passed over. Those take
+            // half the wheel, so a second round a step darker (lighter on a
+            // light theme) fills the slots.
+            let step = if t.dark { -0.17 } else { 0.17 };
+            'full: for l in [l, l + step] {
+                for k in 0..36 {
+                    let hue = start + k as f64 * 137.5;
+                    if let Some(c) = readable_mark(Lab::lch(l, 0.16, hue), t)
+                        && fits(c, &keep)
+                    {
+                        keep.push(c);
+                    }
+                    if keep.len() == CAT_SLOTS {
+                        break 'full;
+                    }
+                }
+            }
+        }
+        let theme: Vec<Lab> = if vivid {
+            Vec::new()
+        } else {
+            p.hues.iter().map(|h| Lab::of(Rgb::parse(h))).collect()
+        };
         // The theme's own colours first, made readable, in its order.
         for c in &theme {
             if c.chroma() < 0.04 {
@@ -384,7 +413,9 @@ impl Categories {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
-        if coloured.len() < 2 {
+        if vivid || keep.len() >= CAT_SLOTS {
+            // Enough as it is, and vivid never falls back on greys.
+        } else if coloured.len() < 2 {
             let hue = accent.hue();
             let c = accent.chroma().min(0.035);
             // From the faintest readable tone to the far end (white on a
@@ -756,6 +787,10 @@ button.foil-pick.off { opacity: 0.55; }
   background-color: alpha(@foil_fg, 0.03);
 }
 .foil-sheet-foot button.foil-b.quiet { padding: 0 8px; }
+.foil-sheet-foot button.foil-b.quiet:last-child { margin-right: -8px; }
+progressbar.foil-update-bar { margin-top: 2px; }
+progressbar.foil-update-bar > trough { min-height: 3px; border-radius: 2px; background-color: alpha(@foil_fg, 0.12); border: none; }
+progressbar.foil-update-bar > trough > progress { min-height: 3px; border-radius: 2px; background-color: @foil_accent; border: none; }
 button.foil-row.foil-act { border-bottom: none; padding: 0; min-height: 0; }
 button.foil-row.foil-act:hover { background-color: @foil_hover; }
 .foil-seg > button {
@@ -1087,10 +1122,24 @@ blue = "#8A9FBE"
     }
 
     #[test]
+    fn vivid_colours_are_strong_in_every_theme() {
+        for (name, p) in every_theme() {
+            let t = Tones::from_palette(&p);
+            let c = Categories::new(&p, &t, true);
+            let hex: Vec<String> = c.marks.iter().map(|m| m.hex()).collect();
+            assert_eq!(c.marks.len(), CAT_SLOTS, "{name}: {hex:?}");
+            for m in &c.marks {
+                assert!(contrast(*m, t.bg) >= MARK_CONTRAST, "{name}: {}", m.hex());
+                assert!(Lab::of(*m).chroma() >= 0.09, "{name}: {} is pale", m.hex());
+            }
+        }
+    }
+
+    #[test]
     fn category_colours_read_differ_and_stay_clear_of_status() {
         for (name, p) in every_theme() {
             let t = Tones::from_palette(&p);
-            let c = Categories::new(&p, &t);
+            let c = Categories::new(&p, &t, false);
             let hex: Vec<String> = c.marks.iter().map(|m| m.hex()).collect();
             assert!(c.marks.len() >= 4, "{name}: only {hex:?}");
             for (i, m) in c.marks.iter().enumerate() {
@@ -1142,7 +1191,7 @@ blue = "#8A9FBE"
     fn palettes() {
         for (name, p) in every_theme() {
             let t = Tones::from_palette(&p);
-            let c = Categories::new(&p, &t);
+            let c = Categories::new(&p, &t, false);
             let hex: Vec<String> = c.marks.iter().map(|m| m.hex()).collect();
             println!(
                 "{name}: bg {} status {} {} {} -> {hex:?}",
