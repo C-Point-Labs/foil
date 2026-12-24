@@ -92,7 +92,7 @@ The virus scanner is set up from the window too, each from its own row on the ov
 
 Each first shows the exact steps it will take, then asks for your password once; the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails.
 
-On a computer that has not been updated since it was installed (a fresh Omarchy), two things come first. It has no list of available software yet, so the steps begin with downloading that list. And what the software servers offer today may not fit beside what the installer put there: then nothing is changed, the row says that the computer has to be updated first, and its button becomes **Update…**, which opens Omarchy's own update in its window (the same one as in Omarchy's menu). Foil never updates the system by itself. After the update, **Install…** is on the row again. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
+A computer that has not been updated since it was installed (a fresh Omarchy) has to be updated first: it has no list of available software yet, or what the software servers offer today does not fit beside what the installer put there. Then nothing is changed, Foil says so, and offers **Update system…** (on the row **Update…**), which opens Omarchy's own update in its window (the same one as in Omarchy's menu). Foil never updates the system by itself. After the update, **Install…** is on the row again. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
 
 ```sh
 sudo freshclam && sudo systemctl enable --now clamav-freshclam clamav-daemon

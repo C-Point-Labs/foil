@@ -2332,6 +2332,35 @@ fn with_pids<'a>(
 pub fn confirmation(p: &Asked) -> Detail {
     let c = match &p.confirm {
         Ok(c) => c,
+        // The system has to be updated first: that is one press from here.
+        Err(why) if why == crate::firewall::software::BEHIND => {
+            let mut actions = vec![Act {
+                label: "Back".into(),
+                key: "n",
+                tone: Tone::Plain,
+                cmd: Cmd::Cancel,
+            }];
+            if let Ask::Protect(Act_::Software(job)) = p.act {
+                actions.insert(
+                    0,
+                    Act {
+                        label: "Update system…".into(),
+                        key: "y",
+                        tone: Tone::Plain,
+                        cmd: Cmd::Do(Action::UpdateSystem(SetupJob::Helper(job))),
+                    },
+                );
+            }
+            return Detail {
+                kind: "Not yet".into(),
+                tone: Tone::Muted,
+                title: "Update the system first".into(),
+                text: why.clone(),
+                note: Some("Nothing was changed.".into()),
+                actions,
+                ..Default::default()
+            };
+        }
         Err(why) => {
             return Detail {
                 kind: "Not possible".into(),
@@ -6293,6 +6322,29 @@ mod asker_tests {
             d.text,
             "What Foil found here is in quarantine. It has not checked the rest of this folder."
         );
+    }
+
+    #[test]
+    fn a_system_that_never_updated_gets_its_update_offered_on_the_page_that_asks() {
+        // The helper refuses before anything is asked or changed.
+        let asked = |job| Asked {
+            act: Ask::Protect(Act_::Software(job)),
+            confirm: Err(crate::firewall::software::BEHIND.into()),
+            busy: false,
+        };
+        for job in [Software::SetUpScanner, Software::InstallFirewall] {
+            let d = confirmation(&asked(job));
+            assert_eq!(d.text, crate::firewall::software::BEHIND);
+            assert_eq!(
+                d.actions[0].cmd,
+                Cmd::Do(Action::UpdateSystem(SetupJob::Helper(job)))
+            );
+            assert_eq!(d.actions[1].cmd, Cmd::Cancel);
+        }
+        // Any other refusal offers nothing but the way back.
+        let mut other = asked(Software::SetUpScanner);
+        other.confirm = Err("No.".into());
+        assert_eq!(confirmation(&other).actions.len(), 1);
     }
 
     #[test]

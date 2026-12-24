@@ -467,7 +467,6 @@ fn software_words(job: crate::firewall::software::Job, steps: &[Step], c: &mut C
     for s in steps {
         c.consequences.push(
             match (s, job) {
-                (Step::PackageLists, _) => "This computer has no list of available software yet, because it has not been updated since it was installed. Foil downloads that list first (a few MB); nothing that is installed changes.",
                 (Step::InstallClamav, _) => "Foil installs ClamAV, the free virus scanner, from Arch Linux's own software servers (about 30 MB to download).",
                 (Step::Signatures, Job::UpdateSignatures) => "It downloads the newest virus signatures from ClamAV's servers: usually a few MB.",
                 (Step::Signatures, _) => "It downloads the virus signatures, what the scanner recognises viruses by, from ClamAV's servers: about 170 MB, which can take several minutes.",
@@ -1892,21 +1891,6 @@ mod tests {
         ] {
             assert!(said.contains(words), "{words}: {said}");
         }
-        // A computer that never updated: the list of software comes first,
-        // and the confirmation says so.
-        let fresh = ask(
-            Job::SetUpScanner,
-            vec![
-                Step::PackageLists,
-                Step::InstallClamav,
-                Step::Signatures,
-                Step::Services,
-                Step::WaitScanner,
-            ],
-        );
-        assert_eq!(fresh.question, "Install the virus scanner?");
-        assert_eq!(fresh.commands[0], "/usr/bin/pacman -Sy");
-        assert!(fresh.consequences[0].contains("no list of available software yet"));
         let sigs = ask(
             Job::SetUpScanner,
             vec![Step::Signatures, Step::Services, Step::WaitScanner],
