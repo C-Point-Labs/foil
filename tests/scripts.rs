@@ -119,7 +119,10 @@ impl Home {
         self.tool("rustc", "echo 'rustc 1.90.0 (test)'");
     }
 
-    /// `curl … | bash`, without a terminal.
+    /// `curl … | bash`, without a terminal. A test that gets as far as the
+    /// source names its repository: without one, bin/get asks the real one
+    /// on GitHub which release is the newest, and the test would hang on
+    /// what is published there.
     fn get(&self, repo: Option<&Path>) -> Ran {
         let mut c = self.command("setsid");
         c.args(["--wait", "bash"]);
@@ -312,7 +315,7 @@ fn an_update_follows_a_history_written_anew_but_never_your_own_work() {
             h.git(&src, &["reset", "-q", "--hard", "origin/main"]);
             h.git(&up, &["commit", "-q", "--amend", "-m", "again"]);
         }
-        let r = h.get(None);
+        let r = h.get(Some(&up));
         assert!(r.ok && !r.said.contains("changes of its own"), "{}", r.said);
         assert_eq!(head(&src), head(&up));
     }
@@ -325,19 +328,19 @@ fn an_update_follows_a_history_written_anew_but_never_your_own_work() {
     h.git(&up, &["commit", "-qa", "--amend", "-m", "six"]);
     fs::write(src.join("one"), "mine").unwrap();
     for _ in 0..2 {
-        let r = h.get(None);
+        let r = h.get(Some(&up));
         assert!(!r.ok && r.said.contains("changes of its own"), "{}", r.said);
         assert_eq!(fs::read_to_string(src.join("one")).unwrap(), "mine");
     }
     h.git(&src, &["checkout", "-q", "one"]);
-    let r = h.get(None);
+    let r = h.get(Some(&up));
     assert!(r.ok, "{}", r.said);
     assert_eq!(head(&src), head(&up));
     // A commit of your own, and history written anew: yours stays.
     h.commit(&src, "mine");
     let mine = head(&src);
     h.git(&up, &["commit", "-q", "--amend", "-m", "seven"]);
-    let r = h.get(None);
+    let r = h.get(Some(&up));
     assert!(!r.ok && r.said.contains("changes of its own"), "{}", r.said);
     assert_eq!(head(&src), mine);
 }
