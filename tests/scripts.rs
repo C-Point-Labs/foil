@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// The programs the scripts may find; anything else is "not installed".
-const TOOLS: [&str; 27] = [
+const TOOLS: [&str; 28] = [
     "bash", "sh", "git", "rm", "rmdir", "mkdir", "mktemp", "dirname", "cat", "cut", "find", "grep",
     "ls", "mv", "cp", "touch", "test", "true", "chmod", "setsid", "script", "sed", "env", "uname",
-    "sort", "head", "tee",
+    "sort", "head", "sleep", "tee",
 ];
 
 struct Home {
@@ -214,10 +214,11 @@ fn pacman_asks_on_the_terminal_and_not_on_the_script() {
 fn pacmans_question_is_on_the_screen_before_the_answer() {
     let h = Home::new();
     // As pacman does: the list where output goes, the question where errors
-    // go. The pause is the person reading it.
+    // go. The pause is the person reading it: a wait, not a read, which
+    // ends at once where the terminal has nobody at it.
     h.tool(
         "pacman",
-        "echo 'the list'\nprintf 'Proceed? [Y/n] ' >&2\nread -r -t 0.5\necho answered\nexit 1",
+        "echo 'the list'\nprintf 'Proceed? [Y/n] ' >&2\nsleep 0.5\necho answered\nexit 1",
     );
     fs::write(h.at("get"), include_bytes!("../bin/get")).unwrap();
     let mut c = h.command("script");
