@@ -592,6 +592,17 @@ pub fn scan_check(scan: Option<&ScanReport>, now: u64) -> Check {
             format!("Last scan {}", human_age(age)),
         ),
         _ if !r.findings.is_empty() => Check::new(Kind::Scan, Level::Ok, "Threats quarantined"),
+        // Nothing was found, but not every file was looked at: that is said,
+        // and never called clean.
+        _ if r.warnings.left_out() > 0 => Check::new(
+            Kind::Scan,
+            Level::Ok,
+            format!(
+                "No threats found, {} not scanned, {}",
+                crate::scan::files(r.warnings.left_out()),
+                human_age(age)
+            ),
+        ),
         _ => Check::new(
             Kind::Scan,
             Level::Ok,
@@ -865,6 +876,14 @@ mod tests {
         assert_eq!(v.headline, "Protected");
         assert!(named_words(&v).contains("Scan clean, 10 min ago"));
         assert!(v.checks.iter().all(|c| c.kind.fix().is_none()));
+    }
+
+    #[test]
+    fn a_scan_that_left_files_out_is_not_called_clean() {
+        let mut r = scan(Outcome::Incomplete, vec![], NOW - 600);
+        r.warnings.unreadable_count = 2;
+        let c = scan_check(Some(&r), NOW);
+        assert_eq!(c.text, "No threats found, 2 files not scanned, 10 min ago");
     }
 
     #[test]

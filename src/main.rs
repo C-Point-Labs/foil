@@ -49,9 +49,10 @@ Usage:
   foil --self-check    Print what Foil sees, without a window (exit 1 if not protected)
   foil --scan [--full] [PATH…]
                        Scan PATHs (default: the folders in Foil's list, as \"Scan now\")
-                       and save the result for the dashboard (exit 1 if infected).
-                       Files found clean before and unchanged since are skipped;
-                       --full scans everything again
+                       and save the result for the dashboard (exit 1 if infected,
+                       2 if not every file was scanned). Files found clean
+                       before and unchanged since are skipped; --full scans
+                       everything again
   foil --scan-list     Scan the folders in Foil's list in the background and tell how it
                        went in a desktop notification
   foil --menu PATH…    Scan PATHs as \"Scan With Foil\" in the file manager does and tell
@@ -427,6 +428,15 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
     for f in &report.findings {
         println!("FOUND  {}  {}", f.signature, f.path);
     }
+    // By name, so nobody has to guess what was not looked at.
+    let w = &report.warnings;
+    for p in w.unreadable.iter().chain(&w.oversized) {
+        println!("NOT SCANNED  {p}");
+    }
+    let unnamed = w.left_out() - (w.unreadable.len() + w.oversized.len()) as u64;
+    if unnamed > 0 {
+        println!("NOT SCANNED  {} more", scan::files(unnamed));
+    }
     for e in &report.errors {
         eprintln!("error  {e}");
     }
@@ -435,7 +445,7 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
     }
     let total: u64 = report.folders.iter().map(|f| f.files).sum();
     println!(
-        "{:?} with {} in {:.1} s: {}{}, {} finding(s)",
+        "{:?} with {} in {:.1} s: {}{}{}, {} finding(s)",
         report.outcome,
         match report.engine.as_str() {
             "clamd" => "ClamAV's fast scanner",
@@ -448,11 +458,15 @@ fn scan_cli(args: &[String]) -> std::process::ExitCode {
             0 => String::new(),
             n => format!(", {} unchanged since the last scan", scan::thousands(n)),
         },
+        match w.left_out() {
+            0 => String::new(),
+            n => format!(", {} not scanned", scan::thousands(n)),
+        },
         report.findings.len()
     );
     match report.outcome {
         scan::Outcome::Clean => std::process::ExitCode::SUCCESS,
         scan::Outcome::Infected => std::process::ExitCode::from(1),
-        scan::Outcome::Failed => std::process::ExitCode::from(2),
+        scan::Outcome::Incomplete | scan::Outcome::Failed => std::process::ExitCode::from(2),
     }
 }

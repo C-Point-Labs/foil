@@ -56,12 +56,17 @@ pub struct Listing {
     pub files: Vec<(PathBuf, FileStamp)>,
     /// Sockets, pipes and device files: never sent to the scanner.
     pub special: u64,
+    /// Files that could not be looked at and folders that could not be
+    /// opened, with whether it is a folder. Each counts as one file, so
+    /// what is in there is never taken for scanned.
+    pub unread: Vec<(PathBuf, bool)>,
 }
 
 impl Listing {
     fn push(&mut self, path: PathBuf, meta: Option<std::fs::Metadata>) {
-        if let Some(m) = meta {
-            self.files.push((path, FileStamp::of(&m)));
+        match meta {
+            Some(m) => self.files.push((path, FileStamp::of(&m))),
+            None => self.unread.push((path, false)),
         }
     }
 }
@@ -169,8 +174,19 @@ impl Walker<'_> {
             children: Vec::new(),
             capped: false,
         };
-        let Ok(meta) = std::fs::symlink_metadata(target) else {
-            return out;
+        // The target itself may be a link (`~/Downloads` on another disk):
+        // it was asked for by name, so it is followed. Links inside are not.
+        let meta = match std::fs::metadata(target) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    out.files = 1;
+                    if let Some(l) = list {
+                        l.unread.push((target.to_path_buf(), true));
+                    }
+                }
+                return out;
+            }
         };
         if meta.is_file() {
             out.files = 1;
@@ -186,7 +202,14 @@ impl Walker<'_> {
         let dev = meta.dev();
         let mut loose = 0;
         let mut subdirs = Vec::new();
-        for entry in read_sorted(target) {
+        let (entries, whole) = read_sorted(target);
+        if !whole {
+            loose += 1;
+            if let Some(l) = list.as_deref_mut() {
+                l.unread.push((target.to_path_buf(), true));
+            }
+        }
+        for entry in entries {
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_file() {
                 if *budget == 0 {
@@ -245,7 +268,14 @@ impl Walker<'_> {
                 continue;
             }
             (self.tick)(*budget, &d);
-            for entry in read_sorted(&d) {
+            let (entries, whole) = read_sorted(&d);
+            if !whole {
+                *n += 1;
+                if let Some(l) = list.as_deref_mut() {
+                    l.unread.push((d.clone(), true));
+                }
+            }
+            for entry in entries {
                 // DirEntry::file_type does not follow symlinks.
                 let Ok(ft) = entry.file_type() else { continue };
                 if ft.is_file() {
@@ -273,12 +303,24 @@ impl Walker<'_> {
     }
 }
 
-fn read_sorted(dir: &Path) -> Vec<std::fs::DirEntry> {
-    let mut v: Vec<_> = std::fs::read_dir(dir)
-        .map(|r| r.flatten().collect())
-        .unwrap_or_default();
+/// What is in `dir`, by name, and whether that is all of it: false when the
+/// folder could not be read (one that is gone holds nothing).
+fn read_sorted(dir: &Path) -> (Vec<std::fs::DirEntry>, bool) {
+    let mut v = Vec::new();
+    let mut whole = true;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for e in entries {
+                match e {
+                    Ok(e) => v.push(e),
+                    Err(_) => whole = false,
+                }
+            }
+        }
+        Err(e) => whole = e.kind() == std::io::ErrorKind::NotFound,
+    }
     v.sort_by_key(|e| e.file_name());
-    v
+    (v, whole)
 }
 
 // ---------------------------------------------------------------- the list
@@ -501,6 +543,37 @@ mod tests {
         assert_eq!(c.children.iter().map(|c| c.1).sum::<u64>(), c.files);
         assert_eq!(list.len(), 5);
         assert!(!c.capped);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_is_noted_and_a_linked_target_is_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        touch(&t.join("real/sub/a"));
+        std::os::unix::fs::symlink(t.join("real"), t.join("link")).unwrap();
+        let look = |p: &Path| {
+            let mut list = Listing::default();
+            let c = count_except(p, &mut 100, Some(&mut list), &[], &|_, _| {});
+            (c.files, list)
+        };
+        let (n, list) = look(&t.join("link"));
+        assert_eq!(n, 1);
+        assert_eq!(list.files[0].0, t.join("link/sub/a"));
+        let closed = t.join("real/sub");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0)).unwrap();
+        // Root opens everything.
+        if std::fs::read_dir(&closed).is_err() {
+            for (target, at) in [
+                (t.join("real"), closed.clone()),
+                (closed.clone(), closed.clone()),
+            ] {
+                let (n, list) = look(&target);
+                assert_eq!(list.unread, [(at, true)]);
+                assert_eq!((n, list.files.len()), (1, 0));
+            }
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     fn home_with(dirs: &[&str]) -> tempfile::TempDir {

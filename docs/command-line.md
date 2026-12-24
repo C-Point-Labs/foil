@@ -7,7 +7,7 @@ foil --self-check        # what Foil sees, no window; exit 1 if not fully protec
 foil --status [--json]   # one line on whether this computer is protected; exit 1 if not
 foil --activity [N]      # what Foil did, newest first (the last 20, or N)
 foil --show [PAGE]       # open Foil, or bring it forward, on a page: activity, coverage, folder:PATH, check:NAME
-foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; exit 1 if infected
+foil --scan [--full] [PATH...]  # scan and save the result for the dashboard; exit 1 if infected, 2 if not every file was scanned
                          # unchanged files found clean before are skipped; --full checks them again
 foil --scan-list         # scan the folders in Foil's list in the background; the answer is a notification
 foil --menu PATH...      # scan as the file manager's "Scan With Foil" does: the answer is a notification
