@@ -53,6 +53,8 @@ pub enum Kind {
     FirewallOff,
     FirewallMissing,
     FirewallUnreadable,
+    /// Another firewall than ufw runs: Foil can neither read nor change it.
+    FirewallOther,
     /// The city database for the map is not there.
     MapMissing,
     MapUnreadable,
@@ -100,7 +102,8 @@ impl Kind {
             | Kind::Firewall
             | Kind::FirewallOff
             | Kind::FirewallMissing
-            | Kind::FirewallUnreadable => Some(Sheet::Network),
+            | Kind::FirewallUnreadable
+            | Kind::FirewallOther => Some(Sheet::Network),
             Kind::SuspiciousPrograms => Some(Sheet::Programs),
             Kind::MapMissing
             | Kind::MapUnreadable
@@ -112,7 +115,7 @@ impl Kind {
         }
     }
 
-    pub const ALL: [Kind; 25] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Scanner,
         Kind::ScannerMissing,
         Kind::SlowScanner,
@@ -130,6 +133,7 @@ impl Kind {
         Kind::FirewallOff,
         Kind::FirewallMissing,
         Kind::FirewallUnreadable,
+        Kind::FirewallOther,
         Kind::MapMissing,
         Kind::MapUnreadable,
         Kind::MapOld,
@@ -173,7 +177,7 @@ impl Kind {
             Kind::Threats | Kind::OpenPorts | Kind::SuspiciousPrograms => Fix::Review,
             Kind::FirewallOff => Fix::FirewallOn,
             Kind::FirewallMissing => Fix::Helper(Job::InstallFirewall),
-            Kind::FirewallUnreadable => Fix::LookAgain,
+            Kind::FirewallUnreadable | Kind::FirewallOther => Fix::LookAgain,
             Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => Fix::Map,
             Kind::WatchStopped | Kind::WatchPaused | Kind::WatchOff => Fix::Watch,
             Kind::Scanner
@@ -369,6 +373,15 @@ pub fn firewall_check(fw: Firewall) -> Check {
             Kind::FirewallUnreadable,
             Level::Warn,
             "Foil cannot read the firewall's settings, so it cannot tell what gets in",
+        ),
+        // Not called fine: Foil cannot see what it lets in.
+        Firewall::Other(other) => Check::new(
+            Kind::FirewallOther,
+            Level::Warn,
+            format!(
+                "Another firewall is in use ({}), and Foil cannot read or change it",
+                other.name()
+            ),
         ),
     }
 }
@@ -1176,11 +1189,27 @@ mod tests {
                 Firewall::Unreadable,
                 "Worth a look: Foil cannot read the firewall's settings, so it cannot tell what gets in",
             ),
+            (
+                Firewall::Other(crate::firewall::Other::Firewalld),
+                "Worth a look: another firewall is in use (firewalld), and Foil cannot read or change it",
+            ),
         ] {
             let v = eval(fw);
             assert_eq!(v.level, Level::Warn, "{fw:?}");
             assert_eq!(v.sentence(), says);
         }
+        // `--self-check` says the same and offers no second firewall.
+        let other = eval(Firewall::Other(crate::firewall::Other::Nftables));
+        assert!(!other.checks.iter().any(|c| matches!(
+            c.kind.fix(),
+            Some(Fix::Helper(Job::InstallFirewall) | Fix::FirewallOn)
+        )));
+        let lines = report(&other).join("\n");
+        assert!(
+            lines.contains("[warn  ] Another firewall is in use (nftables)"),
+            "{lines}"
+        );
+        assert!(lines.contains(Fix::LookAgain.offer()), "{lines}");
         // A threat still outranks the firewall, and both are named.
         let bad = scan(Outcome::Infected, vec![eicar(false)], NOW);
         let v = evaluate_with(

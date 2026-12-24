@@ -1133,6 +1133,7 @@ fn check_title(c: &Check) -> String {
         Kind::FirewallOff => "Firewall off".into(),
         Kind::FirewallMissing => "No firewall".into(),
         Kind::FirewallUnreadable => "Firewall unreadable".into(),
+        Kind::FirewallOther => "Another firewall".into(),
         Kind::MapMissing => "Places not on the map".into(),
         Kind::MapUnreadable => "City database unreadable".into(),
         Kind::WatchStopped => "Watch not running".into(),
@@ -1184,6 +1185,7 @@ fn check_why(c: &Check) -> String {
         Kind::FirewallOff => "your network can reach what is open here".into(),
         Kind::FirewallMissing => "ufw, Omarchy's firewall".into(),
         Kind::FirewallUnreadable => "Foil looks again by itself".into(),
+        Kind::FirewallOther => "Foil cannot read or change it".into(),
         Kind::MapMissing | Kind::MapUnreadable => {
             format!("free city database · {} MB", crate::setup::MAP_MB)
         }
@@ -1317,6 +1319,9 @@ fn check_page(m: &Model, kind: Kind) -> Option<Detail> {
         }
         Kind::FirewallUnreadable => {
             "The firewall's settings can only be read by the administrator, so Foil cannot tell what gets in. It looks again by itself."
+        }
+        Kind::FirewallOther => {
+            "Foil works with ufw, the firewall Omarchy uses. This computer uses another one. Only the administrator can read its rules, so Foil cannot tell what gets in. Foil also cannot block addresses or close ports here: do that in the firewall's own settings. Foil does not install ufw beside it, because two firewalls get in each other's way."
         }
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
             "Foil places connections on the map with DB-IP's free city database (IP to City Lite). It is downloaded once a month as you, into Foil's own folder; no password is needed. This is optional: the verdict does not depend on it."
@@ -2236,10 +2241,22 @@ fn place_blocks(m: &Model, addresses: &[String]) -> (Vec<Block>, Vec<Block>) {
         .partition(|t| !m.protection.changes.iter().any(|c| c.target == *t))
 }
 
+/// Why Foil offers no blocking here, when another firewall is in use.
+fn other_firewall(m: &Model) -> Option<Fact> {
+    match m.protection.firewall {
+        Firewall::Other(o) => Some(fact(
+            "Firewall",
+            format!("{}, in which Foil cannot block", o.name()),
+        )),
+        _ => None,
+    }
+}
+
 /// Block these addresses, or take Foil's block out again, on the key `b`;
 /// and the "Blocked by Foil" fact when some are.
 fn block_rows(m: &Model, addresses: &[String], facts: &mut Vec<Fact>) -> Vec<Act> {
     let mut actions = Vec::new();
+    facts.extend(other_firewall(m));
     if m.protection.firewall != Firewall::On || !m.protection.can_change {
         return actions;
     }
@@ -2866,6 +2883,7 @@ fn port_page(m: &Model, key: &str) -> Option<Detail> {
     if !g.unknown() {
         facts.push(copyable("Program", g.program.clone()));
     }
+    facts.extend(other_firewall(m));
     if let Some(o) = &open {
         if let Some(pid) = o.pid {
             facts.push(copyable("PID", pid.to_string()));
@@ -5407,6 +5425,37 @@ mod tests {
     }
 
     #[test]
+    fn beside_another_firewall_foil_says_so_and_offers_no_second_one() {
+        let m = super::super::demo::model("firewall-other");
+        let check = Target::Check(Kind::FirewallOther);
+        let o = overview(&m, Folds::default());
+        let row = o.rows.iter().find(|r| r.target == check).expect("a row");
+        assert_eq!(row.label, "Another firewall");
+        assert!(matches!(row.button, Some((_, Cmd::Do(Action::Refresh)))));
+        let page = detail(&m, &check).unwrap();
+        assert!(asks(&page).is_empty());
+        for t in [
+            Target::Port(m.open_ports[0].key.clone()),
+            Target::Place(m.places[0].label.clone()),
+        ] {
+            let d = detail(&m, &t).unwrap();
+            assert!(
+                !asks(&d).iter().any(|(_, a)| matches!(
+                    a,
+                    Act_::Block { .. } | Act_::FirewallOn | Act_::Software(_)
+                )),
+                "{t:?}"
+            );
+            assert!(
+                d.facts
+                    .iter()
+                    .any(|f| f.key == "Firewall" && f.value.contains("firewalld")),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_confirmation_states_the_consequence_the_rule_and_the_choice() {
         let act = Act_::Block {
             targets: vec![Block::address("203.0.113.7").unwrap()],
@@ -6016,6 +6065,7 @@ mod asker_tests {
                     Firewall::Off,
                     Firewall::Missing,
                     Firewall::Unreadable,
+                    Firewall::Other(crate::firewall::Other::Firewalld),
                 ] {
                     for (scanned, ports, threat) in [
                         (false, false, false),

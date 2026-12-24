@@ -137,6 +137,10 @@ pub fn model(variant: &str) -> Model {
         "signatures-old" => m.signature_age_secs = Some(9 * 86_400),
         "firewall-off" => m.protection.firewall = crate::firewall::Status::Off,
         "firewall-missing" => m.protection.firewall = crate::firewall::Status::Missing,
+        "firewall-other" => {
+            use crate::firewall::{Other, Status};
+            m.protection.firewall = Status::Other(Other::Firewalld);
+        }
         "no-map" | "map" => {
             m.geo_db = false;
             for p in &mut m.places {
@@ -1162,6 +1166,7 @@ mod tests {
         assert!(kinds(&model("signatures-old")).contains(&Kind::OldSignatures));
         assert!(kinds(&model("firewall-off")).contains(&Kind::FirewallOff));
         assert!(kinds(&model("firewall-missing")).contains(&Kind::FirewallMissing));
+        assert!(kinds(&model("firewall-other")).contains(&Kind::FirewallOther));
         // The map is offered, never counted.
         let map = model("no-map");
         assert!(kinds(&map).contains(&Kind::MapMissing));
