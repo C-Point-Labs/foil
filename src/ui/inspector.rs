@@ -3599,7 +3599,9 @@ thread_local! {
 fn told_group(group: &Told) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
     b.add_css_class("foil-told");
-    let h = label(&group.head, &["foil-sec-cap"]);
+    // It wraps: a long one on a single line would push the whole column
+    // wider than its place, and every row's end out of the window.
+    let h = para(&group.head, &["foil-sec-cap"]);
     h.set_accessible_role(gtk::AccessibleRole::Heading);
     b.append(&h);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);

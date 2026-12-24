@@ -149,6 +149,14 @@ uninstall() {
     return 1
   fi
   echo "Foil is removed."
+  # What Foil set up beside itself is the system's now, and may be in use by
+  # others: said, with how to remove it, never taken away.
+  if command -v clamd >/dev/null && command -v pacman >/dev/null; then
+    echo "ClamAV, the virus scanner, is still installed and starts with the computer (about 1 GB of memory). If nothing else uses it: sudo systemctl disable --now clamav-daemon.socket clamav-daemon.service clamav-freshclam.service && sudo pacman -Rns clamav"
+  fi
+  if command -v pacman >/dev/null && pacman -Qq rust >/dev/null 2>&1; then
+    echo "Rust, which Foil was built with, is still installed. If nothing else needs it: sudo pacman -Rns rust"
+  fi
 }
 
 build=1 geoip=auto helper=1 mode=install data=ask

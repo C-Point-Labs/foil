@@ -1556,6 +1556,14 @@ impl App {
         }
     }
 
+    /// Open one list of the overview and fold the others, so the one asked
+    /// for (by a key, or a click on its sheet) is in view and not below them.
+    fn open_only(&self, list: &Cell<bool>) {
+        for l in [&self.places_open, &self.folders_open, &self.quarantine_open] {
+            l.set(std::ptr::eq(l, list));
+        }
+    }
+
     /// q: quit, but ask first while a scan runs.
     fn quit(&self) {
         let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
@@ -1842,7 +1850,7 @@ impl App {
                 self.render();
             }
             Cmd::OpenPlaces => {
-                self.places_open.set(true);
+                self.open_only(&self.places_open);
                 self.open_overview();
                 // With no places there is no list to open: say so.
                 if self.model.borrow().places.is_empty() {
@@ -1896,11 +1904,11 @@ impl App {
                 self.render();
             }
             Cmd::OpenQuarantine => {
-                self.quarantine_open.set(true);
+                self.open_only(&self.quarantine_open);
                 self.open_overview();
             }
             Cmd::OpenFolders => {
-                self.folders_open.set(true);
+                self.open_only(&self.folders_open);
                 self.open_overview();
             }
             Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),

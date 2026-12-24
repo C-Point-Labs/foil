@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn demo_summaries_match_the_mockup() {
-        let m = crate::model::demo();
+        let mut m = crate::model::demo();
         assert_eq!(net_summary(&m), "63 connections · 7 places");
         let mut l = m.clone();
         l.local_connections = Some(4);
@@ -538,5 +538,10 @@ mod tests {
         l.timeline.recording = false;
         assert!(time_summary(&l).starts_with("History is off · "));
         assert_eq!(files_summary(&m), "11,641 files · clean");
+        // A scan that failed looked at nothing: never "clean".
+        let mut failed = m.verdict.checks[0].clone();
+        failed.kind = crate::status::Kind::ScanFailed;
+        m.verdict.checks.push(failed);
+        assert_eq!(files_summary(&m), "11,641 files · last scan failed");
     }
 }
