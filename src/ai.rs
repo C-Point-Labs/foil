@@ -1182,20 +1182,27 @@ pub enum Chunk {
     Fail(Failure),
 }
 
-/// Read `r` line by line on its own thread, up to `MAX_OUTPUT`.
+/// Read `r` line by line on its own thread, up to `MAX_OUTPUT` in all,
+/// however long a line is.
 fn read_lines(r: impl std::io::Read + Send + 'static) -> mpsc::Receiver<Chunk> {
     use std::io::BufRead;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        // One byte past the limit tells "just fits" from "more to come".
+        let mut r = std::io::BufReader::new(r.take(MAX_OUTPUT as u64 + 1));
         let mut read = 0;
-        for l in std::io::BufReader::new(r)
-            .split(b'\n')
-            .map_while(Result::ok)
-        {
-            read += l.len() + 1;
+        loop {
+            let mut l = Vec::new();
+            match r.read_until(b'\n', &mut l) {
+                Ok(n) if n > 0 => read += n,
+                _ => break,
+            }
             if read > MAX_OUTPUT {
                 let _ = tx.send(Chunk::Over);
                 break;
+            }
+            if l.last() == Some(&b'\n') {
+                l.pop();
             }
             if tx
                 .send(Chunk::Line(String::from_utf8_lossy(&l).into_owned()))
@@ -1929,6 +1936,7 @@ pub fn ask_api(
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<String, Failure> {
+    use std::io::Read;
     let mut attempt = 0;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1947,7 +1955,8 @@ pub fn ask_api(
         };
         let (failure, wait) = match req.send_json(request_body(q)) {
             Ok(resp) => {
-                return match resp.into_json::<Value>() {
+                let body = resp.into_reader().take(MAX_OUTPUT as u64);
+                return match serde_json::from_reader::<_, Value>(body) {
                     Ok(v) => extract_text(&v).map_err(|e| {
                         Failure::with_fix(&e, "Try again, or ask about something else.")
                     }),
@@ -2168,7 +2177,10 @@ impl Agent for Endpoint {
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
-                .timeout_read(timeout)
+                // For the whole answer, not for each piece of it: a server
+                // that keeps sending a little is let go of too. A moment
+                // after `pump` gives up, so that is what the user is told.
+                .timeout(timeout + Duration::from_secs(1))
                 .redirects(0)
                 .build();
             let mut req = agent.post(&url).set("content-type", "application/json");
@@ -3128,6 +3140,63 @@ mod tests {
             key_env: key.map(String::from),
             timeout: Duration::from_secs(10),
         }
+    }
+
+    #[test]
+    fn a_stream_without_line_breaks_is_read_up_to_the_limit() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        struct Endless(Arc<AtomicUsize>);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                self.0.fetch_add(buf.len(), Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        let got: Vec<Chunk> = read_lines(Endless(read.clone())).into_iter().collect();
+        assert!(matches!(got[..], [Chunk::Over]));
+        assert_eq!(read.load(Ordering::Relaxed), MAX_OUTPUT + 1);
+
+        // Lines still come whole, the last one without its line break too.
+        let lines = |text: &'static [u8]| -> Vec<String> {
+            read_lines(text)
+                .into_iter()
+                .map(|c| match c {
+                    Chunk::Line(l) => l,
+                    _ => panic!("only lines"),
+                })
+                .collect()
+        };
+        assert_eq!(lines(b"one\n\nthree"), ["one", "", "three"]);
+        assert_eq!(lines(b"one\n"), ["one"]);
+    }
+
+    #[test]
+    fn an_endpoint_that_drips_without_a_line_break_is_let_go_of_in_time() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let started = Instant::now();
+            // Until Foil hangs up.
+            while s.write_all(b"x").is_ok() && started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            started.elapsed()
+        });
+        let mut e = endpoint(&base, None);
+        e.timeout = Duration::from_millis(500);
+        let q = question(&report());
+        let got = e.ask(&q, &mut |_| {}, &AtomicBool::new(false));
+        assert_eq!(got, Err(Failure::timed_out()));
+        // The thread that reads ends with the question, not hours later.
+        let held = server.join().unwrap();
+        assert!(held < Duration::from_secs(4), "{held:?}");
     }
 
     #[test]
