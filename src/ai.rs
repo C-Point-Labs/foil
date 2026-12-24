@@ -2367,6 +2367,10 @@ pub const QUESTION_FILE: &str = "foil-question.md";
 /// the machine.
 pub const POINTER: &str = "Foil, the security app, wrote a question for you in the file foil-question.md in the current folder. Read that file, follow its rules and answer it.";
 
+/// Claude Code's file tools refuse to read outside the folder they start in,
+/// apart from Claude Code's own files (its skills and memory).
+const CLAUDE_READS: &str = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#;
+
 impl Opens {
     pub fn from_id(id: &str) -> Option<Opens> {
         match id {
@@ -2381,11 +2385,17 @@ impl Opens {
     pub fn args(self, dir: &Path) -> Vec<String> {
         let dir = dir.display().to_string();
         let v: Vec<&str> = match self {
-            // Plan mode: reads, and asks before anything else. No user
-            // settings (their allow rules and hooks) and no MCP servers.
+            // Its only tool reads files, and only in `dir`, where the
+            // question is (before Claude Code 2.1.257, which does not know
+            // that setting, it asks before it reads anywhere else). Plan mode, no
+            // user settings (their allow rules and hooks), no MCP servers.
             Opens::Claude => vec![
                 "--permission-mode",
                 "plan",
+                "--tools",
+                "Read",
+                "--settings",
+                CLAUDE_READS,
                 "--setting-sources",
                 "",
                 "--strict-mcp-config",
@@ -3081,6 +3091,14 @@ mod tests {
         }
         let claude = Opens::Claude.args(dir);
         assert_eq!(claude[..2], ["--permission-mode", "plan"]);
+        // It can read where the question is, and run nothing.
+        assert_eq!(claude[2..4], ["--tools", "Read"]);
+        assert_eq!(claude[4], "--settings");
+        let set: Value = serde_json::from_str(&claude[5]).unwrap();
+        assert_eq!(
+            set["permissions"]["blockReadsOutsideWorkingDirectories"],
+            true
+        );
         let codex = Opens::Codex.args(dir);
         assert_eq!(
             codex[..4],
