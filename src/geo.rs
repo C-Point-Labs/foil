@@ -337,7 +337,7 @@ pub fn download(
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
     let dest = db_path();
-    download_to(DOWNLOAD_PAGE, FILE_PREFIX, &dest, progress, cancel)?;
+    download_to(DOWNLOAD_PAGE, FILE_PREFIX, &dest, &LIMITS, progress, cancel)?;
     Ok(dest)
 }
 
@@ -433,10 +433,15 @@ struct Counting<'a, R> {
     reported: u64,
     progress: &'a dyn Fn(DownloadProgress),
     cancel: &'a AtomicBool,
+    /// When it has taken too long.
+    until: Instant,
 }
 
 impl<R: std::io::Read> std::io::Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         if self.cancel.load(Ordering::Relaxed) {
             return Err(std::io::Error::other("Stopped"));
         }
@@ -464,13 +469,30 @@ impl Drop for Cleanup {
     }
 }
 
+/// How much one download may take.
+struct Limits {
+    /// Bytes on disk, unpacked.
+    size: u64,
+    time: Duration,
+}
+
+/// The database is about 125 MB: far more than that is not one, and an hour
+/// is enough on a slow line.
+const LIMITS: Limits = Limits {
+    size: 1024 * 1024 * 1024,
+    time: Duration::from_secs(3600),
+};
+
 fn download_to(
     page_url: &str,
     prefix: &str,
     dest: &Path,
+    limits: &Limits,
     progress: &dyn Fn(DownloadProgress),
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let until = Instant::now() + limits.time;
+    use std::io::Read;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -557,13 +579,27 @@ fn download_to(
         reported: 0,
         progress,
         cancel,
+        until,
     });
-    if let Err(e) = std::io::copy(&mut unpack, &mut file).and_then(|_| file.sync_all()) {
-        return Err(if cancel.load(Ordering::Relaxed) {
-            "Stopped".into()
-        } else {
-            format!("The download broke off: {e}")
-        });
+    // One byte past the limit tells a database that just fits from one that
+    // does not.
+    let copied = std::io::copy(&mut (&mut unpack).take(limits.size + 1), &mut file);
+    match copied.and_then(|n| file.sync_all().map(|()| n)) {
+        Ok(n) if n > limits.size => {
+            return Err(
+                "What DB-IP sent is far too large for a city database, so Foil stopped; nothing changed."
+                    .into(),
+            );
+        }
+        Ok(_) => {}
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err("Stopped".into()),
+        Err(_) if Instant::now() >= until => {
+            return Err(
+                "The download took too long and was stopped; nothing changed. Try again on a faster connection."
+                    .into(),
+            );
+        }
+        Err(e) => return Err(format!("The download broke off: {e}")),
     }
     drop(file);
     // The unpacker stops at the end of the gzip stream, maybe before the
@@ -638,10 +674,10 @@ pub fn zone_point(table: &str, zone: &str) -> Option<GeoPoint> {
 
 /// `+5222+00454` (±DDMM±DDDMM) or `+404251-0740023` (±DDMMSS±DDDMMSS).
 fn parse_iso6709(s: &str) -> Option<GeoPoint> {
-    let split = s[1..].find(['+', '-'])? + 1;
+    let split = s.get(1..)?.find(['+', '-'])? + 1;
     let part = |p: &str, deg: usize| -> Option<f32> {
         let sign = if p.starts_with('-') { -1.0 } else { 1.0 };
-        let d = &p[1..];
+        let d = p.get(1..)?;
         let num = |r: std::ops::Range<usize>| d.get(r)?.parse::<f32>().ok();
         let v = num(0..deg)?
             + num(deg..deg + 2)? / 60.0
@@ -959,6 +995,7 @@ mod tests {
             &format!("{pages}/page"),
             &format!("{files}/free/"),
             &dest,
+            &LIMITS,
             &|p| seen.lock().unwrap().push(p),
             &AtomicBool::new(false),
         )
@@ -991,6 +1028,7 @@ mod tests {
             &format!("{pages}/page"),
             &format!("{files}/free/"),
             &dest,
+            &LIMITS,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1003,6 +1041,7 @@ mod tests {
             &format!("{pages}/page"),
             &format!("{files}/free/"),
             &dest,
+            &LIMITS,
             &|_| {},
             &AtomicBool::new(true),
         )
@@ -1015,6 +1054,7 @@ mod tests {
             &format!("{pages}/nothing"),
             "x",
             &dest,
+            &LIMITS,
             &|_| {},
             &AtomicBool::new(false),
         );
@@ -1023,6 +1063,46 @@ mod tests {
         assert!(gone.is_err());
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "the old one");
         assert!(leftovers(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn a_database_that_unpacks_too_large_or_takes_too_long_changes_nothing() {
+        // A small file that unpacks to 20 MB of nothing.
+        let db = vec![0; 20_000_000];
+        let gz = gzip(&db);
+        assert!(gz.len() < 100_000);
+        let file = "/free/dbip-city-lite-2026-12.mmdb.gz";
+        let files = stub(vec![(file.into(), gz)]);
+        let pages = stub(vec![(
+            "/page".into(),
+            page(&format!("{files}{file}"), &sha1_of(&db)),
+        )]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dbip-city-lite.mmdb");
+        std::fs::write(&dest, "the old one").unwrap();
+        let get = |size: u64, time: Duration| {
+            download_to(
+                &format!("{pages}/page"),
+                &format!("{files}/free/"),
+                &dest,
+                &Limits { size, time },
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+        };
+        let old = || {
+            assert_eq!(std::fs::read(&dest).unwrap(), b"the old one");
+            assert!(leftovers(tmp.path()).is_empty());
+        };
+        let large = get(db.len() as u64 - 1, LIMITS.time).unwrap_err();
+        assert!(large.contains("too large"), "{large}");
+        old();
+        let slow = get(LIMITS.size, Duration::ZERO).unwrap_err();
+        assert!(slow.contains("took too long"), "{slow}");
+        old();
+        // Exactly as large as allowed is fine.
+        get(db.len() as u64, LIMITS.time).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), db);
     }
 
     #[test]
@@ -1056,5 +1136,10 @@ mod tests {
         let ny = zone_point(tab, "America/New_York").unwrap();
         assert!((ny.lat - 40.714).abs() < 0.01 && (ny.lon + 74.006).abs() < 0.01);
         assert_eq!(zone_point(tab, "Etc/UTC"), None);
+        // A damaged table: no place, and no crash.
+        for bad in ["", "+", "+5054", "é", "é+00420", "+50é4+00420", "++", "+-"] {
+            assert_eq!(parse_iso6709(bad), None, "{bad:?}");
+            assert_eq!(zone_point(&format!("NL\t{bad}\tX/Y\n"), "X/Y"), None);
+        }
     }
 }

@@ -39,7 +39,37 @@ pub enum Status {
     Missing,
     /// ufw is there but its rules cannot be read as this user.
     Unreadable,
+    /// ufw does nothing here and another firewall runs. Only the
+    /// administrator can read its rules, and Foil only changes ufw's.
+    Other(Other),
 }
+
+/// A firewall other than ufw, known by the service that loads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Other {
+    Firewalld,
+    Nftables,
+    Iptables,
+}
+
+impl Other {
+    pub fn name(self) -> &'static str {
+        match self {
+            Other::Firewalld => "firewalld",
+            Other::Nftables => "nftables",
+            Other::Iptables => "iptables",
+        }
+    }
+}
+
+const UFW_UNIT: &str = "ufw.service";
+/// firewalld first: it works through nftables, so it says most.
+const OTHER_UNITS: [(&str, Other); 4] = [
+    ("firewalld.service", Other::Firewalld),
+    ("nftables.service", Other::Nftables),
+    ("iptables.service", Other::Iptables),
+    ("ip6tables.service", Other::Iptables),
+];
 
 /// Whether other computers can reach a port that is open here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,32 +125,82 @@ pub struct Firewall {
 /// protects nothing, and Foil must not say it does.
 pub fn read() -> Firewall {
     let mut fw = read_from(Path::new("/"));
-    if fw.status == Status::On && !loaded() {
-        fw.status = Status::Off;
-    }
+    fw.status = settle(fw.status, &running());
     fw
 }
 
-/// Did the ufw service load its rules? Asked at most every ten seconds.
-fn loaded() -> bool {
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, loaded)) = *last
-        && at.elapsed() < Duration::from_secs(10)
-    {
-        return loaded;
+/// What ufw's files say, held against the firewall services that run. When
+/// ufw is not the one at work and another firewall is, that one counts: a
+/// second firewall beside it would get in its way.
+fn settle(status: Status, running: &[&str]) -> Status {
+    let ufw = running.contains(&UFW_UNIT);
+    if ufw && matches!(status, Status::On | Status::Unreadable) {
+        return status;
     }
-    let loaded = Command::new("/usr/bin/systemctl")
-        .args(["is-active", "--quiet", "ufw.service"])
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    *last = Some((Instant::now(), loaded));
-    loaded
+    match OTHER_UNITS.iter().find(|(unit, _)| running.contains(unit)) {
+        Some((_, other)) => Status::Other(*other),
+        None if status == Status::On => Status::Off,
+        None => status,
+    }
 }
 
-static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+/// The firewall services that loaded their rules, asked at most every ten
+/// seconds. The rules themselves (`nft list ruleset`) are the
+/// administrator's to read.
+fn running() -> Vec<&'static str> {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, running)) = last.as_ref()
+        && at.elapsed() < Duration::from_secs(10)
+    {
+        return running.clone();
+    }
+    let units: Vec<&'static str> = std::iter::once(UFW_UNIT)
+        .chain(OTHER_UNITS.iter().map(|(unit, _)| *unit))
+        .collect();
+    let running = Command::new("/usr/bin/systemctl")
+        .arg("is-active")
+        .args(&units)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| active(&units, &String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default();
+    *last = Some((Instant::now(), running.clone()));
+    running
+}
 
-/// Forget what `loaded` remembered: the firewall was just changed.
+/// The units `systemctl is-active` calls active: one line for each, in order.
+fn active(units: &[&'static str], said: &str) -> Vec<&'static str> {
+    units
+        .iter()
+        .zip(said.lines())
+        .filter(|(_, state)| matches!(state.trim(), "active" | "reloading"))
+        .map(|(unit, _)| *unit)
+        .collect()
+}
+
+static LAST: Mutex<Option<(Instant, Vec<&'static str>)>> = Mutex::new(None);
+
+/// Why Foil does not carry out `request` on a computer with this firewall:
+/// beside another firewall it neither turns on ufw nor adds rules to it,
+/// which would do nothing there. Taking Foil's own blocks out always goes.
+fn allowed(request: &Request, status: Status) -> Result<(), String> {
+    let Status::Other(other) = status else {
+        return Ok(());
+    };
+    let name = other.name();
+    match request {
+        Request::Block { .. } => Err(format!(
+            "This computer uses {name} as its firewall. Foil can only block with ufw, so nothing was changed."
+        )),
+        Request::FirewallOn | Request::Software(software::Job::InstallFirewall) => Err(format!(
+            "This computer already uses {name} as its firewall. Two firewalls get in each other's way, so Foil does not turn on ufw. Nothing was changed."
+        )),
+        Request::Remove(_) | Request::RemoveAll | Request::Software(_) => Ok(()),
+    }
+}
+
+/// Forget what `running` remembered: the firewall was just changed.
 fn forget_loaded() {
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -622,6 +702,7 @@ const CHANGED: &str = "Foil's copy of its firewall helper is not the one Foil wa
 /// nothing and asks for no password. Works before the helper is set up: the
 /// copy Foil came with answers the same.
 pub fn preview(request: &Request) -> Result<Preview, String> {
+    allowed(request, read().status)?;
     match helper() {
         Helper::Ready => preview_with(Path::new(HELPER), request),
         Helper::SetUp(staged) => {
@@ -687,6 +768,7 @@ pub fn set_up() -> Result<(), String> {
 /// the firewall. The first time, the helper is set up first (one more
 /// prompt). `Ok` holds what was left as it is (usually nothing).
 pub fn apply(request: &Request) -> Result<Vec<String>, String> {
+    allowed(request, read().status)?;
     set_up()?;
     let out = Command::new(PKEXEC)
         .arg(HELPER)
@@ -756,6 +838,7 @@ pub fn apply_steps(
     on_step: &dyn Fn(software::Step),
 ) -> Result<Vec<String>, String> {
     use std::io::Read;
+    allowed(request, read().status)?;
     set_up()?;
     let mut child = Command::new(PKEXEC)
         .arg(HELPER)
@@ -982,18 +1065,26 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
     }
 }
 
+fn in_words(status: Status) -> String {
+    match status {
+        Status::On => "on".into(),
+        Status::Off => "off".into(),
+        Status::Missing => "not installed".into(),
+        Status::Unreadable => "on or off, its rules are not readable".into(),
+        Status::Other(o) => format!(
+            "another one is in use ({}), which Foil cannot read or change",
+            o.name()
+        ),
+    }
+}
+
 /// What Foil reads from the firewall, as lines for `--firewall` and
 /// `--self-check`.
 pub fn facts(snap: &crate::net::Snapshot) -> Vec<String> {
     let fw = read();
     let mut out = vec![format!(
         "firewall: {}; helper {}",
-        match fw.status {
-            Status::On => "on",
-            Status::Off => "off",
-            Status::Missing => "not installed",
-            Status::Unreadable => "on or off, its rules are not readable",
-        },
+        in_words(fw.status),
         match helper() {
             Helper::Ready => "ready",
             Helper::SetUp(_) => "set up on first use",
@@ -1194,6 +1285,73 @@ mod tests {
         assert_eq!(fw.status, Status::On);
         assert_eq!(fw.reach(7073, Proto::Tcp, "lerd"), Reach::Blocked);
         assert_eq!(fw.reach(27036, Proto::Udp, "steam"), Reach::Blocked);
+    }
+
+    #[test]
+    fn another_firewall_that_runs_is_named_and_left_alone() {
+        let nothing = tempfile::tempdir().unwrap();
+        let missing = read_from(nothing.path()).status;
+        let off = machine("no", "DROP", "", "").1.status;
+        let on = omarchy().status;
+        assert_eq!(
+            (missing, off, on),
+            (Status::Missing, Status::Off, Status::On)
+        );
+        for (unit, other) in OTHER_UNITS {
+            for ufw in [missing, off, on, Status::Unreadable] {
+                assert_eq!(settle(ufw, &[unit]), Status::Other(other), "{unit}");
+            }
+            // ufw is the one at work: Foil can read and change that.
+            assert_eq!(settle(on, &[UFW_UNIT, unit]), Status::On);
+            assert_eq!(
+                settle(Status::Unreadable, &[UFW_UNIT, unit]),
+                Status::Unreadable
+            );
+        }
+        // firewalld is named, whatever it works through.
+        assert_eq!(
+            settle(missing, &["nftables.service", "firewalld.service"]),
+            Status::Other(Other::Firewalld)
+        );
+        // Nothing runs: as the files say, but "on" is not on.
+        assert_eq!(settle(missing, &[]), Status::Missing);
+        assert_eq!(settle(on, &[]), Status::Off);
+        assert_eq!(settle(on, &[UFW_UNIT]), Status::On);
+
+        let units = ["ufw.service", "firewalld.service", "nftables.service"];
+        assert_eq!(
+            active(&units, "inactive\nactive\nfailed\n"),
+            ["firewalld.service"]
+        );
+        assert!(active(&units, "").is_empty());
+    }
+
+    #[test]
+    fn beside_another_firewall_foil_blocks_nothing_and_installs_none() {
+        let block = Request::Block {
+            keep: false,
+            targets: vec![Target::port("8080/tcp").unwrap()],
+        };
+        let install = Request::Software(software::Job::InstallFirewall);
+        let other = Status::Other(Other::Firewalld);
+        for r in [&block, &install, &Request::FirewallOn] {
+            let why = allowed(r, other).unwrap_err();
+            assert!(why.contains("firewalld"), "{why}");
+            for s in [Status::On, Status::Off, Status::Missing] {
+                assert_eq!(allowed(r, s), Ok(()));
+            }
+        }
+        // Foil's own blocks can always go, and the scanner is no firewall.
+        for r in [
+            Request::RemoveAll,
+            Request::Software(software::Job::SetUpScanner),
+        ] {
+            assert_eq!(allowed(&r, other), Ok(()));
+        }
+        assert_eq!(
+            in_words(other),
+            "another one is in use (firewalld), which Foil cannot read or change"
+        );
     }
 
     #[test]

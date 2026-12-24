@@ -18,9 +18,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-pub const MODEL: &str = "claude-opus-5-5";
+/// The Claude model Foil asks, unless `FOIL_CLAUDE_MODEL` names another.
+const MODEL: &str = "claude-opus-5-6";
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const API_VERSION: &str = "2026-10-21";
+
+/// The model to ask: `FOIL_CLAUDE_MODEL`, so an installed Foil still works
+/// when Anthropic retires the one it came with.
+fn model() -> String {
+    model_from(std::env::var("FOIL_CLAUDE_MODEL").ok().as_deref())
+}
+
+/// `model` with its input given; anything that is no model name is ignored.
+/// It goes on a command line, so it never starts with a dash.
+fn model_from(set: Option<&str>) -> String {
+    set.map(str::trim)
+        .filter(|m| {
+            m.len() <= 100
+                && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && m.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.:/@[]".contains(c))
+        })
+        .unwrap_or(MODEL)
+        .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Credential {
@@ -145,14 +166,27 @@ pub fn read_key_file(path: &Path) -> Result<Option<String>, String> {
 /// Longest Foil waits for `ant` to print a login token.
 pub const ANT_DEADLINE: Duration = Duration::from_secs(3);
 
-/// Find a credential without prompting. Order: env, key file, `ant` CLI
-/// login. `ant` is asked at most once in a while (see `ant_token_cached`).
-pub fn find_credential() -> Result<(Credential, CredentialSource), String> {
+/// The credential for a question that is about to be sent. Order: env, key
+/// file, `ant` CLI login. Runs `ant` when there is no key, which may contact
+/// Anthropic: never call this to find out what is available (that is
+/// `credential_source`).
+fn find_credential() -> Result<(Credential, CredentialSource), String> {
     lookup_credential(
         std::env::var("ANTHROPIC_API_KEY").ok(),
         &key_file(),
         ant_token_cached,
     )
+}
+
+/// Where a credential would come from, only by looking: no program is
+/// started and nothing goes over the network. Asked every few seconds.
+fn credential_source(
+    env: Option<String>,
+    file: &Path,
+    signed_in: impl FnOnce() -> bool,
+) -> Result<CredentialSource, String> {
+    // The token itself is only fetched for a question.
+    lookup_credential(env, file, || signed_in().then(String::new)).map(|(_, s)| s)
 }
 
 /// `find_credential` with its inputs given.
@@ -224,22 +258,131 @@ pub fn ant_token(program: &Path, deadline: Duration) -> Option<String> {
     valid_key(&token).then_some(token)
 }
 
-/// What `ant` said last, and when. "Nothing" is remembered too, so an
-/// offline machine does not start it on every refresh.
-static ANT: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+/// Go writes a program's module path into the program: this one marks
+/// Anthropic's `ant`. Apache Ant, which Arch installs as `/usr/bin/ant`, is a
+/// shell script that starts Java.
+const ANT_MARK: &[u8] = b"github.com/anthropics/anthropic-cli";
 
-/// `ant_token`, remembered: a token for five minutes, none for two. The
-/// lock is never held while `ant` runs.
-fn ant_token_cached() -> Option<String> {
-    if let Some((at, token)) = ANT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let keep = if token.is_some() { 300 } else { 120 };
-        if at.elapsed() < Duration::from_secs(keep) {
-            return token.clone();
-        }
+/// Whether `path` is Anthropic's `ant`, from what is in the file. Never by
+/// running it: it may be Apache Ant, or anything else of that name.
+fn is_anthropic_ant(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    // A version manager's stand-in for `ant` is a link to the manager.
+    let named = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().starts_with("ant")));
+    if named != Some(true) {
+        return false;
     }
-    let token = ant_token(Path::new("ant"), ANT_DEADLINE);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    {
+        return false;
+    }
+    let mut magic = [0; 4];
+    if file.read_exact(&mut magic).is_err() || magic != *b"\x7fELF" {
+        return false;
+    }
+    // Piece by piece, keeping the end of each for a mark across two.
+    let mut buf = vec![0; 256 * 1024];
+    let mut kept = 0;
+    loop {
+        let Ok(n) = file.read(&mut buf[kept..]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let end = kept + n;
+        if buf[..end].windows(ANT_MARK.len()).any(|w| w == ANT_MARK) {
+            return true;
+        }
+        kept = end.min(ANT_MARK.len() - 1);
+        buf.copy_within(end - kept..end, 0);
+    }
+}
+
+/// A file as it was when Foil looked into it: path, device, inode, size and
+/// change time.
+type Looked = (PathBuf, u64, u64, u64, i64, i64);
+
+/// Anthropic's `ant` in the folders of `path` (as in PATH), skipping other
+/// programs of that name. Each file is looked into once, until it changes.
+fn find_ant(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    static SEEN: Mutex<Vec<(Looked, bool)>> = Mutex::new(Vec::new());
+    std::env::split_paths(path)
+        .map(|d| d.join("ant"))
+        .find(|p| {
+            let Ok(m) = std::fs::metadata(p) else {
+                return false;
+            };
+            let key = (
+                p.clone(),
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec(),
+            );
+            let lock = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, is)) = lock().iter().find(|(k, _)| *k == key) {
+                return *is;
+            }
+            let is = is_anthropic_ant(p);
+            let mut seen = lock();
+            seen.retain(|(k, _)| k.0 != *p);
+            seen.push((key, is));
+            is
+        })
+}
+
+/// Where `ant` keeps its sign-ins.
+fn ant_config_dir() -> PathBuf {
+    let set = |n: &str| {
+        std::env::var_os(n)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    set("ANTHROPIC_CONFIG_DIR").unwrap_or_else(|| {
+        set("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+            })
+            .join("anthropic")
+    })
+}
+
+/// Whether someone signed in with `ant`: it keeps a file for each sign-in.
+/// Only that the file is there; whether it still works shows when asking.
+fn ant_signed_in(config: &Path) -> bool {
+    std::fs::read_dir(config.join("credentials"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "json"))
+}
+
+/// The token `ant` gave last, and when.
+static ANT: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// `ant_token`, remembered for five minutes. Only for a question that is
+/// about to be sent. The lock is never held while `ant` runs.
+fn ant_token_cached() -> Option<String> {
+    if let Some((at, token)) = ANT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return Some(token.clone());
+    }
+    let program = find_ant(&std::env::var_os("PATH")?)?;
+    let token = ant_token(&program, ANT_DEADLINE)?;
     *ANT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), token.clone()));
-    token
+    Some(token)
 }
 
 /// Forget the remembered `ant` token, after the API refused it.
@@ -698,7 +841,8 @@ pub trait Agent {
     ) -> Result<Option<String>, Failure>;
 }
 
-/// What is installed and signed in, looked up once in a while.
+/// What is installed and signed in, looked up once in a while, and only by
+/// looking at files: nothing in here comes from running a program.
 #[derive(Debug, Clone)]
 pub struct Found {
     pub claude: Option<PathBuf>,
@@ -712,9 +856,9 @@ pub struct Found {
     pub credential: Result<CredentialSource, String>,
 }
 
-/// The machine's agents, cached for a short while: `model()` asks often.
-/// The lock is not held while looking (finding a credential may start
-/// `ant`, which has its own cache and time limit).
+/// The machine's agents, cached for a short while: `model()` asks often, for
+/// as long as the window is open and whatever agent is chosen. So this only
+/// looks at files: it starts no program and uses no network.
 pub fn found() -> Found {
     static CACHE: Mutex<Option<(Instant, Found)>> = Mutex::new(None);
     if let Some((at, f)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -722,17 +866,33 @@ pub fn found() -> Found {
     {
         return f.clone();
     }
-    let which = crate::scan::which;
-    let f = Found {
+    let f = look(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        std::env::var("ANTHROPIC_API_KEY").ok(),
+        &key_file(),
+        &ant_config_dir(),
+    );
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), f.clone()));
+    f
+}
+
+/// `found` with its inputs given.
+fn look(path: &std::ffi::OsStr, env_key: Option<String>, key: &Path, ant_config: &Path) -> Found {
+    let which = |program: &str| {
+        std::env::split_paths(path)
+            .map(|d| d.join(program))
+            .find(|p| p.is_file())
+    };
+    Found {
         claude: which("claude"),
         codex: which("codex"),
         opencode: which("opencode"),
         terminal: which("xdg-terminal-exec"),
         default_agent: default_agent(),
-        credential: find_credential().map(|(_, s)| s),
-    };
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), f.clone()));
-    f
+        credential: credential_source(env_key, key, || {
+            ant_signed_in(ant_config) && find_ant(path).is_some()
+        }),
+    }
 }
 
 /// The user's Omarchy default agent, without running anything.
@@ -911,7 +1071,7 @@ fn ask_choosing(
         let res = list[i].ask(q, on_text, cancel);
         let id = list[i].id();
         match &res {
-            Err(f) if *f == Failure::not_signed_in() => {
+            Err(f) if *f == Failure::not_signed_in() || *f == Failure::ant_signed_out() => {
                 if !out().contains(&id) {
                     out().push(id);
                 }
@@ -1043,20 +1203,27 @@ pub enum Chunk {
     Fail(Failure),
 }
 
-/// Read `r` line by line on its own thread, up to `MAX_OUTPUT`.
+/// Read `r` line by line on its own thread, up to `MAX_OUTPUT` in all,
+/// however long a line is.
 fn read_lines(r: impl std::io::Read + Send + 'static) -> mpsc::Receiver<Chunk> {
     use std::io::BufRead;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        // One byte past the limit tells "just fits" from "more to come".
+        let mut r = std::io::BufReader::new(r.take(MAX_OUTPUT as u64 + 1));
         let mut read = 0;
-        for l in std::io::BufReader::new(r)
-            .split(b'\n')
-            .map_while(Result::ok)
-        {
-            read += l.len() + 1;
+        loop {
+            let mut l = Vec::new();
+            match r.read_until(b'\n', &mut l) {
+                Ok(n) if n > 0 => read += n,
+                _ => break,
+            }
             if read > MAX_OUTPUT {
                 let _ = tx.send(Chunk::Over);
                 break;
+            }
+            if l.last() == Some(&b'\n') {
+                l.pop();
             }
             if tx
                 .send(Chunk::Line(String::from_utf8_lossy(&l).into_owned()))
@@ -1215,7 +1382,12 @@ pub fn sign_in_args(
 /// terminal is open (or failed to open).
 pub fn open_sign_in(s: SignIn) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let program = crate::scan::which(s.program()).ok_or_else(|| {
+    let program = match s {
+        SignIn::Claude => crate::scan::which(s.program()),
+        // Not another program of that name (Apache Ant).
+        SignIn::Ant => std::env::var_os("PATH").and_then(|p| find_ant(&p)),
+    }
+    .ok_or_else(|| {
         format!(
             "{} is not installed, so there is nothing to sign in to.",
             s.program()
@@ -1285,6 +1457,15 @@ impl Failure {
             "Sign in to Claude Code; Foil asks again when you come back.",
         )
         .signing_in(SignIn::Claude)
+    }
+
+    /// The sign-in with Anthropic's `ant` does not work (any more).
+    pub fn ant_signed_out() -> Failure {
+        Failure::with_fix(
+            "Your Anthropic sign-in has expired or was refused.",
+            "Sign in again; Foil asks again when you come back. Or choose another agent under Settings.",
+        )
+        .signing_in(SignIn::Ant)
     }
 
     pub fn not_installed() -> Failure {
@@ -1378,7 +1559,7 @@ pub fn cli_args(system: &str) -> Vec<String> {
         "--disable-slash-commands",
         "--no-session-persistence",
         "--model",
-        MODEL,
+        &model(),
         "--system-prompt",
         system,
     ]
@@ -1509,9 +1690,18 @@ pub fn map_failure(error: &str, stderr: &str) -> Failure {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many programs this thread started, for the tests.
+    static SPAWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Start `program`, retrying briefly on "text file busy" (the program being
 /// replaced by an update, or another thread forking as it was written).
+/// Every program this file starts is started here.
 fn spawn_retrying(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(test)]
+    SPAWNED.with(|n| n.set(n.get() + 1));
     const ETXTBSY: i32 = 26;
     let mut started = cmd.spawn();
     for _ in 0..20 {
@@ -1622,8 +1812,14 @@ impl Agent for AnthropicApi {
         cancel: &AtomicBool,
     ) -> Result<Option<String>, Failure> {
         let url = api_url()?;
-        let (cred, source) = find_credential()
-            .map_err(|e| Failure::with_fix(&e, "Or choose another agent under Settings."))?;
+        let (cred, source) = find_credential().map_err(|e| {
+            if self.credential == Ok(CredentialSource::AntCli) {
+                // There is a sign-in, but `ant` gave no token for it.
+                Failure::ant_signed_out()
+            } else {
+                Failure::with_fix(&e, "Or choose another agent under Settings.")
+            }
+        })?;
         ask_api_pumped(url, cred, source, q, on_text, cancel, ANSWER_TIMEOUT)
     }
 }
@@ -1683,7 +1879,7 @@ impl Lines for Whole {
 
 pub fn request_body(q: &Question) -> Value {
     json!({
-        "model": MODEL,
+        "model": model(),
         "max_tokens": 4000,
         "fallbacks": "default",
         "output_config": {"effort": "low"},
@@ -1761,6 +1957,7 @@ pub fn ask_api(
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<String, Failure> {
+    use std::io::Read;
     let mut attempt = 0;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1779,7 +1976,8 @@ pub fn ask_api(
         };
         let (failure, wait) = match req.send_json(request_body(q)) {
             Ok(resp) => {
-                return match resp.into_json::<Value>() {
+                let body = resp.into_reader().take(MAX_OUTPUT as u64);
+                return match serde_json::from_reader::<_, Value>(body) {
                     Ok(v) => extract_text(&v).map_err(|e| {
                         Failure::with_fix(&e, "Try again, or ask about something else.")
                     }),
@@ -1820,11 +2018,7 @@ pub fn ask_api(
 pub fn api_failure(status: u16, source: &CredentialSource) -> Failure {
     let other = "Or choose another agent under Settings.";
     match (status, source) {
-        (401 | 403, CredentialSource::AntCli) => Failure::with_fix(
-            "Your Anthropic sign-in has expired or was refused.",
-            &format!("Sign in again; Foil asks again when you come back. {other}"),
-        )
-        .signing_in(SignIn::Ant),
+        (401 | 403, CredentialSource::AntCli) => Failure::ant_signed_out(),
         (401 | 403, CredentialSource::Env) => Failure::with_fix(
             "The Anthropic API refused the key in ANTHROPIC_API_KEY.",
             &format!("Set a working key there. {other}"),
@@ -2004,7 +2198,10 @@ impl Agent for Endpoint {
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
-                .timeout_read(timeout)
+                // For the whole answer, not for each piece of it: a server
+                // that keeps sending a little is let go of too. A moment
+                // after `pump` gives up, so that is what the user is told.
+                .timeout(timeout + Duration::from_secs(1))
                 .redirects(0)
                 .build();
             let mut req = agent.post(&url).set("content-type", "application/json");
@@ -2170,6 +2367,10 @@ pub const QUESTION_FILE: &str = "foil-question.md";
 /// the machine.
 pub const POINTER: &str = "Foil, the security app, wrote a question for you in the file foil-question.md in the current folder. Read that file, follow its rules and answer it.";
 
+/// Claude Code's file tools refuse to read outside the folder they start in,
+/// apart from Claude Code's own files (its skills and memory).
+const CLAUDE_READS: &str = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#;
+
 impl Opens {
     pub fn from_id(id: &str) -> Option<Opens> {
         match id {
@@ -2184,11 +2385,17 @@ impl Opens {
     pub fn args(self, dir: &Path) -> Vec<String> {
         let dir = dir.display().to_string();
         let v: Vec<&str> = match self {
-            // Plan mode: reads, and asks before anything else. No user
-            // settings (their allow rules and hooks) and no MCP servers.
+            // Its only tool reads files, and only in `dir`, where the
+            // question is (before Claude Code 2.1.257, which does not know
+            // that setting, it asks before it reads anywhere else). Plan mode, no
+            // user settings (their allow rules and hooks), no MCP servers.
             Opens::Claude => vec![
                 "--permission-mode",
                 "plan",
+                "--tools",
+                "Read",
+                "--settings",
+                CLAUDE_READS,
                 "--setting-sources",
                 "",
                 "--strict-mcp-config",
@@ -2884,6 +3091,14 @@ mod tests {
         }
         let claude = Opens::Claude.args(dir);
         assert_eq!(claude[..2], ["--permission-mode", "plan"]);
+        // It can read where the question is, and run nothing.
+        assert_eq!(claude[2..4], ["--tools", "Read"]);
+        assert_eq!(claude[4], "--settings");
+        let set: Value = serde_json::from_str(&claude[5]).unwrap();
+        assert_eq!(
+            set["permissions"]["blockReadsOutsideWorkingDirectories"],
+            true
+        );
         let codex = Opens::Codex.args(dir);
         assert_eq!(
             codex[..4],
@@ -2964,6 +3179,72 @@ mod tests {
             key_env: key.map(String::from),
             timeout: Duration::from_secs(10),
         }
+    }
+
+    #[test]
+    fn another_model_can_be_named() {
+        assert_eq!(model_from(None), MODEL);
+        assert_eq!(model_from(Some(" claude-next-1 ")), "claude-next-1");
+        for bad in ["", "  ", "--tools", "a b", "a\nb", &"m".repeat(101)] {
+            assert_eq!(model_from(Some(bad)), MODEL, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_without_line_breaks_is_read_up_to_the_limit() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        struct Endless(Arc<AtomicUsize>);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                self.0.fetch_add(buf.len(), Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        let got: Vec<Chunk> = read_lines(Endless(read.clone())).into_iter().collect();
+        assert!(matches!(got[..], [Chunk::Over]));
+        assert_eq!(read.load(Ordering::Relaxed), MAX_OUTPUT + 1);
+
+        // Lines still come whole, the last one without its line break too.
+        let lines = |text: &'static [u8]| -> Vec<String> {
+            read_lines(text)
+                .into_iter()
+                .map(|c| match c {
+                    Chunk::Line(l) => l,
+                    _ => panic!("only lines"),
+                })
+                .collect()
+        };
+        assert_eq!(lines(b"one\n\nthree"), ["one", "", "three"]);
+        assert_eq!(lines(b"one\n"), ["one"]);
+    }
+
+    #[test]
+    fn an_endpoint_that_drips_without_a_line_break_is_let_go_of_in_time() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let started = Instant::now();
+            // Until Foil hangs up.
+            while s.write_all(b"x").is_ok() && started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            started.elapsed()
+        });
+        let mut e = endpoint(&base, None);
+        e.timeout = Duration::from_millis(500);
+        let q = question(&report());
+        let got = e.ask(&q, &mut |_| {}, &AtomicBool::new(false));
+        assert_eq!(got, Err(Failure::timed_out()));
+        // The thread that reads ends with the question, not hours later.
+        let held = server.join().unwrap();
+        assert!(held < Duration::from_secs(4), "{held:?}");
     }
 
     #[test]
@@ -3125,7 +3406,7 @@ mod tests {
         let text = serde_json::to_string(&request_body(&q)).unwrap();
         assert!(!text.contains("SECRET-FILE-CONTENTS"));
         assert!(text.contains("Win.Test.EICAR_HDB-1"));
-        assert!(text.contains("\"model\":\"claude-opus-5-5\""));
+        assert!(text.contains(&format!("\"model\":\"{}\"", model())));
     }
 
     #[test]
@@ -3649,6 +3930,83 @@ exit 1"#;
             none.contains("No Claude API key") && !none.contains('`'),
             "{none}"
         );
+    }
+
+    #[test]
+    fn looking_for_agents_starts_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let other = tmp.path().join("other");
+        let config = tmp.path().join("anthropic");
+        let no_key = tmp.path().join("no-key");
+        let ran = tmp.path().join("ran");
+        for d in [&bin, &other, &config.join("credentials")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let put = |p: &Path, body: &[u8]| {
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Each of these leaves a trace when it is run. This `ant` is a
+        // script, like Apache Ant's, even though it names Anthropic's.
+        let script = format!(
+            "#!/bin/sh\n# github.com/anthropics/anthropic-cli\necho x >> {}\necho token\n",
+            ran.display()
+        );
+        for name in ["ant", "claude", "codex", "opencode", "xdg-terminal-exec"] {
+            put(&bin.join(name), script.as_bytes());
+        }
+        std::fs::write(config.join("credentials/default.json"), "{}").unwrap();
+        let before = SPAWNED.with(|n| n.get());
+        let path = std::env::join_paths([&bin, &other]).unwrap();
+        let f = look(&path, None, &no_key, &config);
+        assert_eq!(f.claude, Some(bin.join("claude")));
+        assert!(f.codex.is_some() && f.opencode.is_some() && f.terminal.is_some());
+        // Signed in, but the only `ant` is not Anthropic's.
+        assert!(f.credential.is_err());
+
+        // Anthropic's, further along PATH, with its mark across two reads.
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(4 + 256 * 1024 - 10, 0);
+        elf.extend_from_slice(ANT_MARK);
+        put(&other.join("ant"), &elf);
+        assert_eq!(find_ant(&path), Some(other.join("ant")));
+        let f = look(&path, None, &no_key, &config);
+        assert_eq!(f.credential, Ok(CredentialSource::AntCli));
+        // Without a sign-in it is not offered.
+        std::fs::remove_file(config.join("credentials/default.json")).unwrap();
+        assert!(look(&path, None, &no_key, &config).credential.is_err());
+
+        // What the window asks every few seconds, on this machine.
+        let _ = current_agents();
+        let _ = describe_agents();
+        assert_eq!(SPAWNED.with(|n| n.get()), before);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_program_that_is_not_anthropics_is_not_taken_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let put = |name: &str, body: &[u8], mode: u32| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let marked = [b"\x7fELF..", ANT_MARK].concat();
+        assert!(is_anthropic_ant(&put("ant", &marked, 0o755)));
+        assert!(!is_anthropic_ant(&put("ant-plain", &marked, 0o644)));
+        assert!(!is_anthropic_ant(&put("ant-other", b"\x7fELF....", 0o755)));
+        assert!(!is_anthropic_ant(&put("ant-empty", b"", 0o755)));
+        // A version manager that knows of Anthropic's `ant`.
+        let manager = put("mise", &marked, 0o755);
+        let shim = tmp.path().join("shims");
+        std::fs::create_dir(&shim).unwrap();
+        std::os::unix::fs::symlink(&manager, shim.join("ant")).unwrap();
+        assert!(!is_anthropic_ant(&shim.join("ant")));
+        assert!(!is_anthropic_ant(&tmp.path().join("missing")));
     }
 
     #[test]

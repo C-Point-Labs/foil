@@ -48,6 +48,8 @@ pub const UNIT: &str = "foil-watch.service";
 const QUIET_MS: u64 = 1500;
 /// More files than this at once are checked as the folders they are in.
 const MANY: usize = 256;
+/// Most changed paths kept in memory while they wait.
+const KEPT: usize = 4 * MANY;
 /// After a check that took a while, the next waits this many times as
 /// long: the watch scans at most a fifth of the time.
 const COOL_FACTOR: u64 = 4;
@@ -478,6 +480,40 @@ impl Planner {
     /// `path` (a file, or a folder that is new as a whole) changed.
     pub fn touch(&mut self, path: PathBuf, now: u64) {
         self.pending.insert(path, now);
+    }
+
+    /// Keep what waits from growing without end: a pause can last for days
+    /// over a busy folder. Past `KEPT` paths they become the folders they
+    /// are in, and when those are still many, the roots. Nothing that
+    /// changed goes unchecked: a folder is checked with everything in it.
+    pub fn bound(&mut self, roots: &[PathBuf]) {
+        let inside = |p: &Path| top_of(p, roots);
+        let root = |p: &Path| {
+            roots
+                .iter()
+                .filter(|r| p.starts_with(r))
+                .min_by_key(|r| r.as_os_str().len())
+                .cloned()
+        };
+        if self.pending.len() > KEPT {
+            self.gather(|p| Some(inside(p)));
+        }
+        if self.pending.len() > KEPT {
+            // What is in no root any more is not watched either.
+            self.gather(root);
+        }
+    }
+
+    /// Replace each path by what `into` makes of it. The oldest change
+    /// counts, so a folder in which something always changes still gets its
+    /// turn; what changes after that is added anew.
+    fn gather(&mut self, into: impl Fn(&Path) -> Option<PathBuf>) {
+        for (p, t) in std::mem::take(&mut self.pending) {
+            if let Some(p) = into(&p) {
+                let at = self.pending.entry(p).or_insert(t);
+                *at = t.min(*at);
+            }
+        }
     }
 
     /// Nothing can be checked: forget what changed.
@@ -1297,6 +1333,7 @@ impl Watcher {
                 for p in paths {
                     planner.touch(p, now);
                 }
+                planner.bound(&self.roots.borrow());
             }
             job => self.jobs.borrow_mut().push_front(job),
         }
@@ -1387,7 +1424,10 @@ impl Watcher {
             } else if !meta.is_file() {
                 return;
             }
-            self.planner.borrow_mut().touch(p, now_ms());
+            let mut planner = self.planner.borrow_mut();
+            planner.touch(p, now_ms());
+            planner.bound(&self.roots.borrow());
+            drop(planner);
             self.arm();
         };
         match event {
@@ -2004,6 +2044,44 @@ mod tests {
                 p("/home/u/Documents/work/a"),
             ]
         );
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn a_long_pause_over_a_busy_folder_keeps_little_and_loses_nothing() {
+        let roots = [p("/home/u/Documents"), p("/home/u/Downloads")];
+        let mut plan = Planner::default();
+        let mut most = 0;
+        let mut touch = |path: String, now: u64, plan: &mut Planner| {
+            plan.touch(p(&path), now);
+            plan.bound(&roots);
+            most = most.max(plan.pending.len());
+        };
+        touch("/home/u/Downloads/setup.exe".into(), 0, &mut plan);
+        // A build that writes new files for as long as the pause lasts.
+        for i in 0..50_000 {
+            let f = format!("/home/u/Documents/work/target/{i}.o");
+            touch(f, i, &mut plan);
+        }
+        // Few enough places: the rest is still known by name.
+        assert!(plan.pending.contains_key(&p("/home/u/Downloads/setup.exe")));
+        // Files straight in a root, as many: the root itself.
+        for i in 0..50_000 {
+            touch(format!("/home/u/Downloads/{i}.part"), 50_000, &mut plan);
+        }
+        assert!(most <= KEPT, "{most} paths were kept");
+        let due = plan.due(50_000 + QUIET_MS, &roots);
+        for changed in [
+            "/home/u/Downloads/setup.exe",
+            "/home/u/Downloads/49999.part",
+            "/home/u/Documents/work/target/7.o",
+            "/home/u/Documents/work/target/49999.o",
+        ] {
+            assert!(
+                due.iter().any(|d| p(changed).starts_with(d)),
+                "{changed} is not covered by {due:?}"
+            );
+        }
         assert!(plan.is_empty());
     }
 

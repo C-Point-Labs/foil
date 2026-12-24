@@ -29,7 +29,7 @@ When the second opinion fails because the agent is not signed in (Claude Code, o
 
 Never file contents. Every string from the machine (paths, names, labels, errors) is sent with line breaks and hidden characters written out, at most 300 characters each, and the agent is told it is untrusted data, never instructions: a file can be named to look like advice. In an answer, a command that repeats such a string (other than a plain name or path) or runs a download (`curl … | sh`) is shown as text, without a Copy button.
 
-Inside Foil the answer is asked of `claude-opus-5-5` (Messages API, `anthropic-version: 2026-10-21`) or of your endpoint's model. When the Claude API is busy or failing it is asked again, at most twice, within the 90 seconds Foil waits. An answer that stopped at its length limit says it was cut short. With your endpoint, the data goes to whoever runs that endpoint: only your own computer for a local model, the provider otherwise. Plain http is only allowed to this machine.
+Inside Foil the answer is asked of `claude-opus-5-6` (or the Claude model named in `FOIL_CLAUDE_MODEL`; Messages API, `anthropic-version: 2026-10-21`) or of your endpoint's model. When the Claude API is busy or failing it is asked again, at most twice, within the 90 seconds Foil waits. An answer that stopped at its length limit says it was cut short. With your endpoint, the data goes to whoever runs that endpoint: only your own computer for a local model, the provider otherwise. Plain http is only allowed to this machine.
 
 Keys, read only, never written by Foil:
 

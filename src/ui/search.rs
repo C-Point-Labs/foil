@@ -63,6 +63,7 @@ fn check_words(kind: Kind) -> &'static [&'static str] {
         Kind::Firewall | Kind::FirewallOff | Kind::FirewallMissing | Kind::FirewallUnreadable => {
             &["firewall", "ufw"]
         }
+        Kind::FirewallOther => &["firewall", "ufw", "firewalld", "nftables", "iptables"],
         Kind::MapMissing | Kind::MapUnreadable | Kind::MapOld => {
             &["map", "city database", "places"]
         }
