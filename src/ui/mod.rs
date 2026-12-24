@@ -749,6 +749,28 @@ impl App {
     }
 
     pub fn act(&self, action: Action) {
+        // Nothing can be scanned without a scanner: offer to set it up, in
+        // place of a scan that only fails.
+        if matches!(action, Action::Scan(_) | Action::ScanEverything(_)) {
+            let (missing, busy) = {
+                let m = self.model.borrow();
+                (m.scanner.is_none(), m.setup.helper_running())
+            };
+            if missing && busy {
+                self.tell(
+                    "Foil is still setting something up. Scan when it is done.",
+                    Tone::Plain,
+                    None,
+                );
+                return;
+            }
+            if missing {
+                self.ask(crate::protect::Act::Software(
+                    crate::firewall::software::Job::SetUpScanner,
+                ));
+                return;
+            }
+        }
         self.act_then(action, None);
     }
 
@@ -1822,6 +1844,14 @@ impl App {
             Cmd::OpenPlaces => {
                 self.places_open.set(true);
                 self.open_overview();
+                // With no places there is no list to open: say so.
+                if self.model.borrow().places.is_empty() {
+                    self.tell(
+                        "Nothing on this computer is connected to the internet right now.",
+                        Tone::Plain,
+                        None,
+                    );
+                }
             }
             Cmd::Reveal(p) => self.reveal_file(&p),
             Cmd::Do(Action::ResetFolders) => {

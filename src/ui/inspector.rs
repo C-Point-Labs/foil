@@ -882,7 +882,7 @@ pub fn overview(m: &Model, folds: Folds) -> Overview {
             label: f.label.clone(),
             sub: {
                 let n = if f.counted {
-                    format!("{} files", thousands(f.files))
+                    crate::scan::files(f.files)
                 } else {
                     "counting…".into()
                 };
@@ -1165,7 +1165,7 @@ fn sentence(s: &str) -> String {
 /// takes.
 fn check_why(c: &Check) -> String {
     match c.kind {
-        Kind::ScannerMissing => "ClamAV, free · about 30 MB".into(),
+        Kind::ScannerMissing => "ClamAV, free · about 200 MB".into(),
         Kind::NoSignatures => "about 170 MB from ClamAV".into(),
         Kind::OldSignatures => c
             .text
@@ -4655,6 +4655,15 @@ impl Inspector {
         } else {
             let fb = button(text, None);
             fb.add_css_class("quiet");
+            // What the row is there for: its words are never cut short, the
+            // line beside it wraps instead.
+            if let Some(l) = fb
+                .child()
+                .and_then(|c| c.first_child())
+                .and_downcast::<gtk::Label>()
+            {
+                l.set_ellipsize(gtk::pango::EllipsizeMode::None);
+            }
             fb
         };
         fb.set_valign(gtk::Align::Center);
@@ -6179,7 +6188,7 @@ mod asker_tests {
         );
         let r = &o.setup[0];
         assert_eq!(r.target, Target::Check(Kind::MapMissing));
-        assert_eq!(r.sub, "free city database · 125 MB");
+        assert_eq!(r.sub, "free city database · 60 MB");
         assert!(matches!(
             r.button,
             Some((_, Cmd::Do(Action::SetUp(SetupJob::Map))))

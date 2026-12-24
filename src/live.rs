@@ -1294,7 +1294,7 @@ pub fn facts() -> Vec<String> {
     ));
     for f in &m.folders {
         out.push(format!(
-            "folder:   {}{}  {} files, {} subfolders, {} threats",
+            "folder:   {}{}  {}, {} subfolders, {} threats",
             f.label,
             if f.outside {
                 " (outside the list, shown for its threats)"

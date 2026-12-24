@@ -1,6 +1,7 @@
 //! Words and numbers as the window shows them.
 
 use crate::model::{Model, ScanState};
+use crate::scan::files;
 use gtk::glib;
 
 /// 11641 → "11,641".
@@ -106,13 +107,17 @@ pub fn files_summary(m: &Model) -> String {
                 None => format!("{}{folder}", scan_phase(m)),
             }
         }
-        ScanState::Never => format!("{} files · not scanned yet", thousands(total)),
+        ScanState::Never => format!("{} · not scanned yet", files(total)),
+        // The last scan did not get to its end: nothing says these are clean.
+        _ if threats == 0 && scan_failed(m) => {
+            format!("{} · last scan failed", files(total))
+        }
         _ if threats > 0 => format!(
-            "{} · {} files",
+            "{} · {}",
             plural(threats, "threat", "threats"),
-            thousands(total)
+            files(total)
         ),
-        _ => format!("{} files · clean", thousands(total)),
+        _ => format!("{} · clean", files(total)),
     };
     if counting(m) && !matches!(m.scan, ScanState::Running { .. }) {
         // Counts not known yet are not zero.
@@ -127,6 +132,13 @@ pub fn files_summary(m: &Model) -> String {
         return parts.join(" · ");
     }
     head
+}
+
+fn scan_failed(m: &Model) -> bool {
+    m.verdict
+        .checks
+        .iter()
+        .any(|c| c.kind == crate::status::Kind::ScanFailed)
 }
 
 pub fn time_summary(m: &Model) -> String {
@@ -265,11 +277,11 @@ pub fn quote(s: &str) -> String {
 
 /// One line for the end of a scan: what it looked at and what it found.
 pub fn scan_summary(m: &Model) -> String {
-    let files = thousands(total_files(m));
+    let files = files(total_files(m));
     let head = match super::strata::open_threats(m).len() {
-        0 => format!("Scan finished: {files} files, nothing found."),
+        0 => format!("Scan finished: {files}, nothing found."),
         n => format!(
-            "Scan finished: {} found in {files} files.",
+            "Scan finished: {} found in {files}.",
             plural(n, "threat", "threats")
         ),
     };

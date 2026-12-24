@@ -15,7 +15,7 @@
 # folders once a day. All of it lives in your home folder and needs no
 # password. --no-menu, --no-bar and --no-watch leave one out; Foil's Settings
 # switch the watch on and off later.
-# Installing also downloads DB-IP's free city database (CC BY 4.0, ~125 MB)
+# Installing also downloads DB-IP's free city database (CC BY 4.0, ~60 MB)
 # when it is not there yet, so Foil shows where connections go from the
 # first look. --no-map leaves it out (the window offers the same download);
 # --geoip downloads it afresh. Lookups stay offline: Foil never sends
@@ -212,12 +212,16 @@ if ((build)); then
   install -m755 helper/target/release/foil-helper "$helper_staged.new"
   mv -f "$helper_staged.new" "$helper_staged"
   if ((helper)) && ! cmp -s "$helper_staged" "$helper_installed"; then
-    echo "Foil's firewall helper needs your password once (it is the only part that runs as root):"
+    echo "Foil's firewall helper needs your password once (it is the only part that runs as root; Ctrl+C skips it):"
+    # Ctrl+C at that question is a no to the password, not to the rest.
+    trap : INT
     if sudo "$helper_staged" install; then
       echo "Installed Foil's firewall helper."
     else
+      echo
       echo "Skipped. Foil will ask for it in its window the first time you block something."
     fi
+    trap - INT
   fi
 fi
 
@@ -231,7 +235,7 @@ else
   wanted=$geoip
 fi
 if ((geoip)); then
-  ((wanted)) || echo "Getting the city database for the map (free, from DB-IP, about 125 MB)"
+  ((wanted)) || echo "Getting the city database for the map (free, from DB-IP, about 60 MB to download)"
   foil_bin=
   for candidate in target/release/foil "$bin_dir/foil"; do
     if [[ -x $candidate ]]; then foil_bin=$candidate; break; fi

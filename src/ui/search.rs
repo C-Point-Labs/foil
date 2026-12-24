@@ -8,7 +8,7 @@ use super::Target;
 use super::attention::file_name;
 use super::glyph::Glyph;
 use super::inspector::{Row, Tone, check_row};
-use super::text::{home_short, plural, thousands};
+use super::text::{home_short, plural};
 use crate::firewall::Target as Block;
 use crate::model::{Folder, Model};
 use crate::status::Kind;
@@ -275,7 +275,7 @@ pub fn find(m: &Model, query: &str) -> Vec<Row> {
                 tone: Tone::Muted,
                 label: home_short(&f.path),
                 sub: if f.counted {
-                    format!("folder · {} files", thousands(f.files))
+                    format!("folder · {}", crate::scan::files(f.files))
                 } else {
                     "folder".into()
                 },

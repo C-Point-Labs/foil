@@ -284,6 +284,24 @@ pub fn can_scan() -> bool {
     detect_engine().is_some() && one_of("main") && one_of("daily")
 }
 
+/// Whether the fast scanner answers now: it says nothing while it still
+/// loads its signatures.
+pub fn daemon_answers() -> bool {
+    use std::io::{Read, Write};
+    let wait = Some(std::time::Duration::from_millis(300));
+    let ask = || -> std::io::Result<bool> {
+        let path = clamd_socket().ok_or(std::io::ErrorKind::NotFound)?;
+        let mut s = std::os::unix::net::UnixStream::connect(path)?;
+        s.set_read_timeout(wait)?;
+        s.set_write_timeout(wait)?;
+        s.write_all(b"zPING\0")?;
+        let mut answer = [0; 4];
+        s.read_exact(&mut answer)?;
+        Ok(&answer == b"PONG")
+    };
+    ask().unwrap_or(false)
+}
+
 /// The clamd socket from `clamd.conf`.
 pub fn clamd_socket() -> Option<PathBuf> {
     let conf = std::env::var("FOIL_CLAMD_CONF").unwrap_or_else(|_| "/etc/clamav/clamd.conf".into());

@@ -35,8 +35,9 @@ impl Job {
     }
 }
 
-/// The city database is about this big to download (DB-IP City Lite).
-pub const MAP_MB: u64 = 125;
+/// The city database is about this big to download (DB-IP City Lite); it is
+/// about 125 MB once unpacked.
+pub const MAP_MB: u64 = 60;
 
 /// How far one job is, as the window shows it.
 #[derive(Debug, Clone, PartialEq, Default)]
