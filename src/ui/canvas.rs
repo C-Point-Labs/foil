@@ -75,6 +75,9 @@ pub struct Out {
     /// The box the drawing itself stands in, when it leaves bare ground
     /// around it: a card stands on that ground rather than on the drawing.
     pub body: Option<(f64, f64, f64, f64)>,
+    /// The words on bare ground around the drawing, each caption with its
+    /// lines as one box: a card leaves these whole, or covers all of one.
+    pub captions: Vec<(f64, f64, f64, f64)>,
 }
 
 impl Out {
@@ -158,6 +161,7 @@ mod imp {
         pub plates: RefCell<Vec<(f64, f64, f64, f64)>>,
         /// The box the drawing stands in, with bare ground around it.
         pub body: Cell<Option<(f64, f64, f64, f64)>>,
+        pub captions: RefCell<Vec<(f64, f64, f64, f64)>>,
         /// Called after each drawing: the things have their places again.
         pub drawn: RefCell<Option<Rc<dyn Fn()>>>,
         /// The height last asked for, to notice when the content needs another.
@@ -286,6 +290,7 @@ mod imp {
                 plates: Vec::new(),
                 links: Vec::new(),
                 body: None,
+                captions: Vec::new(),
             };
             let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
             let mut img = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
@@ -351,6 +356,7 @@ mod imp {
             snapshot.pop();
             *self.plates.borrow_mut() = out.plates.clone();
             self.body.set(out.body);
+            self.captions.replace(out.captions);
             *self.hits.borrow_mut() = out.hits;
             *self.links.borrow_mut() = out.links;
             if let Some(f) = self.drawn.borrow().clone() {
@@ -592,12 +598,27 @@ impl Canvas {
         self.imp().drawn.replace(Some(Rc::new(f)));
     }
 
-    /// The boxes of the labels and the things with words, as last drawn.
     /// The box the drawing stands in, when there is bare ground around it.
     pub fn body(&self) -> Option<(f64, f64, f64, f64)> {
         self.imp().body.get()
     }
 
+    /// The words around the drawing, as last drawn (`Out::captions`).
+    pub fn captions(&self) -> Vec<(f64, f64, f64, f64)> {
+        self.imp().captions.borrow().clone()
+    }
+
+    /// The labels on the drawing, each with its plate, as last drawn.
+    pub fn labels(&self) -> Vec<(f64, f64, f64, f64)> {
+        (self.imp().plates.borrow().iter())
+            .map(|b| {
+                let (px, py) = PLATE;
+                (b.0 - px, b.1 - py, b.2 + 2.0 * px, b.3 + 2.0 * py)
+            })
+            .collect()
+    }
+
+    /// The boxes of the labels and the things with words, as last drawn.
     pub fn boxes(&self) -> Vec<(f64, f64, f64, f64)> {
         let mut all = self.imp().plates.borrow().clone();
         all.extend(

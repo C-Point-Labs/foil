@@ -125,7 +125,7 @@ impl Part {
 }
 
 pub struct Prefs {
-    /// What the card of settings holds: it hangs on what it is about.
+    /// The panel, under the gear.
     pub root: gtk::ScrolledWindow,
     /// This Foil and what to do about it (update, About, Remove): under
     /// Foil's own settings.

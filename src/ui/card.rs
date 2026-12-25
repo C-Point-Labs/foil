@@ -567,11 +567,7 @@ impl Deck {
             if let (Some((cx, cy, cw, ch)), Some((tx, ty, tw, th))) =
                 (st.card.get(), st.thing.get())
             {
-                // From the edge of the thing to the nearest point of the
-                // card's edge.
-                let (mx, my) = (tx + tw / 2.0, ty + th / 2.0);
-                let (ex, ey) = (within(mx, cx, cx + cw), within(my, cy, cy + ch));
-                let (sx, sy) = (within(ex, tx, tx + tw), within(ey, ty, ty + th));
+                let ((sx, sy), (ex, ey)) = leash((cx, cy, cw, ch), (tx, ty, tw, th));
                 if (ex - sx).hypot(ey - sy) > 3.0 {
                     rgba(cr, ink, 0.9);
                     cr.set_line_width(1.0);
@@ -1848,14 +1844,7 @@ impl Deck {
     /// Put the card where it reads best: beside the thing it is about, on
     /// the side where it covers the fewest names, inside `room`. It stays
     /// where it is while it still fits there. All in the overlay's pixels.
-    pub fn place(
-        &self,
-        anchor: Option<&Target>,
-        thing: Option<(f64, f64, f64, f64)>,
-        avoid: &[(f64, f64, f64, f64)],
-        room: (f64, f64, f64, f64),
-        stage: Option<(f64, f64, f64, f64)>,
-    ) {
+    pub fn place(&self, anchor: Option<&Target>, ground: &Ground) {
         if !self.card.get_visible() {
             self.state.card.set(None);
             self.state.thing.set(None);
@@ -1869,88 +1858,212 @@ impl Deck {
         let w = (self.card.measure(gtk::Orientation::Horizontal, -1).1 - mx).max(CARD_W);
         let h = self.card.measure(gtk::Orientation::Vertical, w + mx).1 - my;
         let (wf, hf) = (f64::from(w), f64::from(h));
-        let (rx, ry, rw, rh) = room;
-        let fit = |x: f64, y: f64| {
-            (
-                within(x, rx + 8.0, rx + rw - wf - 8.0).round(),
-                within(y, ry + 6.0, ry + rh - hf - 6.0).round(),
-            )
-        };
-        // How much of a box the card at (x, y) covers.
-        let over = |x: f64, y: f64, b: &(f64, f64, f64, f64)| {
-            let ox = (x + wf).min(b.0 + b.2) - x.max(b.0);
-            let oy = (y + hf).min(b.1 + b.3) - y.max(b.1);
-            if ox > 0.0 && oy > 0.0 { ox * oy } else { 0.0 }
-        };
         let now = (f64::from(mx), f64::from(my));
         let key = anchor.map(|t| (t.clone(), w, h));
         let stays = key.is_some()
             && *self.placed.borrow() == key
-            && fit(now.0, now.1) == now
-            && thing.is_none_or(|b| over(now.0, now.1, &b) == 0.0);
-        let at = if stays {
-            now
-        } else {
-            match thing {
-                None => fit(rx + 16.0, ry + 10.0),
-                Some(b) => {
-                    let gap = 26.0;
-                    let (sx, sy) = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0);
-                    let (left, right) = (b.0 - gap - wf, b.0 + b.2 + gap);
-                    let (above, below) = (b.1 - gap - hf, b.1 + b.3 + gap);
-                    let tries = [
-                        (right, sy - hf * 0.35),
-                        (left, sy - hf * 0.35),
-                        (sx - wf * 0.5, above),
-                        (sx - wf * 0.5, below),
-                        (right, sy - hf + 12.0),
-                        (left, sy - hf + 12.0),
-                        (right, sy - 12.0),
-                        (left, sy - 12.0),
-                        (sx - wf * 0.2, above),
-                        (sx - wf * 0.8, above),
-                        (sx - wf * 0.2, below),
-                        (sx - wf * 0.8, below),
-                        (rx + 16.0, ry + 10.0),
-                        (rx + rw - wf - 16.0, ry + 10.0),
-                    ];
-                    // The bare ground beside the drawing, level with the
-                    // thing: there the card covers nothing.
-                    let beside = stage.map_or(Vec::new(), |s| {
-                        let y = sy - hf * 0.35;
-                        vec![(s.0 + s.2 + 12.0, y), (s.0 - 12.0 - wf, y)]
-                    });
-                    let mut best = (f64::MAX, fit(tries[0].0, tries[0].1));
-                    for (i, (x, y)) in tries.into_iter().chain(beside).enumerate() {
-                        let (x, y) = fit(x, y);
-                        let mut cost = i as f64 * 5.0;
-                        // The drawing under the card is what it hides.
-                        if let Some(s) = &stage {
-                            cost += over(x, y, s) / 45.0;
-                        }
-                        if over(x, y, &b) > 0.0 {
-                            cost += 1.0e7;
-                        }
-                        // A covered name costs a little: the card is where
-                        // the eye is, and Esc gives the name back.
-                        cost += avoid.iter().map(|a| over(x, y, a)).sum::<f64>() / 120.0;
-                        // A long way from the thing costs most.
-                        let (ex, ey) = (within(sx, x, x + wf), within(sy, y, y + hf));
-                        cost += (ex - sx).hypot(ey - sy) * 2.0;
-                        if cost < best.0 {
-                            best = (cost, (x, y));
-                        }
-                    }
-                    best.1
-                }
-            }
-        };
+            && ground.fit((wf, hf), now) == now
+            && ground.leaves_whole((wf, hf), now);
+        let at = if stays { now } else { ground.spot((wf, hf)) };
         self.card.set_margin_start(at.0 as i32);
         self.card.set_margin_top(at.1 as i32);
         self.placed.replace(key);
         self.state.card.set(Some((at.0, at.1, wf, hf)));
-        self.state.thing.set(thing);
+        self.state.thing.set(ground.thing);
         self.marks.queue_draw();
+    }
+}
+
+type Rect = (f64, f64, f64, f64);
+
+/// How much of `b` a box covers.
+fn over(a: Rect, b: &Rect) -> f64 {
+    let x = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+    let y = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+    if x > 0.0 && y > 0.0 { x * y } else { 0.0 }
+}
+
+/// Whether a box covers `b` in part: words cut through.
+fn cuts(a: Rect, b: &Rect) -> bool {
+    let o = over(a, b);
+    o > 0.0 && o < b.2 * b.3 - 0.5
+}
+
+/// The line from a thing to its card: from the edge of the thing to the
+/// nearest point of the card's edge.
+fn leash(card: Rect, b: Rect) -> ((f64, f64), (f64, f64)) {
+    let (mx, my) = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0);
+    let end = (
+        within(mx, card.0, card.0 + card.2),
+        within(my, card.1, card.1 + card.3),
+    );
+    let start = (within(end.0, b.0, b.0 + b.2), within(end.1, b.1, b.1 + b.3));
+    (start, end)
+}
+
+/// Whether that line runs through the words in `b`, more than along their
+/// edge.
+fn strikes((s, e): ((f64, f64), (f64, f64)), b: &Rect) -> bool {
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (p, d, lo, hi) in [
+        (s.0, e.0 - s.0, b.0 + 2.0, b.0 + b.2 - 2.0),
+        (s.1, e.1 - s.1, b.1 + 2.0, b.1 + b.3 - 2.0),
+    ] {
+        if d.abs() < 1e-9 {
+            if p < lo || p > hi {
+                return false;
+            }
+            continue;
+        }
+        let (t0, t1) = ((lo - p) / d, (hi - p) / d);
+        from = from.max(t0.min(t1));
+        to = to.min(t0.max(t1));
+    }
+    from < to
+}
+
+/// What a card has to find its place on, in the overlay's pixels.
+pub struct Ground {
+    /// What the card is about, where it is drawn.
+    pub thing: Option<Rect>,
+    /// Everything with words in the drawings, hundreds of small bars of
+    /// the timeline included.
+    pub boxes: Vec<Rect>,
+    /// The labels on the stage.
+    pub names: Vec<Rect>,
+    /// The words around the stage (`Out::captions`).
+    pub captions: Vec<Rect>,
+    /// Where the card may stand.
+    pub room: Rect,
+    /// The stage with its names, when it leaves bare ground beside it.
+    pub stage: Option<Rect>,
+}
+
+impl Ground {
+    /// The place nearest to `at` that is inside the room.
+    fn fit(&self, (w, h): (f64, f64), at: (f64, f64)) -> (f64, f64) {
+        let (rx, ry, rw, rh) = self.room;
+        (
+            within(at.0, rx + 8.0, rx + rw - w - 8.0).round(),
+            within(at.1, ry + 6.0, ry + rh - h - 6.0).round(),
+        )
+    }
+
+    /// Whether a card there leaves its thing in view and cuts through no
+    /// caption.
+    pub fn leaves_whole(&self, (w, h): (f64, f64), at: (f64, f64)) -> bool {
+        let card = (at.0, at.1, w, h);
+        self.thing.is_none_or(|b| over(card, &b) == 0.0)
+            && !self.captions.iter().any(|c| cuts(card, c))
+    }
+
+    /// Where a card of this size reads best.
+    pub fn spot(&self, size: (f64, f64)) -> (f64, f64) {
+        let (w, h) = size;
+        let (rx, ry, rw, _) = self.room;
+        let corner = (rx + 16.0, ry + 10.0);
+        // The middle of the thing; without one the room's corner, where
+        // the card then stands.
+        let (sx, sy) = self
+            .thing
+            .map_or(corner, |b| (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0));
+        let mut tries = Vec::new();
+        if let Some(b) = self.thing {
+            let gap = 26.0;
+            let (left, right) = (b.0 - gap - w, b.0 + b.2 + gap);
+            let (above, below) = (b.1 - gap - h, b.1 + b.3 + gap);
+            tries.extend([
+                (right, sy - h * 0.35),
+                (left, sy - h * 0.35),
+                (sx - w * 0.5, above),
+                (sx - w * 0.5, below),
+                (right, sy - h + 12.0),
+                (left, sy - h + 12.0),
+                (right, sy - 12.0),
+                (left, sy - 12.0),
+                (sx - w * 0.2, above),
+                (sx - w * 0.8, above),
+                (sx - w * 0.2, below),
+                (sx - w * 0.8, below),
+            ]);
+        }
+        tries.extend([corner, (rx + rw - w - 16.0, ry + 10.0)]);
+        // The bare ground beside the drawing, level with the thing: there
+        // the card covers nothing.
+        if let Some(s) = self.stage.filter(|_| self.thing.is_some()) {
+            let y = sy - h * 0.35;
+            tries.extend([(s.0 + s.2 + 12.0, y), (s.0 - 12.0 - w, y)]);
+        }
+        let first = tries.len();
+        // Where one of those would cut through words: the same, moved until
+        // its edge is clear of them, or past the end of them.
+        let (mut xs, mut ys): (Vec<f64>, Vec<f64>) = tries.iter().copied().unzip();
+        // Every edge counts in two directions, so only those that are in the
+        // way, and a few of them: this runs while the window draws.
+        let cut = (self.names.iter()).filter(|n| {
+            let mut at = tries.iter().map(|t| self.fit(size, *t));
+            at.any(|(x, y)| cuts((x, y, w, h), n))
+        });
+        for c in self.captions.iter().chain(cut.take(12)) {
+            let (gap, lap) = (10.0, 6.0);
+            xs.extend([c.0 - gap - w, c.0 + c.2 + gap]);
+            xs.extend([c.0 - lap, c.0 + c.2 + lap - w]);
+            ys.extend([c.1 - gap - h, c.1 + c.3 + gap]);
+            ys.extend([c.1 - lap, c.1 + c.3 + lap - h]);
+        }
+        let moved = xs.iter().flat_map(|x| ys.iter().map(|y| (*x, *y)));
+        let mut best = (f64::MAX, corner);
+        for (i, at) in tries.iter().copied().chain(moved).enumerate() {
+            let (x, y) = self.fit(size, at);
+            let cost = i.min(first) as f64 * 5.0 + self.cost((x, y, w, h), (sx, sy), best.0);
+            if cost < best.0 {
+                best = (cost, (x, y));
+            }
+        }
+        best.1
+    }
+
+    /// What it costs to have the card there: what it hides, and how far it
+    /// is from its thing at `s`. Not worked out further than `most`.
+    fn cost(&self, card: Rect, s: (f64, f64), most: f64) -> f64 {
+        let (x, y, w, h) = card;
+        // A long way from the thing costs most.
+        let near = match self.thing {
+            Some(_) => (within(s.0, x, x + w), within(s.1, y, y + h)),
+            None => (x, y),
+        };
+        let mut cost = (near.0 - s.0).hypot(near.1 - s.1) * 2.0;
+        // The drawing under the card is what it hides.
+        if let Some(stage) = &self.stage {
+            cost += over(card, stage) / 45.0;
+        }
+        if self.thing.is_some_and(|b| over(card, &b) > 0.0) {
+            cost += 1.0e7;
+        }
+        if cost >= most {
+            return cost;
+        }
+        // Half a caption reads as a mistake, a whole one gone does not:
+        // the card is where the eye is, and Esc gives it back.
+        for c in &self.captions {
+            if cuts(card, c) {
+                cost += 1.0e4;
+            } else if over(card, c) > 0.0 {
+                cost += 120.0;
+            }
+        }
+        // The names in the drawing, the same but less so: there are many,
+        // and the card has to stand somewhere.
+        cost += self.names.iter().filter(|n| cuts(card, n)).count() as f64 * 300.0;
+        cost += self.boxes.iter().map(|b| over(card, b)).sum::<f64>() / 120.0;
+        // Nor does the line to the thing run through words, which reads as
+        // struck out.
+        if let Some(b) = self.thing {
+            let line = leash(card, b);
+            let struck = |v: &[Rect]| v.iter().filter(|n| strikes(line, n)).count() as f64;
+            cost += struck(&self.captions) * 200.0 + struck(&self.names) * 100.0;
+        }
+        cost
     }
 }
 
@@ -2184,5 +2297,42 @@ mod tests {
         s.stacked = false;
         s.on_stage = true;
         assert_eq!(s.said_in_card(), None);
+    }
+
+    /// The timeline has a box for every bar. Finding the place is part of
+    /// drawing a frame, so it stays quick however many there are.
+    #[test]
+    fn a_card_over_a_full_timeline_is_placed_at_once() {
+        let bar = |i: usize| (100.0 + 4.0 * i as f64, 640.0, 3.0, 60.0);
+        let ground = Ground {
+            thing: Some(bar(60)),
+            boxes: (0..400).map(bar).collect(),
+            names: (0..60)
+                .map(|i| (200.0 + 15.0 * i as f64, 100.0 + 8.0 * i as f64, 90.0, 18.0))
+                .collect(),
+            captions: (0..5)
+                .map(|i| (120.0, 150.0 + 70.0 * i as f64, 110.0, 50.0))
+                .collect(),
+            room: (0.0, 0.0, 1900.0, 1000.0),
+            stage: Some((230.0, 40.0, 900.0, 500.0)),
+        };
+        let began = std::time::Instant::now();
+        let at = ground.spot((336.0, 200.0));
+        let took = began.elapsed();
+        assert!(ground.leaves_whole((336.0, 200.0), at), "{at:?}");
+        // It takes a few milliseconds; the room is for a busy machine.
+        assert!(took.as_millis() < 500, "{took:?}");
+        eprintln!("placed in {took:?}");
+    }
+
+    #[test]
+    fn a_line_strikes_the_words_it_runs_through_only() {
+        let words = (10.0, 10.0, 60.0, 16.0);
+        assert!(strikes(((0.0, 18.0), (100.0, 18.0)), &words));
+        assert!(strikes(((40.0, 0.0), (45.0, 90.0)), &words));
+        // Over them, up to them, and away from them.
+        assert!(!strikes(((0.0, 5.0), (100.0, 5.0)), &words));
+        assert!(!strikes(((0.0, 18.0), (10.0, 18.0)), &words));
+        assert!(!strikes(((70.0, 18.0), (100.0, 18.0)), &words));
     }
 }

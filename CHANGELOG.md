@@ -2,6 +2,11 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## Unreleased
+
+- A card beside the sheets no longer covers half a caption, such as **Network** in a wide window: it stands clear of it, or over all of it. The line to what the card is about keeps clear of the words where it can.
+- The settings stay in one place, under the gear. They no longer jump across the window when you go from **Foil** to **Network**, **Files** or **Timeline**.
+
 ## 0.5.0 (2026-12-25)
 
 ### Updating and removing Foil

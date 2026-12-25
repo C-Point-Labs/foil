@@ -1221,8 +1221,8 @@ impl App {
         self.w.borrow().as_ref().is_some_and(|w| w.prefs.is_open())
     }
 
-    /// The settings of one part of the window, as a card at that part: the
-    /// stage stays in view and in use beside them.
+    /// The settings of one part of the window, in a panel under the gear:
+    /// the stage stays in view and in use beside them.
     fn open_prefs(&self, part: prefs::Part) {
         {
             let w = self.w.borrow();
@@ -1233,7 +1233,7 @@ impl App {
                 w.prefs.foot.look_again();
             }
             w.prefs.open(part);
-            self.place_prefs(w, part);
+            self.place_prefs(w);
         }
         self.render();
     }
@@ -1251,59 +1251,18 @@ impl App {
         }
     }
 
-    /// Put the settings where their part is drawn: beside the sheet's
-    /// name, over the timeline's head, or under the gear.
-    fn place_prefs(&self, w: &Widgets, part: prefs::Part) {
+    /// The settings stand under the gear, whichever part is shown: the
+    /// tabs change what is in the panel, never where it is.
+    fn place_prefs(&self, w: &Widgets) {
         let root = &w.prefs.root;
-        let Some(host) = root.parent() else { return };
-        let stacked = w.mode.get().is_some_and(|m| m.stacked());
-        for set in [
-            gtk::Widget::set_margin_start,
-            gtk::Widget::set_margin_end,
-            gtk::Widget::set_margin_top,
-            gtk::Widget::set_margin_bottom,
-        ] {
-            set(root.upcast_ref(), 0);
-        }
-        let at = match part {
-            prefs::Part::Network => Some(Target::Network),
-            prefs::Part::Files => Some(Target::Files),
-            _ => None,
-        };
-        let spot = at.filter(|_| !stacked).and_then(|t| {
-            let c = &w.canvases[0];
-            let (x, y) = c.spot_of(&t)?;
-            let p = c.compute_point(&host, &gtk::graphene::Point::new(x as f32, y as f32))?;
-            Some((p.x() as i32, p.y() as i32))
+        root.set_halign(if w.mode.get() == Some(Mode::Tiny) {
+            gtk::Align::Fill
+        } else {
+            gtk::Align::End
         });
-        let top = w.top_bar.height() + 8;
-        match (part, spot) {
-            (_, Some((_, y))) => {
-                // At the window's left edge, where the sheets' names
-                // stand: over its own name, off the sheet itself.
-                let h = root.measure(gtk::Orientation::Vertical, 372).1;
-                root.set_halign(gtk::Align::Start);
-                root.set_valign(gtk::Align::Start);
-                root.set_margin_start(16);
-                root.set_margin_top((y - 30).clamp(top, (host.height() - h - 12).max(top)));
-            }
-            (prefs::Part::History, None) if !stacked => {
-                root.set_halign(gtk::Align::Start);
-                root.set_valign(gtk::Align::End);
-                root.set_margin_start(24);
-                root.set_margin_bottom((w.time_panel.height() - 12).max(8));
-            }
-            _ => {
-                root.set_halign(if w.mode.get() == Some(Mode::Tiny) {
-                    gtk::Align::Fill
-                } else {
-                    gtk::Align::End
-                });
-                root.set_valign(gtk::Align::Start);
-                root.set_margin_top(top);
-                root.set_margin_end(12);
-            }
-        }
+        root.set_valign(gtk::Align::Start);
+        root.set_margin_top(w.top_bar.height() + 8);
+        root.set_margin_end(12);
     }
 
     /// End this Foil so the new one can open in its place: a scan in
@@ -3324,6 +3283,13 @@ impl App {
                 }
             }
         }
+        let on_over = |v: Vec<(f64, f64, f64, f64)>| -> Vec<_> {
+            v.into_iter()
+                .filter_map(|(x, y, bw, bh)| {
+                    to_over(&w.canvases[0], x, y).map(|(ox, oy)| (ox, oy, bw, bh))
+                })
+                .collect()
+        };
         let (ow, oh) = (f64::from(over.width()), f64::from(over.height()));
         // The card's room: the drawings, less what the band stands over.
         let mut room = (0.0, 0.0, ow, oh);
@@ -3347,12 +3313,13 @@ impl App {
                 }
             }
         }
-        // A thing on the stage keeps its card on the stage: the line under
-        // it stays readable.
+        // A thing on the stage keeps its card on the stage, and so does a
+        // card about nothing drawn (Foil itself): the line under it stays
+        // readable.
         let on_stage = anchor
             .as_ref()
             .is_some_and(|t| w.canvases[0].box_of(t).is_some());
-        if on_stage
+        if (on_stage || thing.is_none())
             && let Some(b) = w.deck.line.compute_bounds(over)
             && f64::from(b.y()) > 260.0
         {
@@ -3374,7 +3341,17 @@ impl App {
             let (x, y) = to_over(c, b.0, b.1)?;
             Some((x, y, b.2 - b.0, b.3 - b.1))
         });
-        w.deck.place(anchor.as_ref(), thing, &avoid, room, stage);
+        w.deck.place(
+            anchor.as_ref(),
+            &card::Ground {
+                thing,
+                boxes: avoid,
+                names: on_over(w.canvases[0].labels()),
+                captions: on_over(w.canvases[0].captions()),
+                room,
+                stage,
+            },
+        );
         let numbers = {
             let scene = w.deck.scene();
             let mut out = Vec::new();

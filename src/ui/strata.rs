@@ -1624,6 +1624,7 @@ impl Painter for Strata {
             }
         }
         out.bare = false;
+        out.captions = taken.clone();
         // The threats' names, clear of all the words around the files.
         for (at, l, target) in threat_names {
             let (lw, lh) = pen::size(&l);
@@ -2569,9 +2570,8 @@ mod tests {
         assert_eq!(folder_of("/usr/bin/ls", &folders), None);
     }
 
-    /// The stage as it is drawn for `app` in this room: the box of every
-    /// text, where the canvas puts it, and the plates under them.
-    fn labels(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> (Vec<Said>, Vec<Label>) {
+    /// The stage as it is drawn for `app` in this room.
+    fn drawn(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> Out {
         let mut out = Out {
             pc: pc.clone(),
             hits: Vec::new(),
@@ -2580,11 +2580,19 @@ mod tests {
             plates: Vec::new(),
             links: Vec::new(),
             body: None,
+            captions: Vec::new(),
         };
         // What is drawn does not matter here, only where the words go.
         let img = cairo::ImageSurface::create(cairo::Format::A8, 1, 1).unwrap();
         let cr = cairo::Context::new(&img).unwrap();
         Strata::default().draw(app, &cr, w, h, &mut out);
+        out
+    }
+
+    /// The box of every text on it, where the canvas puts it, and the
+    /// plates under them.
+    fn labels(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> (Vec<Said>, Vec<Label>) {
+        let out = drawn(app, pc, w, h);
         let texts = (out.texts.iter())
             .map(|(l, x, y, ..)| {
                 let (tw, th) = pen::size(l);
@@ -2715,6 +2723,61 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A card leaves every caption around the sheets whole, or covers all
+    /// of it, whatever it is about and however large it is; and it never
+    /// stands on its own thing.
+    #[test]
+    fn a_card_cuts_through_no_caption() {
+        use crate::ui::card;
+        crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
+        let app = crate::ui::app_with(Some("1".into()));
+        let pc = words(11);
+        let mut wrong = Vec::new();
+        for (w, h) in [
+            (1392.0, 470.0),
+            (1500.0, 560.0),
+            (1712.0, 620.0),
+            (1912.0, 700.0),
+        ] {
+            let out = drawn(&app, &pc, w, h);
+            assert!(out.captions.len() >= 4, "{:?}", out.captions);
+            let rect = |s: &Shape| match *s {
+                Shape::Rect(x, y, w, h) => Some((x, y, w, h)),
+                Shape::Circle(x, y, r) => Some((x - r, y - r, 2.0 * r, 2.0 * r)),
+                _ => None,
+            };
+            let names: Vec<_> = out.plates.iter().map(|b| plated(*b)).collect();
+            let mut boxes = names.clone();
+            boxes.extend(out.hits.iter().filter_map(|(_, s)| match s {
+                Shape::Rect(..) => rect(s),
+                _ => None,
+            }));
+            let things = (out.hits.iter()).filter_map(|(t, s)| Some((t, rect(s)?)));
+            for (t, b) in things {
+                for size in [(336.0, 190.0), (336.0, 260.0), (378.0, 215.0)] {
+                    let ground = card::Ground {
+                        thing: Some(b),
+                        boxes: boxes.clone(),
+                        names: names.clone(),
+                        captions: out.captions.clone(),
+                        room: (0.0, 0.0, w, h),
+                        stage: out.body,
+                    };
+                    let at = ground.spot(size);
+                    if !ground.leaves_whole(size, at) {
+                        wrong.push(format!("{t:?} {size:?} at {at:?} in {w}x{h}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     type Said = (String, Label);
