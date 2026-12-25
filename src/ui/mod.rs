@@ -475,11 +475,14 @@ impl App {
         if self.triage.replace(None).is_some() {
             self.select(None);
             self.render();
-        } else if self.notice.replace(None).is_some() && sel.is_none() {
+            return;
+        }
+        let noticed = self.notice.replace(None).is_some();
+        if noticed && sel.is_none() {
             self.render();
         } else if sel.is_some() && sel == sheet {
             // Nothing stands over a plan but the plan itself.
-            if self.asked.replace(None).is_some() {
+            if self.asked.replace(None).is_some() || noticed {
                 self.render();
             }
         } else if sel.is_some() {
@@ -1467,7 +1470,11 @@ impl App {
             None => {
                 self.last_seen.replace(None);
                 if !exists(&self.sel.borrow()) {
-                    self.sel.replace(None);
+                    // What was picked on a sheet lying flat is gone (a
+                    // connection closed): the sheet stays as it lies.
+                    let sheet = self.flat();
+                    self.trail.borrow_mut().clear();
+                    self.sel.replace(sheet);
                 }
             }
         }
@@ -2018,7 +2025,7 @@ impl App {
             Cmd::Back => self.back(),
             Cmd::Sheets => {
                 // An agent that is still answering is not cut off by it.
-                let busy = self.asked.borrow().as_ref().is_some_and(|p| p.busy);
+                let busy = self.asking() || self.asked.borrow().as_ref().is_some_and(|p| p.busy);
                 if !busy && self.flat().is_some() {
                     self.asked.replace(None);
                     self.select(None);
@@ -3732,10 +3739,13 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let click = gtk::GestureClick::new();
     let weak = Rc::downgrade(&app);
     let vl = verdict.clone();
-    click.connect_released(move |_, _, _, _| {
+    click.connect_released(move |g, _, _, _| {
         if vl.current_uri().is_none()
             && let Some(app) = weak.upgrade()
         {
+            // Its own click: the window does not also take it for one on
+            // bare ground, which would end the review it starts.
+            g.set_state(gtk::EventSequenceState::Claimed);
             app.start_review();
         }
     });
@@ -5060,10 +5070,14 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         let own = {
             let w = app.w.borrow();
             let Some(w) = w.as_ref() else { return };
-            let over: [&gtk::Widget; 3] = [
+            // The verdict starts a review with its click, and the list
+            // of keys is read, not worked in: neither is bare ground.
+            let over: [&gtk::Widget; 5] = [
                 w.deck.card.upcast_ref(),
                 w.deck.band.upcast_ref(),
                 w.prefs.root.upcast_ref(),
+                w.verdict.upcast_ref(),
+                w.keys.upcast_ref(),
             ];
             let mut at = Some(hit);
             let mut own = false;
@@ -5593,6 +5607,31 @@ mod tests {
                     pump(200);
                 }
                 check("back from every plan");
+                // What is picked on a plan can go while it is read (a
+                // connection closes): the plan stays a plan.
+                if let Some(p) = places.first() {
+                    app.select(Some(Target::Network));
+                    pump(200);
+                    app.pick(Target::Place(p.clone()));
+                    pump(200);
+                    if app.flat() == Some(Target::Network) {
+                        app.sel.replace(Some(Target::Place("Nowhere, ZZ".into())));
+                        app.after_change();
+                        app.render();
+                        pump(200);
+                        if *app.sel.borrow() != Some(Target::Network) {
+                            f.borrow_mut().push(format!(
+                                "{ww}x{hh}: the plan stood up when its place went: {:?}",
+                                app.sel.borrow()
+                            ));
+                        }
+                    } else {
+                        f.borrow_mut()
+                            .push(format!("{ww}x{hh}: a place picked on the plan left it"));
+                    }
+                    app.select(None);
+                    pump(200);
+                }
                 app.select(Some(Target::Files));
                 pump(300);
                 check("files laid flat");

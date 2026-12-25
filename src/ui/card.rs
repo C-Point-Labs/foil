@@ -50,7 +50,7 @@ fn column_words(l: &gtk::Label) {
 /// The columns of a band part: side by side for as far as the window is
 /// wide, and on a next row from there. Never out past the window's edge,
 /// where the last one used to be cut through its words.
-fn columns(gap: u32) -> gtk::FlowBox {
+fn columns(gap: u32, stacked: bool) -> gtk::FlowBox {
     let cols = gtk::FlowBox::new();
     cols.set_selection_mode(gtk::SelectionMode::None);
     cols.set_activate_on_single_click(false);
@@ -58,7 +58,11 @@ fn columns(gap: u32) -> gtk::FlowBox {
     cols.set_column_spacing(gap);
     cols.set_row_spacing(14);
     cols.set_min_children_per_line(1);
-    cols.set_max_children_per_line(12);
+    // Where the page scrolls they stand under each other.
+    cols.set_max_children_per_line(if stacked { 1 } else { 12 });
+    if stacked {
+        cols.set_row_spacing(12);
+    }
     cols.set_halign(gtk::Align::Start);
     cols.set_valign(gtk::Align::Start);
     cols.set_focusable(false);
@@ -69,6 +73,11 @@ fn columns(gap: u32) -> gtk::FlowBox {
 /// One more column. The cell the columns keep it in is no stop for the
 /// keyboard: what is in it is.
 fn add_column(cols: &gtk::FlowBox, w: &impl IsA<gtk::Widget>) {
+    // Under each other a column is as wide as the window lets it be, not
+    // the width it has beside the others: that would not fit a small one.
+    if cols.max_children_per_line() == 1 {
+        w.set_size_request(-1, -1);
+    }
     cols.append(w);
     if let Some(cell) = w.parent() {
         cell.set_focusable(false);
@@ -83,8 +92,6 @@ fn lay(root: &gtk::Box, cols: &gtk::FlowBox, stacked: bool) {
     if stacked {
         root.set_orientation(gtk::Orientation::Vertical);
         root.set_spacing(12);
-        cols.set_max_children_per_line(1);
-        cols.set_row_spacing(12);
     }
     root.append(cols);
 }
@@ -375,7 +382,7 @@ impl Answer {
         let verdict = gtk::Box::new(gtk::Orientation::Vertical, 2);
         left.append(&verdict);
         root.append(&left);
-        let cols = columns(24);
+        let cols = columns(24, stacked);
         lay(&root, &cols, stacked);
         let waiting = label("Thinking…", &["foil-muted"]);
         add_column(&cols, &waiting);
@@ -1300,7 +1307,7 @@ impl Deck {
         }
         left.append(&verbs);
         root.append(&left);
-        let cols = columns(24);
+        let cols = columns(24, self.scene.borrow().stacked);
         // What it does, one thing to a column; then what to know, quieter.
         for (text, class) in (q.text.split("\n\n").filter(|p| !p.trim().is_empty()))
             .map(|p| (p, "foil-strong"))
@@ -1440,7 +1447,7 @@ impl Deck {
     fn every_fact(&self, app: &App, d: &Detail) -> gtk::Box {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         root.add_css_class("foil-band-part");
-        let cols = columns(28);
+        let cols = columns(28, self.scene.borrow().stacked);
         let column = |w: &gtk::Widget, wide: i32| {
             let c = gtk::Box::new(gtk::Orientation::Vertical, 6);
             c.set_size_request(wide, -1);
