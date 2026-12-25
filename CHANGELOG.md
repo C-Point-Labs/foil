@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.5.0
+## 0.5.0 (2026-12-25)
 
 ### Updating and removing Foil
 
