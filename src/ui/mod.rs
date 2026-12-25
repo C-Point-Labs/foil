@@ -1353,8 +1353,12 @@ impl App {
     fn leave(&self, on: bool) {
         self.leaving.set(on);
         if on {
-            self.scan_stopped.set(true);
-            self.act(Action::StopScan);
+            // Only a scan that runs is stopped: said without one, the next
+            // scan would end as stopped.
+            if matches!(self.model.borrow().scan, ScanState::Running { .. }) {
+                self.scan_stopped.set(true);
+                self.act(Action::StopScan);
+            }
             self.act(Action::StopSetUp(crate::setup::Job::Map));
         } else {
             self.reload();
@@ -1701,7 +1705,10 @@ impl App {
             text::scan_summary(&m)
         };
         let bad = self.scan_error.borrow().is_some()
-            || !strata::open_threats(&self.model.borrow()).is_empty();
+            || match &chosen {
+                Some(c) => c.found > 0,
+                None => !strata::open_threats(&self.model.borrow()).is_empty(),
+            };
         let tone = if bad { Tone::Warn } else { Tone::Plain };
         self.tell_more(text, tone, None, more);
         // A scan stopped on purpose needs no word on the desktop.

@@ -254,7 +254,9 @@ pub enum Stopped {
 }
 
 /// What `bin/install --uninstall` said when it ended well.
-fn gone(lines: &[String]) -> Gone {
+/// `errors` is what it could not do on the way: a mark left in the bar does
+/// not keep Foil here, but it is not to be passed over either.
+fn gone(lines: &[String], errors: &str) -> Gone {
     let mut g = Gone::default();
     for l in lines {
         if let Some((about, command)) = l.split_once(": sudo ")
@@ -263,6 +265,13 @@ fn gone(lines: &[String]) -> Gone {
             g.left.push((name.to_string(), format!("sudo {command}")));
         } else if l.starts_with("Kept ") && l.contains(": ") {
             g.stayed.push(l.clone());
+        }
+    }
+    for l in errors.lines().filter_map(|l| l.strip_prefix("foil: ")) {
+        let mut c = l.chars();
+        if let Some(first) = c.next() {
+            let whole: String = first.to_uppercase().chain(c).collect();
+            g.stayed.push(whole);
         }
     }
     g
@@ -275,7 +284,13 @@ fn stopped(code: Option<i32>, errors: &str) -> Stopped {
         Some(126) => Stopped::Cancelled,
         Some(127) => Stopped::NoPassword(crate::firewall::refused(errors.as_bytes()).to_string()),
         _ => {
-            let last = errors.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            // The script's own last word on a helper that failed comes after
+            // the helper's reason: the reason is what is worth reading.
+            let mut said = (errors.lines().rev().map(str::trim)).filter(|l| !l.is_empty());
+            let last = said.next().map(|l| match said.next() {
+                Some(why) if l.starts_with("The firewall helper was not removed") => why,
+                _ => l,
+            });
             Stopped::Failed(last.unwrap_or("It stopped without saying why.").to_string())
         }
     }
@@ -324,7 +339,7 @@ fn run(foil: &std::path::Path, delete: &[Data], on_step: &dyn Fn(Step)) -> Resul
         .map_err(|e| Stopped::Failed(format!("The removal could not be followed: {e}.")))?;
     let errors = errors.join().unwrap_or_default().join("\n");
     if status.success() {
-        Ok(gone(&lines))
+        Ok(gone(&lines, &errors))
     } else {
         Err(stopped(status.code(), &errors))
     }
@@ -487,7 +502,7 @@ mod tests {
             .filter_map(|l| l.strip_suffix('"'))
             .map(String::from)
             .collect();
-        let g = gone(&said);
+        let g = gone(&said, "");
         assert_eq!(g.left[0].0, "ClamAV");
         assert!(g.left[0].1.ends_with("sudo pacman -Rns clamav"));
         assert_eq!(
@@ -503,8 +518,17 @@ mod tests {
         assert!(g.stayed.iter().any(|l| l.starts_with("Kept Foil's source")));
         // What was chosen to stay is no news.
         assert_eq!(
-            gone(&["Kept your settings in /home/a/.config/foil.".into()]),
+            gone(&["Kept your settings in /home/a/.config/foil.".into()], ""),
             Gone::default()
+        );
+        // Foil is gone, but not all of its place in the desktop.
+        assert_eq!(
+            gone(
+                &[],
+                "foil: could not remove /x/bar: denied\nFoil could not take itself out; see above."
+            )
+            .stayed,
+            ["Could not remove /x/bar: denied"]
         );
     }
 
@@ -515,6 +539,14 @@ mod tests {
             stopped(Some(127), "Error: No authentication agent found.\nnot removed"),
             Stopped::NoPassword(s) if s.contains("password agent")
         ));
+        // Why the helper failed, not only that it did.
+        let last = "The firewall helper was not removed, so nothing else was either.";
+        assert!(include_str!("../bin/install").contains(last));
+        assert_eq!(
+            stopped(Some(2), &format!("ufw said no.\n{last} Run it again.")),
+            Stopped::Failed("ufw said no.".into())
+        );
+        assert_eq!(stopped(Some(2), last), Stopped::Failed(last.into()));
         assert_eq!(
             stopped(
                 Some(1),
