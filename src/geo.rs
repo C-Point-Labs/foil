@@ -188,12 +188,25 @@ impl GeoDb {
     }
 }
 
+/// The city of a name from the database, which adds the district to many:
+/// "Toronto (Old Toronto)" and "Toronto" are one place on the map.
+fn whole_city(name: &str) -> &str {
+    // The one city that is another without what is in its brackets.
+    if name == "Frankfurt (Oder)" {
+        return name;
+    }
+    match name.split_once(" (") {
+        Some((city, _)) if !city.trim().is_empty() => city.trim(),
+        _ => name,
+    }
+}
+
 impl Locate for GeoDb {
     fn locate(&self, ip: IpAddr) -> Option<Located> {
         let reader = self.reader()?;
         let city: maxminddb::geoip2::City = reader.lookup(ip).ok()?.decode().ok()??;
         let country = city.country.iso_code;
-        let name = city.city.names.english;
+        let name = city.city.names.english.map(whole_city);
         let label = match (name, country) {
             (Some(n), Some(c)) => format!("{n}, {c}"),
             (Some(n), None) => n.to_string(),
@@ -791,6 +804,21 @@ mod tests {
             "mapped v4 shown plainly"
         );
         assert!(p.iter().all(|p| p.at.is_some()));
+    }
+
+    #[test]
+    fn a_district_is_not_a_place_of_its_own() {
+        for (name, city) in [
+            ("San Francisco (Financial District)", "San Francisco"),
+            ("San Francisco (South Beach)", "San Francisco"),
+            ("Toronto (Old Toronto)", "Toronto"),
+            ("Toronto", "Toronto"),
+            ("Frankfurt am Main (Innenstadt I)", "Frankfurt am Main"),
+            ("Frankfurt (Oder)", "Frankfurt (Oder)"),
+            ("(Unnamed)", "(Unnamed)"),
+        ] {
+            assert_eq!(whole_city(name), city);
+        }
     }
 
     #[test]

@@ -872,12 +872,6 @@ fn network(
             cr.set_line_width(if lit { 1.8 } else { 1.1 });
             let _ = cr.stroke();
         }
-        cr.arc(h.0, h.1, 4.0, 0.0, std::f64::consts::TAU);
-        pen::set(cr, t.bg);
-        let _ = cr.fill_preserve();
-        pen::set(cr, t.strong);
-        cr.set_line_width(1.5);
-        let _ = cr.stroke();
     }
     let mut label_hits = Vec::new();
     // The busiest first: its name gets its place before the others'.
@@ -891,9 +885,15 @@ fn network(
         pen::cap(&name, (pw - 14.0 - cw).max(40.0));
         (name, count)
     };
+    // The points themselves, this computer's too: no name covers one.
+    let points: Vec<Rect> = (placed.iter().map(|(_, c, r, _)| (*c, *r)))
+        .chain(home.map(|h| (h, 5.0)))
+        .map(|(c, r)| (c.0 - r, c.1 - r, 2.0 * r, 2.0 * r))
+        .collect();
     // Where each name stands, given its place in this order; none for one
-    // that would cover another.
-    let stand = |order: &[usize]| {
+    // that would cover another, or a point. With `must`, the one picked is
+    // named even where every spot has a point.
+    let stand = |order: &[usize], must: bool| {
         let mut taken: Vec<Rect> = Vec::new();
         let mut at: Vec<Option<Rect>> = vec![None; placed.len()];
         for &i in order {
@@ -906,12 +906,19 @@ fn network(
                 (c.0 - r - 7.0 - full, c.1 - nh / 2.0),
                 (c.0 - full / 2.0, c.1 - r - nh - 6.0),
                 (c.0 - full / 2.0, c.1 + r + 6.0),
-                (c.0 + r + 5.0, c.1 - nh - 4.0),
-                (c.0 + r + 5.0, c.1 + 4.0),
-                (c.0 - r - 5.0 - full, c.1 - nh - 4.0),
-                (c.0 - r - 5.0 - full, c.1 + 4.0),
+                (c.0 + r + 7.0, c.1 - nh - 4.0),
+                (c.0 + r + 7.0, c.1 + 4.0),
+                (c.0 - r - 7.0 - full, c.1 - nh - 4.0),
+                (c.0 - r - 7.0 - full, c.1 + 4.0),
+                // Where points crowd, a step further out, on a leader.
+                (c.0 + r + 12.0, c.1 - r - nh - 18.0),
+                (c.0 - r - 12.0 - full, c.1 - r - nh - 18.0),
+                (c.0 + r + 12.0, c.1 + r + 18.0),
+                (c.0 - r - 12.0 - full, c.1 + r + 18.0),
+                (c.0 - full / 2.0, c.1 - r - nh - 32.0),
+                (c.0 - full / 2.0, c.1 + r + 32.0),
             ];
-            at[i] = spots
+            let free: Vec<Rect> = spots
                 .iter()
                 .map(|s| {
                     (
@@ -921,18 +928,23 @@ fn network(
                         nh,
                     )
                 })
-                .find(|b| !taken.iter().any(|x| super::overlaps(*x, super::plated(*b))));
+                .filter(|b| !taken.iter().any(|x| super::overlaps(*x, super::plated(*b))))
+                .collect();
+            at[i] = (free.iter())
+                .find(|b| !(points.iter()).any(|x| super::overlaps(*x, super::plated(**b))))
+                .or(free.first().filter(|_| must && picked(p)))
+                .copied();
             taken.extend(at[i].map(super::plated));
         }
         at
     };
     let mut order: Vec<usize> = (0..placed.len()).collect();
-    let mut names = stand(&order);
+    let mut names = stand(&order, false);
     // The one picked is always named: where it found no room it goes first,
     // and the others stand around it.
     if (0..placed.len()).any(|i| names[i].is_none() && picked(placed[i].0)) {
         order.sort_by_key(|&i| !picked(placed[i].0));
-        names = stand(&order);
+        names = stand(&order, true);
     }
     for ((p, c, r, ink), at) in placed.iter().zip(names) {
         let target = Target::Place(p.label.clone());
@@ -951,6 +963,15 @@ fn network(
         let Some(b) = at else { continue };
         let (name, count) = label(p);
         let nw = pen::size(&name).0;
+        // A name that had to step away from its point is tied to it.
+        let (near, far) = super::nearest(*c, b);
+        if far > r + 12.0 {
+            cr.move_to(c.0, c.1);
+            cr.line_to(near.0, near.1);
+            pen::set_a(cr, *ink, if dim { 0.3 } else { 0.7 });
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        }
         out.plate(b);
         let a = if dim { 0.5 } else { 1.0 };
         out.text_a(&name, b.0, b.1, t.strong, a);
@@ -959,6 +980,15 @@ fn network(
     }
     for (target, shape) in label_hits {
         out.hit(target, shape);
+    }
+    // This computer's own mark, over the point of a place in the same city.
+    if let Some(h) = home {
+        cr.arc(h.0, h.1, 4.0, 0.0, std::f64::consts::TAU);
+        pen::set(cr, t.bg);
+        let _ = cr.fill_preserve();
+        pen::set(cr, t.strong);
+        cr.set_line_width(1.5);
+        let _ = cr.stroke();
     }
 
     // Under the plan: the places Foil cannot put on it.

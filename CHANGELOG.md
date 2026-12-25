@@ -2,6 +2,11 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.6.1
+
+- A city is one place on the map. The parts of it stood there as places of their own: **San Francisco (Financial District)** beside **San Francisco (South Beach)**, and Toronto twice.
+- On the network laid flat, no name covers a point any more, and this computer's own mark is always on top. A name that finds no room beside its point stands a step further out, with a line to it.
+
 ## 0.6.0 (2026-12-25)
 
 - Files over 100 MB are scanned too, up to 2 GB. They were skipped, so a virus only had to be made large enough to be left out. They are checked one at a time after the other files: the first scan takes longer, and after that only new and changed ones, and a part of the others each day, are checked again.

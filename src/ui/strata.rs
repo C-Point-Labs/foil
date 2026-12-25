@@ -2695,6 +2695,61 @@ mod tests {
         wrong
     }
 
+    /// No name on the flat map covers a point: its own, another place's, or
+    /// that of this computer beside them.
+    #[test]
+    fn no_name_covers_a_point_on_the_map() {
+        crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
+        let app = crate::ui::app_with(Some("1".into()));
+        {
+            // One place in this computer's own city, by the edge of the
+            // map, and one behind the name of a busy one.
+            let mut m = app.model.borrow_mut();
+            m.home = Some(GeoPoint {
+                lat: 52.4,
+                lon: 4.9,
+            });
+            let peer = m.places[0].peers[0].clone();
+            let place = |label: &str, lat: f32, lon: f32, n: usize| {
+                crate::model::place_of(label, Some(GeoPoint { lat, lon }), vec![peer.clone(); n])
+            };
+            m.places = vec![
+                place("San Francisco, US", 37.8, -122.4, 19),
+                place("Amsterdam, NL", 52.4, 4.9, 5),
+                place("London, GB", 51.5, -0.1, 2),
+                place("Kansas City, US", 39.1, -94.6, 1),
+                place("Toronto, CA", 43.7, -79.4, 2),
+            ];
+        }
+        app.sel.replace(Some(Target::Network));
+        let pc = words(11);
+        for (w, h) in [
+            (900.0, 500.0),
+            (1240.0, 560.0),
+            (1712.0, 620.0),
+            (2000.0, 770.0),
+        ] {
+            let out = drawn(&app, &pc, w, h);
+            let points: Vec<_> = (out.hits.iter())
+                .filter_map(|(t, s)| match (t, s) {
+                    // What a click lands on is 4 wider than the point.
+                    (Target::Place(l), Shape::Circle(x, y, r)) => {
+                        let r = r - 4.0;
+                        Some((l.clone(), (x - r, y - r, 2.0 * r, 2.0 * r)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(points.len(), 5, "{w}x{h}");
+            assert_eq!(out.plates.len(), 5, "every place is named in {w}x{h}");
+            for b in &out.plates {
+                for (l, p) in &points {
+                    assert!(!overlaps(plated(*b), *p), "{b:?} covers {l} in {w}x{h}");
+                }
+            }
+        }
+    }
+
     /// No name covers another, in any room, and what needs attention is
     /// named in every one a window gives. The words are measured, not
     /// drawn, so this needs no display.
