@@ -19,6 +19,7 @@ mod prefs;
 mod record;
 mod remove;
 mod search;
+mod signatures;
 mod steps;
 mod strata;
 use glyph::Glyph;
@@ -435,6 +436,10 @@ fn animations() -> bool {
 fn now_us() -> i64 {
     glib::monotonic_time()
 }
+
+/// What needs no question of Foil's own.
+const UPDATE_SIGNATURES: crate::protect::Act =
+    crate::protect::Act::Software(crate::firewall::software::Job::UpdateSignatures);
 
 impl App {
     /// Click or Enter on a thing: select it, or deselect it when selected.
@@ -2305,6 +2310,12 @@ impl App {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
             return;
         }
+        // It takes nothing away and changes no setting, and the password
+        // prompt says what it is for: a question before that adds nothing.
+        if act == UPDATE_SIGNATURES {
+            self.update_signatures();
+            return;
+        }
         let weak = self.self_weak();
         glib::spawn_future_local(async move {
             let asked = act.clone();
@@ -2561,6 +2572,48 @@ impl App {
                 }
             })),
         );
+    }
+
+    /// Get the newest virus signatures. The settings, when they are open,
+    /// show how far it is and how it went; else the line under the stage.
+    fn update_signatures(&self) {
+        if self.model.borrow().setup.helper_running() {
+            self.tell(
+                "Foil is still setting something up. Update when it is done.",
+                Tone::Plain,
+                None,
+            );
+            return;
+        }
+        let action = Action::SetUp(crate::setup::Job::Helper(
+            crate::firewall::software::Job::UpdateSignatures,
+        ));
+        if self.demo {
+            // Played out by `demo::run_setup`, which tells the end.
+            self.act(action);
+        } else {
+            self.act_then(action, Some(Box::new(|app, r| app.signatures_updated(r))));
+        }
+        self.render();
+    }
+
+    fn signatures_updated(&self, r: Result<Option<String>, String>) {
+        let ended = signatures::Stage::ended(&r);
+        let shown = {
+            let w = self.w.borrow();
+            let Some(w) = w.as_ref() else { return };
+            w.prefs.signatures.set(ended.clone());
+            w.prefs.read_scanner();
+            w.prefs.shows(prefs::Part::Files)
+        };
+        if shown {
+            return;
+        }
+        match (ended, r) {
+            (signatures::Stage::Failed(why), _) => self.tell(why, Tone::Warn, None),
+            (_, Ok(Some(line))) => self.tell(line, Tone::Plain, None),
+            _ => {}
+        }
     }
 
     /// Put a quarantined file back where it was, and say so; a refusal is
@@ -4616,6 +4669,13 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     w.prefs.show_scanner();
                 }
             }
+            // Get the newest signatures; and how it looks when that fails.
+            "update-signatures" => app.update_signatures(),
+            "signatures-failed" => app.signatures_updated(Err(crate::firewall::software::failure(
+                crate::firewall::software::Step::Signatures,
+                "could not resolve host",
+                false,
+            ))),
             "prefs-background" => {
                 app.open_prefs(prefs::Part::Files);
                 if let Some(w) = app.w.borrow().as_ref() {

@@ -3,6 +3,7 @@
 //! once; there is no Save button.
 
 use super::foot::Foot;
+use super::signatures::Signatures;
 use super::{App, inspector};
 use crate::model::{Action, AgentChoice, AgentInfo, Language, Model, Motion, Setting, Settings};
 use crate::settings::{OPACITY_MAX, OPACITY_MIN, REFRESH_CHOICES};
@@ -103,6 +104,9 @@ impl Seg {
     }
 }
 
+/// The signatures' place among the scanner's lines.
+const SIGNATURES: usize = 1;
+
 /// Whose settings: each sheet of the stage has its own, the timeline has
 /// its own, and Foil itself has the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,12 +164,16 @@ pub struct Prefs {
     endpoint_url: gtk::Entry,
     endpoint_model: gtk::Entry,
     language: Seg,
-    /// The virus scanner: the value beside each of its four lines, the
-    /// lines themselves (for their tooltips), and the button under them.
+    /// The virus scanner: the value beside each of its four lines, and the
+    /// lines themselves (for their tooltips). The second line is that of
+    /// the signatures, which has a button of its own.
     clam_values: [gtk::Label; 4],
     clam_rows: [gtk::Box; 4],
+    pub signatures: Rc<Signatures>,
+    /// What puts the scanner right, when something is missing.
     clam_offer: gtk::Button,
-    /// What the button does when pressed.
+    clam_offer_row: gtk::Box,
+    /// What that button does when pressed.
     clam_job: Rc<Cell<crate::clam::Offer>>,
     demo: bool,
     /// Set while the widgets are being brought in line with the model, so
@@ -823,10 +831,23 @@ impl Prefs {
         });
         let clam_rows: [gtk::Box; 4] =
             std::array::from_fn(|i| setting(first[i].name, &first[i].hint, &clam_values[i], true));
-        for row in &clam_rows {
-            body.append(row);
+        let signatures = Rc::new(Signatures::new());
+        {
+            let weak = Rc::downgrade(app);
+            signatures.button.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.update_signatures();
+                }
+            });
         }
-        let clam_job = Rc::new(Cell::new(crate::clam::Offer::UpdateNow));
+        for (i, row) in clam_rows.iter().enumerate() {
+            body.append(if i == SIGNATURES {
+                &signatures.root
+            } else {
+                row
+            });
+        }
+        let clam_job = Rc::new(Cell::new(crate::clam::Offer::SetUp));
         let clam_offer = inspector::button(clam_job.get().label(), None);
         clam_offer.set_halign(gtk::Align::Start);
         clam_offer.set_tooltip_text(Some("Says what it does, then asks for your password"));
@@ -838,7 +859,6 @@ impl Prefs {
                 use crate::firewall::software::Job;
                 let Some(app) = weak.upgrade() else { return };
                 let job = match job.get() {
-                    Offer::UpdateNow => Job::UpdateSignatures,
                     Offer::SetUp | Offer::TurnUpdatesOn => Job::SetUpScanner,
                 };
                 app.close_prefs();
@@ -848,6 +868,7 @@ impl Prefs {
         let offer_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
         offer_row.add_css_class("foil-set");
         offer_row.append(&clam_offer);
+        offer_row.set_visible(false);
         body.append(&offer_row);
         body.append(&action_row(
             Rc::downgrade(app),
@@ -971,7 +992,9 @@ impl Prefs {
             language,
             clam_values,
             clam_rows,
+            signatures,
             clam_offer,
+            clam_offer_row: offer_row,
             clam_job,
             demo: app.demo,
             syncing,
@@ -980,6 +1003,12 @@ impl Prefs {
 
     pub fn is_open(&self) -> bool {
         self.root.is_visible()
+    }
+
+    /// Whether the settings of `part` are in view.
+    pub fn shows(&self, part: Part) -> bool {
+        self.is_open()
+            && (self.sections.iter()).any(|(sec, whose)| *whose == part && sec.is_visible())
     }
 
     /// Bring every control in line with the settings in force.
@@ -1023,6 +1052,10 @@ impl Prefs {
         // Told by the background watch, as a notification.
         self.first_connections
             .set_sensitive(s.watch && s.notifications);
+        self.signatures
+            .sync(&m.setup.task(crate::setup::Job::Helper(
+                crate::firewall::software::Job::UpdateSignatures,
+            )));
         self.sync_agents(&m.agents, s.agent);
         for (e, v) in [
             (&self.endpoint_url, &s.endpoint_url),
@@ -1116,6 +1149,9 @@ impl Prefs {
 
     /// Show the settings of `part`, and only those.
     pub fn open(&self, part: Part) {
+        if !self.is_open() {
+            self.signatures.look_again();
+        }
         self.read_scanner();
         self.title.set_label(part.title());
         self.syncing.set(true);
@@ -1151,11 +1187,16 @@ impl Prefs {
     }
 
     /// Read how the virus scanner stands, off the main thread, and show it.
-    fn read_scanner(&self) {
+    pub fn read_scanner(&self) {
         let (values, rows) = (self.clam_values.clone(), self.clam_rows.clone());
         let (offer, job) = (self.clam_offer.clone(), self.clam_job.clone());
+        let (offer_row, signatures) = (self.clam_offer_row.clone(), self.signatures.clone());
         let show = move |s: crate::clam::Standing| {
             for (i, line) in s.lines(&super::text::ago).into_iter().enumerate() {
+                if i == SIGNATURES {
+                    signatures.stand(&line, s.can_update());
+                    continue;
+                }
                 values[i].set_label(&line.value);
                 if line.warn {
                     values[i].add_css_class("warn");
@@ -1165,8 +1206,11 @@ impl Prefs {
                 rows[i].set_tooltip_text(Some(&line.hint));
                 rows[i].update_property(&[gtk::accessible::Property::Description(&line.hint)]);
             }
-            job.set(s.offer());
-            offer.set_label(s.offer().label());
+            offer_row.set_visible(s.offer().is_some());
+            if let Some(o) = s.offer() {
+                job.set(o);
+                offer.set_label(o.label());
+            }
         };
         if self.demo {
             show(crate::clam::demo());

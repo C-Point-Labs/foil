@@ -849,7 +849,11 @@ pub fn run_setup(weak: Weak<App>, job: Job) {
         drop(m);
         app.render();
         if done {
-            app.tell(job.done(), super::Tone::Plain, None);
+            if job == Job::Helper(H::UpdateSignatures) {
+                app.signatures_updated(Ok(Some(job.done().into())));
+            } else {
+                app.tell(job.done(), super::Tone::Plain, None);
+            }
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue

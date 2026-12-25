@@ -1434,7 +1434,7 @@ fn fix_offer(m: &Model, kind: Kind) -> Option<(String, Cmd)> {
             Kind::NoSignatures => ask("Download…", Software::SetUpScanner),
             _ => ask("Start…", Software::SetUpScanner),
         },
-        Fix::Helper(Software::UpdateSignatures) => ask("Update…", Software::UpdateSignatures),
+        Fix::Helper(Software::UpdateSignatures) => ask("Update", Software::UpdateSignatures),
         Fix::Helper(Software::InstallFirewall) => ask("Install…", Software::InstallFirewall),
         Fix::FirewallOn => Some(("Turn on…".into(), Cmd::Ask(Act_::FirewallOn))),
         Fix::Scan if m.scanner.is_none() => ask("Set up scanner…", Software::SetUpScanner),
@@ -3421,7 +3421,7 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                 ],
                 actions: {
                     let (label, job) = if m.scanner.is_some() {
-                        ("Update signatures now…", Software::UpdateSignatures)
+                        ("Update signatures", Software::UpdateSignatures)
                     } else {
                         ("Install the virus scanner…", Software::SetUpScanner)
                     };
@@ -5035,7 +5035,7 @@ mod asker_tests {
         );
         assert!(matches!(
             row(&m, Kind::OldSignatures).button,
-            Some((_, Cmd::Ask(Act_::Software(Software::UpdateSignatures))))
+            Some((ref l, Cmd::Ask(Act_::Software(Software::UpdateSignatures)))) if l == "Update"
         ));
         let m = troubled(Some("clamd"), Some(60), Firewall::On, false, false, false);
         assert!(matches!(

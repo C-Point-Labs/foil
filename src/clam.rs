@@ -74,14 +74,13 @@ pub fn demo() -> Standing {
     }
 }
 
-/// What can be done about it from the settings.
+/// What there is to put right from the settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
     /// Install ClamAV, or whatever of it is missing.
     SetUp,
     /// Start the service that fetches signatures.
     TurnUpdatesOn,
-    UpdateNow,
 }
 
 impl Offer {
@@ -89,7 +88,6 @@ impl Offer {
         match self {
             Offer::SetUp => "Set up the virus scanner…",
             Offer::TurnUpdatesOn => "Turn automatic updates on…",
-            Offer::UpdateNow => "Update signatures now…",
         }
     }
 }
@@ -105,12 +103,18 @@ pub struct Line {
 }
 
 impl Standing {
-    pub fn offer(&self) -> Offer {
+    pub fn offer(&self) -> Option<Offer> {
         match (self.engine, self.age, self.updates) {
-            (None, ..) | (_, None, _) => Offer::SetUp,
-            (.., Updates::Off) => Offer::TurnUpdatesOn,
-            _ => Offer::UpdateNow,
+            (None, ..) | (_, None, _) => Some(Offer::SetUp),
+            (.., Updates::Off) => Some(Offer::TurnUpdatesOn),
+            _ => None,
         }
+    }
+
+    /// There are signatures, and a scanner that uses them: newer ones can
+    /// be fetched.
+    pub fn can_update(&self) -> bool {
+        self.engine.is_some() && self.age.is_some()
     }
 
     /// The four lines, always in this order. `ago` writes an age in
@@ -205,7 +209,7 @@ mod tests {
         assert_eq!(updates.value, "On");
         assert_eq!(files.value, "18,356 · 5,452 to check again");
         assert!(![scanner, signatures, updates, files].iter().any(|l| l.warn));
-        assert_eq!(s.offer(), Offer::UpdateNow);
+        assert!(s.offer().is_none() && s.can_update());
         let all = Standing {
             record: crate::scan_cache::Standing {
                 files: 7,
@@ -231,7 +235,8 @@ mod tests {
         assert_eq!(lines[1].value, "None");
         assert_eq!(lines[3].value, "None yet");
         assert!(lines[..3].iter().all(|l| l.warn));
-        assert_eq!(none.offer(), Offer::SetUp);
+        assert_eq!(none.offer(), Some(Offer::SetUp));
+        assert!(!none.can_update());
 
         let stale = Standing {
             engine: Some(Engine::Standalone),
@@ -242,12 +247,12 @@ mod tests {
         let lines = stale.lines(&ago);
         assert_eq!(lines[0].value, "ClamAV 1.5.5 · slow");
         assert!(lines[0].warn && lines[1].warn && lines[2].warn);
-        assert_eq!(stale.offer(), Offer::TurnUpdatesOn);
+        assert_eq!(stale.offer(), Some(Offer::TurnUpdatesOn));
         let unknown = Standing {
             updates: Updates::Unknown,
             ..demo()
         };
         assert!(!unknown.lines(&ago)[2].warn);
-        assert_eq!(unknown.offer(), Offer::UpdateNow);
+        assert_eq!(unknown.offer(), None);
     }
 }

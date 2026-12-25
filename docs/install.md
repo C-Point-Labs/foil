@@ -113,11 +113,11 @@ Without it Foil works the same, but lists every connection under "Unknown locati
 The virus scanner is set up from the window too, each from its own row, through the helper. **Review**, at the top of the window, walks to every row that needs you:
 
 - **No virus scanner**, or **No virus signatures**: **Install…** (or **Download…**) installs ClamAV, downloads its virus signatures and starts its fast scanner.
-- **Old virus signatures** (more than 3 days): **Update…**.
+- **Old virus signatures** (more than 3 days): **Update**. The same button stands beside **Signatures** in the settings, under **Files**. It works beside ClamAV's own updater.
 - **Fast scanner not running** (under **Set up** on Foil's own card: scans work without it, only slower): **Start…**.
 - **No firewall**: **Install…** installs ufw, Omarchy's firewall, and turns it on. **Firewall off**: **Turn on…**.
 
-Each first shows the exact steps it will take, then asks for your password once; the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails.
+Each first shows the exact steps it will take, then asks for your password once (updating the signatures goes straight to the password); the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails.
 
 A computer that has not been updated since it was installed (a fresh Omarchy) has to be updated first: it has no list of available software yet, or what the software servers offer today does not fit beside what the installer put there. Then nothing is changed, Foil says so, and offers **Update system…** (on the row **Update…**), which opens Omarchy's own update in its window (the same one as in Omarchy's menu). Foil never updates the system by itself. After the update, **Install…** is on the row again. **No scan yet** offers **Scan now**. `foil --self-check` lists the same checks. The same from a terminal:
 

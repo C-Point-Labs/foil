@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 
 pub const PACMAN: &str = "/usr/bin/pacman";
 pub const FRESHCLAM: &str = "/usr/bin/freshclam";
+/// Where Foil's own freshclam writes its log. ClamAV's updater runs all the
+/// time, and so holds the log in freshclam.conf locked all the time: a second
+/// freshclam with that log ends at once. With a log of its own it works
+/// beside it. In `/run`, where only root can put files.
+pub const FRESHCLAM_LOG: &str = "--log=/run/foil-freshclam.log";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 pub const UFW: &str = "/usr/bin/ufw";
 /// ClamAV's own programs: all three are there once it is installed.
@@ -121,7 +126,7 @@ impl Step {
     pub fn command(self) -> Option<(&'static str, &'static [&'static str])> {
         Some(match self {
             Step::InstallClamav => (PACMAN, &["-S", "--needed", "--noconfirm", "clamav"]),
-            Step::Signatures => (FRESHCLAM, &[]),
+            Step::Signatures => (FRESHCLAM, &[FRESHCLAM_LOG]),
             Step::Services => (
                 SYSTEMCTL,
                 &[
@@ -334,7 +339,7 @@ pub fn failure(step: Step, output: &str, limit: bool) -> String {
             "freshclam process",
         ])
     {
-        return "The system's own signature update is running right now. The signatures will be fresh when it is done; there is nothing more to do.".into();
+        return "The signatures are being updated already. Try again in a minute.".into();
     }
     if has(&[
         "could not resolve host",
@@ -478,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             Step::Signatures.command_line().unwrap(),
-            "/usr/bin/freshclam"
+            "/usr/bin/freshclam --log=/run/foil-freshclam.log"
         );
         assert_eq!(
             Step::Services.command_line().unwrap(),
@@ -493,6 +498,19 @@ mod tests {
                     .is_none_or(|c| !c.contains("-Sy") && !c.contains("-Su")),
                 "{s:?}"
             );
+        }
+    }
+
+    /// ClamAV's updater keeps the log of freshclam.conf locked for as long
+    /// as it runs, which is always: without a log of its own Foil's
+    /// freshclam never gets to the signatures.
+    #[test]
+    fn the_signatures_are_fetched_beside_the_updater_that_always_runs() {
+        let (_, words) = Step::Signatures.command().unwrap();
+        assert_eq!(words, [FRESHCLAM_LOG]);
+        for job in [Job::UpdateSignatures, Job::SetUpScanner] {
+            let steps = plan(job, &facts(true, false, true)).unwrap();
+            assert_eq!(steps, [Step::Signatures], "{job:?}");
         }
     }
 
@@ -576,9 +594,9 @@ mod tests {
         assert!(
             s(
                 Step::Signatures,
-                "ERROR: Failed to lock the database directory: /var/lib/clamav\nERROR: Please make sure there is no other instance running."
+                "ERROR: initialize: libfreshclam init failed.\nERROR: Initialization error!\nERROR: Failed to lock the log file /run/foil-freshclam.log: Resource temporarily unavailable"
             )
-            .contains("own signature update is running")
+            .contains("being updated already")
         );
         assert!(
             s(
