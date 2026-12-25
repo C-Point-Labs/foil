@@ -849,7 +849,7 @@ pub fn overview(m: &Model) -> Overview {
             } else {
                 format!(
                     "No open ports you did not approve · no threats in {} files.",
-                    thousands(total_files(m))
+                    thousands(m.scan_warnings.looked_at(total_files(m)))
                 )
             },
         )
@@ -3313,6 +3313,13 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
             } else {
                 (Vec::new(), None)
             };
+            let (checked, not) = match last {
+                true => (
+                    m.scan_warnings.looked_at(s.files),
+                    m.scan_warnings.left_out(),
+                ),
+                false => (s.files, 0),
+            };
             let mut actions = vec![Act {
                 label: "Scan again now".into(),
                 key: "Space",
@@ -3340,9 +3347,14 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
                     )
                 } else {
                     format!(
-                        "Checked {} files in {}. Nothing found.",
-                        thousands(s.files),
-                        took(s.took_ms)
+                        "Checked {} files in {}. Nothing found.{}",
+                        thousands(checked),
+                        took(s.took_ms),
+                        match not {
+                            0 => String::new(),
+                            1 => " 1 file was not scanned.".into(),
+                            n => format!(" {} files were not scanned.", thousands(n)),
+                        }
                     )
                 },
                 facts,
@@ -3489,6 +3501,28 @@ fn scan_left_out(w: &crate::scan::Warnings) -> (Vec<Section>, Option<String>) {
         sections.push(Section {
             head: "Left out".into(),
             facts: out,
+            button: None,
+        });
+    }
+    // Which ones, as for those that could not be read.
+    if !w.oversized.is_empty() {
+        let paths = w.oversized.join("\n");
+        let mut listed = vec![copyable_as(
+            if w.oversized.len() == 1 {
+                "File"
+            } else {
+                "Files"
+            },
+            format!("{paths}\n"),
+            paths.clone(),
+        )];
+        let more = w.too_large.saturating_sub(w.oversized.len() as u64);
+        if more > 0 {
+            listed.push(fact("And more", thousands(more)));
+        }
+        sections.push(Section {
+            head: format!("Too large ({})", thousands(w.too_large)),
+            facts: listed,
             button: None,
         });
     }
@@ -4465,6 +4499,14 @@ mod tests {
             Some(m.scan_warnings.unreadable.join("\n").as_str())
         );
         assert!(d.note.unwrap().contains("could not be read"));
+        assert!(d.text.ends_with("files were not scanned."), "{}", d.text);
+        let large = (d.sections.iter())
+            .find(|s| s.head.starts_with("Too large ("))
+            .unwrap();
+        assert_eq!(
+            large.facts[0].copy.as_deref(),
+            Some(m.scan_warnings.oversized.join("\n").as_str())
+        );
         assert!(
             d.actions
                 .iter()

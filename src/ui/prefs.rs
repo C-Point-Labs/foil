@@ -6,7 +6,7 @@ use super::foot::Foot;
 use super::signatures::Signatures;
 use super::{App, inspector};
 use crate::model::{Action, AgentChoice, AgentInfo, Language, Model, Motion, Setting, Settings};
-use crate::settings::{OPACITY_MAX, OPACITY_MIN, REFRESH_CHOICES};
+use crate::settings::{LARGEST_CHOICES, OPACITY_MAX, OPACITY_MIN, REFRESH_CHOICES};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -152,6 +152,7 @@ pub struct Prefs {
     notifications: gtk::Switch,
     watch: gtk::Switch,
     quarantine_new: gtk::Switch,
+    largest: Seg,
     first_connections: gtk::Switch,
     agents: gtk::ListBox,
     /// The one row that names the agent in force and opens the list.
@@ -870,6 +871,20 @@ impl Prefs {
         offer_row.append(&clam_offer);
         offer_row.set_visible(false);
         body.append(&offer_row);
+        let largest = {
+            let send = send.clone();
+            Seg::new(
+                "Largest file",
+                &["100 MB", "500 MB", "1 GB", "2 GB"],
+                move |i| send(Setting::LargestFile(LARGEST_CHOICES[i])),
+            )
+        };
+        body.append(&setting(
+            "Scan files up to",
+            "Larger files are left out, and every scan says how many. Files over 100 MB are checked one at a time after the others, which takes longer. ClamAV cannot scan more than 2 GB. Games from Steam keep to 100 MB.",
+            &largest.root,
+            false,
+        ));
         body.append(&action_row(
             Rc::downgrade(app),
             "Scan every file again",
@@ -981,6 +996,7 @@ impl Prefs {
             notifications,
             watch,
             quarantine_new,
+            largest,
             first_connections,
             agents,
             agent_now,
@@ -1044,6 +1060,12 @@ impl Prefs {
         if self.quarantine_new.is_active() != s.quarantine_new {
             self.quarantine_new.set_active(s.quarantine_new);
         }
+        self.largest.show(
+            LARGEST_CHOICES
+                .iter()
+                .position(|mb| *mb == s.largest_file_mb)
+                .unwrap_or(LARGEST_CHOICES.len() - 1),
+        );
         // Only the background watch flags a file on arrival.
         self.quarantine_new.set_sensitive(s.watch);
         if self.first_connections.is_active() != s.first_connections {
@@ -1275,6 +1297,7 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::Notifications(s.notifications),
         Setting::Watch(s.watch),
         Setting::QuarantineNew(s.quarantine_new),
+        Setting::LargestFile(s.largest_file_mb),
         Setting::FirstConnections(s.first_connections),
         Setting::Vivid(s.vivid),
     ]

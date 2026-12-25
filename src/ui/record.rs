@@ -239,7 +239,7 @@ fn files(m: &Model) -> Told {
                 }
             ),
             vec![
-                "A file over ClamAV's size limit, and one Foil cannot read, is not scanned. Every scan says how many it left out.".into(),
+                "A file over the size you set under Files in the settings (at most 2 GB, which is all ClamAV can take), and one Foil cannot read, is not scanned. Every scan says how many it left out.".into(),
             ],
         ),
     });

@@ -92,7 +92,8 @@ pub struct Warnings {
     /// changed since (same size, times and inode, same signatures).
     #[serde(default)]
     pub unchanged: u64,
-    /// Files skipped because they are over the scanner's size limit.
+    /// Files over the scanner's size limit, or with more in them than it
+    /// unpacks: not scanned, or not whole.
     #[serde(default)]
     pub too_large: u64,
     /// Which those are; at most `MAX_LISTED`.
@@ -101,6 +102,10 @@ pub struct Warnings {
     /// Sockets, pipes and device files, which hold nothing to scan.
     #[serde(default)]
     pub special: u64,
+    /// How long the large files took, in milliseconds. For the background
+    /// watch, not part of a saved result.
+    #[serde(skip)]
+    pub large_ms: u64,
 }
 
 impl Warnings {
@@ -111,6 +116,12 @@ impl Warnings {
     /// Files that are there and were not scanned.
     pub fn left_out(&self) -> u64 {
         self.unreadable_count + self.too_large
+    }
+
+    /// Of `total` files in the folders, those that were scanned or are known
+    /// to be clean. A folder that could not be opened is no file of them.
+    pub fn looked_at(&self, total: u64) -> u64 {
+        total.saturating_sub(self.left_out().saturating_sub(self.unreadable_folders))
     }
 
     /// What was left out, in a word or two each, with its sentence: for a
@@ -881,6 +892,9 @@ struct Meter {
     scanned: u64,
     rate: Rate,
     per_file: bool,
+    /// The large files are being scanned: how fast the others went says
+    /// nothing about how long these take.
+    large: bool,
 }
 
 impl Meter {
@@ -910,7 +924,21 @@ impl Meter {
             scanned: 0,
             rate: Rate::default(),
             per_file: true,
+            large: false,
         }
+    }
+
+    /// The others are done; `n` large files are next, one at a time.
+    fn large_files(&mut self, n: u64) {
+        self.large = true;
+        self.p.current = if n == 1 {
+            "Checking 1 large file".into()
+        } else {
+            format!("Checking {} large files", thousands(n))
+        };
+        self.p.folder = None;
+        self.p.file = None;
+        self.p.root = None;
     }
 
     fn set_engine(&mut self, engine: Engine) {
@@ -966,7 +994,7 @@ impl Meter {
         let total = p.files_total.unwrap_or(0);
         p.fraction =
             (self.per_file && total > 0).then(|| (p.files_done as f32 / total as f32).min(1.0));
-        p.files_per_sec = self.rate.per_sec();
+        p.files_per_sec = self.rate.per_sec().filter(|_| !self.large);
         p.eta_secs = match p.files_per_sec {
             Some(r) if self.per_file && r > 0.0 && self.scanned >= 20 => {
                 Some((total.saturating_sub(p.files_done) as f32 / r).ceil() as u64)
@@ -1045,6 +1073,92 @@ fn clamd_limits() -> ClamdLimits {
     std::fs::read_to_string(conf)
         .map(|t| parse_limits(&t))
         .unwrap_or_default()
+}
+
+/// What the fast scanner takes when nobody set it otherwise (`MaxFileSize`),
+/// in bytes. A file over this is a large one: checked by itself, in turns.
+pub const LARGE: u64 = 100 * 1024 * 1024;
+
+/// ClamAV cannot scan a file of 2 GB or more, whatever its settings say.
+const CEILING: u64 = 2000 * 1024 * 1024;
+
+/// What a large file's contents may come to, unpacked and all.
+const LARGE_UNPACKED: &str = "4000M";
+
+/// How many files are unpacked from a large one.
+const LARGE_FILES: u32 = 1_000_000;
+
+/// What clamscan adds, with exit code 2, about a file that is over the size
+/// limit itself: one that grew after it was listed.
+const GREW: &[u8] = b": Virus(es) detected ERROR";
+
+/// How long one large file may take, in milliseconds.
+const LARGE_MILLIS: u32 = 10 * 60 * 1000;
+
+/// The scanner's answer for a file it did not look at whole: too large, or
+/// too much once unpacked. Not a threat, and not clean.
+fn over_a_limit(signature: &str) -> bool {
+    signature.starts_with("Heuristics.Limits.Exceeded")
+}
+
+/// The scanner for files over the fast scanner's own limit: the stand-alone
+/// one, which takes its limits from here and needs no change to the
+/// system's settings. It says so when it did not look at a file whole.
+fn large_file_command(largest: u64, unpack_in: &Path) -> Command {
+    let mut c = Command::new("clamscan");
+    c.args(["--no-summary", "--alert-exceeds-max=yes"]);
+    c.arg(format!("--max-filesize={largest}"));
+    c.arg(format!("--max-scansize={LARGE_UNPACKED}"));
+    c.arg(format!("--max-files={LARGE_FILES}"));
+    c.arg(format!("--max-scantime={LARGE_MILLIS}"));
+    c.arg(format!("--tempdir={}", unpack_in.display()));
+    c
+}
+
+/// Where large files are unpacked while they are scanned: on disk, for
+/// `/tmp` is often memory. Deleted when the scan is over, also one that was
+/// stopped, which leaves the scanner no time to clean up.
+struct Unpack(PathBuf);
+
+impl Unpack {
+    const NAME: &str = "large-files.";
+
+    /// The one folder all of it is in, which no scan enters.
+    fn home() -> PathBuf {
+        state_dir().join("unpack")
+    }
+
+    fn new(within: &Path) -> std::io::Result<Unpack> {
+        use std::os::unix::fs::DirBuilderExt;
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::fs::create_dir_all(within)?;
+        // What a Foil that was ended halfway left behind.
+        for e in std::fs::read_dir(within)?.flatten() {
+            let name = e.file_name();
+            let whose = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(Self::NAME))
+                .and_then(|n| n.split('.').next())
+                .and_then(|n| n.parse::<u32>().ok());
+            if whose.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        let dir = within.join(format!(
+            "{}{}.{}",
+            Self::NAME,
+            std::process::id(),
+            MADE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Unpack(dir))
+    }
+}
+
+impl Drop for Unpack {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// At least this many files per clamdscan process.
@@ -1284,9 +1398,19 @@ fn per_file_command(engine: Engine) -> Command {
 
 // ---------------------------------------------------------------- the scan
 
+/// How much a scan looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+    /// Every file again, also those found clean before and unchanged since.
+    pub full: bool,
+    /// Files up to this many bytes. Those over the fast scanner's own limit
+    /// go to the stand-alone scanner, after the others.
+    pub largest: u64,
+}
+
 /// Run a scan, reporting progress and stopping early when `stop` is set.
 /// Counts the files per target first (kept in the report), then scans
-/// what changed since the last clean result (everything when `full`). A
+/// what changed since the last clean result (everything when `reach.full`). A
 /// stopped scan ends with the error "Stopped after N of M files." and keeps
 /// what it found. Targets that no longer exist are left out and named in
 /// `warnings.missing`; without any target left the scan fails without
@@ -1294,7 +1418,7 @@ fn per_file_command(engine: Engine) -> Command {
 /// (`History::record_report`). Call from a worker thread.
 pub fn run_with(
     targets: &[PathBuf],
-    full: bool,
+    reach: Reach,
     progress: &dyn Fn(Progress),
     stop: &AtomicBool,
 ) -> ScanReport {
@@ -1302,7 +1426,7 @@ pub fn run_with(
         targets,
         &Quarantine::default(),
         detect_engine,
-        full,
+        reach,
         &crate::scan_cache::path(),
         progress,
         stop,
@@ -1313,7 +1437,7 @@ fn run_in(
     targets: &[PathBuf],
     quarantine: &Quarantine,
     detect: impl FnOnce() -> Option<Engine>,
-    full: bool,
+    reach: Reach,
     cache_path: &Path,
     progress: &dyn Fn(Progress),
     stop: &AtomicBool,
@@ -1396,7 +1520,9 @@ fn run_in(
         }
     };
     tick(crate::folders::MAX_FILES, &present[0]);
-    let skip = quarantine.skip_paths();
+    let mut skip = quarantine.skip_paths();
+    skip.push(Unpack::home());
+    skip.extend(Unpack::home().canonicalize());
     let mut budget = crate::folders::MAX_FILES;
     let mut listing = Listing::default();
     let folders: Vec<_> = present
@@ -1414,14 +1540,23 @@ fn run_in(
     }
 
     // What needs the scanner: not unchanged files, not oversized ones.
+    // Large ones wait for a scanner of their own, when it can be told by
+    // name what to scan.
     let limits = match engine {
         Engine::Daemon => clamd_limits(),
         Engine::Standalone => ClamdLimits::default(),
     };
+    let own_limit = |l: ClamdLimits| l.max_file_size.unwrap_or(CEILING).min(CEILING);
+    let largest = if complete && which("clamscan").is_some() {
+        reach.largest.min(CEILING)
+    } else {
+        0
+    };
+    let mut large: Vec<(u64, PathBuf)> = Vec::new();
     let version = complete
         .then(|| crate::scan_cache::signature_version(engine))
         .flatten();
-    let cache = match (&version, full) {
+    let cache = match (&version, reach.full) {
         (Some(v), false) => crate::scan_cache::ScanCache::load(cache_path, v),
         _ => Default::default(),
     };
@@ -1457,21 +1592,26 @@ fn run_in(
     for (p, s) in listing.files {
         let bytes = p.as_os_str().as_bytes();
         use crate::scan_cache::Known;
-        let known = cache.for_scan(&p, &s, began);
+        let known = cache.for_scan(&p, &s, began, largest);
         if known == Known::Current {
             meter.done(bytes, s.size, Done::Unchanged);
             clean.push((bytes.to_vec(), s));
         } else if let Known::Older(mark) = known {
             meter.done(bytes, s.size, Done::Unchanged);
             waiting.push((bytes.to_vec(), s, mark));
-        } else if limits.max_file_size.is_some_and(|m| s.size > m) {
+        } else if let Known::CutShort(mark) = known {
+            too_large(&mut warnings, &mut meter, &p, s.size);
+            waiting.push((bytes.to_vec(), s, mark));
+        } else if s.size > own_limit(limits).max(largest) {
             too_large(&mut warnings, &mut meter, &p, s.size);
         } else {
             let real = real_path(&places, &p);
             let new = pending
                 .insert(real.as_os_str().as_bytes().to_vec(), (s, false))
                 .is_none();
-            if new {
+            if new && s.size > own_limit(limits) {
+                large.push((s.size, real));
+            } else if new {
                 to_scan.push(real);
             } else {
                 // Inside two of the folders: scanned once, counted in both.
@@ -1495,7 +1635,18 @@ fn run_in(
     }
     progress(meter.snapshot(started.elapsed().as_secs_f64()));
 
-    let (mut tally, code, stopped) = loop {
+    let mut tally = Tally::default();
+    let mut codes: Vec<Option<i32>> = Vec::new();
+    // Set while the large files are scanned, after all the others.
+    let mut unpack: Option<Unpack> = None;
+    // The scanner did not look at some file whole.
+    let mut cut_short = false;
+    let mut large_since = None;
+    let (code, stopped) = loop {
+        let scanner = || match &unpack {
+            Some(u) => large_file_command(largest, &u.0),
+            None => per_file_command(engine),
+        };
         // Told by name, the scanner reports per file and leaves out what
         // needs no scan; when the walk was capped it walks the folders
         // itself.
@@ -1510,16 +1661,23 @@ fn run_in(
             by_argument
                 .sort_unstable_by(|a, b| b.as_os_str().as_bytes().cmp(a.as_os_str().as_bytes()));
             let parts = match engine {
-                Engine::Daemon => {
+                Engine::Daemon if unpack.is_none() => {
                     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
                     split_chunks(&listed, workers(cpus, limits.max_threads, listed.len()))
                 }
-                Engine::Standalone => vec![&listed[..]],
+                _ => vec![&listed[..]],
             };
             let mut cmds = Vec::new();
             for part in parts.into_iter().filter(|p| !p.is_empty()) {
                 let list = match write_file_list(part) {
                     Ok(l) => l,
+                    // What was found among the others is not lost with it.
+                    Err(e) if unpack.is_some() => {
+                        tally
+                            .errors
+                            .push(format!("Could not write the list of large files: {e}"));
+                        continue;
+                    }
                     Err(e) => {
                         return failed(
                             engine.label(),
@@ -1529,7 +1687,7 @@ fn run_in(
                         );
                     }
                 };
-                let mut c = per_file_command(engine);
+                let mut c = scanner();
                 c.arg(format!("--file-list={}", list.display()));
                 lists.0.push(list);
                 cmds.push(c);
@@ -1539,12 +1697,13 @@ fn run_in(
             let real: Vec<PathBuf> = places.iter().map(|p| p.real.clone()).collect();
             command_for(engine, &real, &skip).into_iter().collect()
         };
-        let mut tally = Tally::default();
+        let in_large = unpack.is_some();
         let mut take = |tally: &mut Tally, l: &Line| {
             let (path, how) = match l {
                 Line::Ok(p) => (*p, Done::Clean),
                 Line::Found(p, _) => (*p, Done::Found),
                 Line::Unreadable(p) => (*p, Done::Unreadable),
+                Line::Error(e) if in_large && e.as_bytes().ends_with(GREW) => return,
                 _ => {
                     tally.take(l);
                     return;
@@ -1557,6 +1716,21 @@ fn run_in(
                 return;
             }
             let shown = shown_path(&places, Path::new(std::ffi::OsStr::from_bytes(path)));
+            if let Line::Found(_, sig) = l
+                && over_a_limit(sig)
+            {
+                cut_short = true;
+                let size = entry.map_or(0, |(stamp, answered)| {
+                    *answered = true;
+                    if in_large && let Some(v) = &version {
+                        let mark = crate::scan_cache::Mark::cut_short(today, largest, v);
+                        waiting.push((shown.as_os_str().as_bytes().to_vec(), *stamp, mark));
+                    }
+                    stamp.size
+                });
+                too_large(&mut warnings, &mut meter, &shown, size);
+                return;
+            }
             let shown = shown.as_os_str().as_bytes();
             if tally.take(&match l {
                 Line::Ok(_) => Line::Ok(shown),
@@ -1591,11 +1765,11 @@ fn run_in(
         drop(lists);
         // The files a list cannot name, one command after the other.
         for part in argument_parts(&by_argument) {
-            let Ok(Some(codes)) = &mut result else { break };
+            let Ok(Some(given)) = &mut result else { break };
             if tally.daemon_unreachable() {
                 break;
             }
-            let mut c = per_file_command(engine);
+            let mut c = scanner();
             c.arg("--").args(part);
             let mut out = Vec::new();
             match stream_all(vec![c], stop, |from, line| match from {
@@ -1610,7 +1784,7 @@ fn run_in(
                     }
                 }
             }) {
-                Ok(Some(more)) => codes.extend(more),
+                Ok(Some(more)) => given.extend(more),
                 other => result = other,
             }
             if matches!(result, Ok(Some(_))) && !tally.daemon_unreachable() {
@@ -1620,27 +1794,33 @@ fn run_in(
             }
         }
         match result {
-            Ok(None) => break (tally, None, true),
+            Ok(None) => break (None, true),
             Ok(Some(_))
                 if engine == Engine::Daemon
+                    && unpack.is_none()
                     && tally.daemon_unreachable()
                     && which("clamscan").is_some() =>
             {
                 // The socket is there but clamd does not answer (stopped,
                 // or still loading its signatures): scan without it.
                 engine = Engine::Standalone;
+                tally = Tally::default();
                 meter.set_engine(engine);
                 // Shown in the window: plain words.
                 meter.p.current =
                     "Starting the slower scanner: the fast one does not answer".into();
                 // Its size limit may be lower than clamd's was.
-                let max = ClamdLimits::default().max_file_size;
+                let max = own_limit(ClamdLimits::default());
                 to_scan.retain(|p| {
                     let Some((s, answered)) = pending.get_mut(p.as_os_str().as_bytes()) else {
                         return true;
                     };
-                    if max.is_none_or(|m| s.size <= m) {
+                    if s.size <= max {
                         return true;
+                    }
+                    if s.size <= largest {
+                        large.push((s.size, p.clone()));
+                        return false;
                     }
                     *answered = true;
                     too_large(&mut warnings, &mut meter, &shown_path(&places, p), s.size);
@@ -1648,7 +1828,38 @@ fn run_in(
                 });
                 progress(meter.snapshot(started.elapsed().as_secs_f64()));
             }
-            Ok(Some(codes)) => break (tally, merge_codes(&codes), false),
+            Ok(Some(given)) if unpack.is_some() => {
+                // One that was ended (it needs a lot of memory) did not
+                // answer for every file, which is said below.
+                codes.extend(given.into_iter().filter(Option::is_some));
+                break (merge_codes(&codes), false);
+            }
+            Ok(Some(given)) => {
+                codes.extend(given);
+                if large.is_empty() {
+                    break (merge_codes(&codes), false);
+                }
+                match Unpack::new(&Unpack::home()) {
+                    Ok(u) => unpack = Some(u),
+                    Err(e) => {
+                        tally.errors.push(format!(
+                            "Could not make a folder to unpack large files in: {e}"
+                        ));
+                        break (merge_codes(&codes), false);
+                    }
+                }
+                // The small ones first, so it is seen to move.
+                large.sort_unstable();
+                to_scan = large.iter().map(|(_, p)| p.clone()).collect();
+                meter.large_files(to_scan.len() as u64);
+                large_since = Some(std::time::Instant::now());
+                progress(meter.snapshot(started.elapsed().as_secs_f64()));
+            }
+            // What was found among the others is not lost with it.
+            Err(e) if unpack.is_some() => {
+                tally.errors.push(format!("clamscan: {e}"));
+                break (merge_codes(&codes), false);
+            }
             Err(e) => {
                 return failed(
                     engine.label(),
@@ -1659,6 +1870,33 @@ fn run_in(
             }
         }
     };
+    drop(unpack);
+    warnings.large_ms = large_since.map_or(0, |t| t.elapsed().as_millis() as u64);
+    // A file it did not look at whole is no threat, though the scanner's
+    // exit code says so.
+    let code = match code {
+        Some(1 | 2)
+            if cut_short
+                && tally.findings.is_empty()
+                && tally.errors.is_empty()
+                && tally.unreadable_count == 0 =>
+        {
+            Some(0)
+        }
+        Some(1) if cut_short && tally.findings.is_empty() => Some(0),
+        c => c,
+    };
+    // A large file without an answer: the scanner could not cope with it.
+    if !stopped {
+        for (size, p) in &large {
+            if let Some((_, answered)) = pending.get_mut(p.as_os_str().as_bytes())
+                && !*answered
+            {
+                *answered = true;
+                too_large(&mut warnings, &mut meter, &shown_path(&places, p), *size);
+            }
+        }
+    }
     // What explains an exit with an error: files the scanner named.
     let named_unreadable = tally.unreadable_count;
     if !stopped {
@@ -2233,6 +2471,12 @@ pub fn restore_quarantined_in(
 
 #[cfg(test)]
 mod tests {
+    /// Unchanged files are skipped, and large ones scanned.
+    const QUICK: Reach = Reach {
+        full: false,
+        largest: CEILING,
+    };
+
     use super::*;
 
     #[test]
@@ -2558,7 +2802,7 @@ mod tests {
         let never = || -> Option<Engine> { panic!("no scanner may run") };
         let cache = tmp.path().join("scan-cache");
         let stop = AtomicBool::new(false);
-        let r = run_in(&[], &q, never, false, &cache, &|_| {}, &stop);
+        let r = run_in(&[], &q, never, QUICK, &cache, &|_| {}, &stop);
         assert_eq!(r.outcome, Outcome::Failed);
         assert_eq!(r.errors, ["There are no folders to scan."]);
         assert!(r.paths.is_empty());
@@ -2568,7 +2812,7 @@ mod tests {
             std::slice::from_ref(&gone),
             &q,
             never,
-            false,
+            QUICK,
             &cache,
             &|_| {},
             &stop,
@@ -2581,7 +2825,7 @@ mod tests {
             &[tmp.path().to_path_buf(), gone],
             &q,
             || None,
-            false,
+            QUICK,
             &cache,
             &|_| {},
             &stop,
@@ -2801,7 +3045,7 @@ mod tests {
             &[tmp.path().to_path_buf()],
             &q,
             || Some(Engine::Daemon),
-            false,
+            QUICK,
             &tmp.path().join("cache"),
             &|_| {},
             &AtomicBool::new(true),
@@ -3027,7 +3271,7 @@ mod tests {
             targets,
             &Quarantine::at(cache.with_file_name("q")),
             detect_engine,
-            false,
+            QUICK,
             cache,
             &|_| {},
             &AtomicBool::new(false),
@@ -3143,7 +3387,10 @@ mod tests {
                 std::slice::from_ref(&dir),
                 &q,
                 detect_engine,
-                full,
+                Reach {
+                    full,
+                    largest: CEILING,
+                },
                 &cache,
                 progress,
                 stop,
@@ -3188,6 +3435,138 @@ mod tests {
             "{:?}",
             stopped.errors
         );
+    }
+
+    /// A tar with a small file in it and then `pad` empty bytes in another,
+    /// which take no room on disk.
+    fn tar(at: &Path, name: &str, content: &str, pad: u64) {
+        let header = |name: &str, size: u64| {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[100..107].copy_from_slice(b"0000644");
+            h[108..115].copy_from_slice(b"0000000");
+            h[116..123].copy_from_slice(b"0000000");
+            h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+            h[136..147].copy_from_slice(b"00000000000");
+            h[148..156].copy_from_slice(b"        ");
+            h[156] = b'0';
+            h[257..265].copy_from_slice(b"ustar\x0000");
+            let sum: u32 = h.iter().map(|b| *b as u32).sum();
+            h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            h
+        };
+        let mut out = header(name, content.len() as u64).to_vec();
+        out.extend_from_slice(content.as_bytes());
+        out.resize(out.len().next_multiple_of(512), 0);
+        out.extend_from_slice(&header("pad", pad));
+        let size = (out.len() as u64 + pad).next_multiple_of(512) + 1024;
+        std::fs::write(at, &out).unwrap();
+        let f = std::fs::File::options().write(true).open(at).unwrap();
+        f.set_len(size).unwrap();
+    }
+
+    /// With a running clamd, as above: a file made too large for the fast
+    /// scanner is scanned all the same, and one over the limit is said.
+    #[test]
+    fn with_clamd_a_threat_cannot_hide_in_a_large_file() {
+        if detect_engine() != Some(Engine::Daemon)
+            || crate::scan_cache::signature_version(Engine::Daemon).is_none()
+        {
+            eprintln!("no clamd running; skipped");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().canonicalize().unwrap();
+        let cache = t.join("scan-cache");
+        let dir = t.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("small.txt"), "nothing to see").unwrap();
+        // One in a list, and one whose name does not fit in it.
+        let (bad, fine) = (dir.join("bad.tar"), dir.join("fi\nne.tar"));
+        tar(&bad, "eicar.com", EICAR, LARGE + 1);
+        tar(&fine, "a.txt", "nothing to see", LARGE + 1);
+        let scan = |largest| {
+            run_in(
+                std::slice::from_ref(&dir),
+                &Quarantine::at(t.join("q")),
+                detect_engine,
+                Reach {
+                    full: false,
+                    largest,
+                },
+                &cache,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+        };
+        let r = scan(LARGE);
+        assert_eq!(r.outcome, Outcome::Incomplete, "{r:?}");
+        assert_eq!(r.warnings.too_large, 2);
+        let r = scan(CEILING);
+        assert_eq!(r.outcome, Outcome::Infected, "{r:?}");
+        assert_eq!(r.findings.len(), 1, "{r:?}");
+        assert_eq!(r.findings[0].fs_path(), bad);
+        assert_eq!(r.warnings.left_out(), 0, "{r:?}");
+        // The clean one is known now; without the other all is well.
+        std::fs::remove_file(&bad).unwrap();
+        let r = scan(CEILING);
+        assert_eq!(r.outcome, Outcome::Clean, "{r:?}");
+        assert_eq!(r.warnings.unchanged, 2);
+        // Not one unpacked file is left behind.
+        let left = std::fs::read_dir(Unpack::home()).map_or(0, |d| {
+            let mine = format!("{}{}.", Unpack::NAME, std::process::id());
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&mine))
+                .count()
+        });
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_file_not_looked_at_whole_is_told_from_a_threat() {
+        assert!(over_a_limit("Heuristics.Limits.Exceeded.MaxScanSize"));
+        assert!(over_a_limit("Heuristics.Limits.Exceeded.MaxScanTime"));
+        assert!(!over_a_limit("Heuristics.Phishing.Email"));
+        assert!(!over_a_limit("Eicar-Test-Signature"));
+        let c = large_file_command(500, Path::new("/x"));
+        let args: Vec<_> = c.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.contains(&"--alert-exceeds-max=yes"), "{args:?}");
+        assert!(args.contains(&"--max-filesize=500"), "{args:?}");
+        assert!(args.contains(&"--max-files=1000000"), "{args:?}");
+        let grew = b"/d/a.iso: Virus(es) detected ERROR";
+        assert!(matches!(classify(grew), Line::Error(e) if e.as_bytes().ends_with(GREW)));
+    }
+
+    #[test]
+    fn what_large_files_were_unpacked_to_is_deleted_also_after_a_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No process has this number: Linux stops at 4,194,304.
+        let old = tmp.path().join("large-files.4999999.0");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("x"), "x").unwrap();
+        std::fs::create_dir(tmp.path().join("large-files.other")).unwrap();
+        let u = Unpack::new(tmp.path()).unwrap();
+        assert!(!old.exists());
+        assert!(tmp.path().join("large-files.other").exists());
+        let dir = u.0.clone();
+        std::fs::write(dir.join("part"), "x").unwrap();
+        drop(u);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn while_large_files_are_scanned_no_time_is_guessed() {
+        let mut m = Meter::new(&[("/d".into(), 100)], 100, Engine::Daemon);
+        m.snapshot(0.0);
+        for i in 0..60 {
+            m.done(format!("/d/{i}").as_bytes(), 1, Done::Clean);
+        }
+        assert!(m.snapshot(2.0).eta_secs.is_some());
+        m.large_files(40);
+        let p = m.snapshot(3.0);
+        assert_eq!((p.eta_secs, p.files_per_sec), (None, None));
+        assert_eq!(p.current, "Checking 40 large files");
+        assert!(p.file.is_none() && p.folder.is_none());
     }
 
     use std::sync::Mutex;

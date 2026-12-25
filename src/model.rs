@@ -361,9 +361,9 @@ pub struct ChosenScan {
     pub text: String,
     /// The threats it found.
     pub found: usize,
-    /// Whether it looked at anything at all: not when every file was too
-    /// large or unreadable.
-    pub looked: bool,
+    /// Whether it looked at every file: not when some were too large or
+    /// unreadable.
+    pub whole: bool,
     /// What it left out (`Warnings::short`).
     pub beside: Vec<(String, String)>,
 }

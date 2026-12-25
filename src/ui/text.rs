@@ -150,6 +150,12 @@ pub fn files_summary(m: &Model) -> String {
             plural(threats, "threat", "threats"),
             files(total)
         ),
+        // Nor that those the scan left out are.
+        _ if m.scan_warnings.left_out() > 0 => format!(
+            "{} · {} not scanned",
+            files(total),
+            thousands(m.scan_warnings.left_out())
+        ),
         _ => format!("{} · clean", files(total)),
     };
     if counting(m) && !matches!(m.scan, ScanState::Running { .. }) {
@@ -309,9 +315,14 @@ pub fn quote(s: &str) -> String {
 }
 
 /// A few words for the end of a scan: what it found, in how many files.
-/// What it left out stands beside it (`Warnings::short`).
+/// What it left out is not among them, and stands beside it
+/// (`Warnings::short`).
 pub fn scan_summary(m: &Model) -> String {
-    let files = files(total_files(m));
+    let looked_at = m.scan_warnings.looked_at(total_files(m));
+    if looked_at == 0 && m.scan_warnings.left_out() > 0 {
+        return "No file could be scanned".into();
+    }
+    let files = files(looked_at);
     match super::strata::open_threats(m).len() {
         0 => format!("Nothing found in {files}"),
         n => format!("{} found in {files}", plural(n, "threat", "threats")),
@@ -329,7 +340,10 @@ pub fn scan_more(m: &Model) -> super::inspector::More {
         .filter(|s| ended.is_some_and(|e| s.ago_secs.abs_diff(e) <= 2))
         .map(|s| super::Target::Scan(super::timeline::scan_time(m.now, s)));
     super::inspector::More {
-        good: super::strata::open_threats(m).is_empty() && total_files(m) > 0,
+        // No check in front of a scan that did not look at every file.
+        good: super::strata::open_threats(m).is_empty()
+            && total_files(m) > 0
+            && m.scan_warnings.left_out() == 0,
         beside: m.scan_warnings.short(),
         page,
     }
@@ -528,7 +542,10 @@ mod tests {
             unreadable_count: 1,
             ..Default::default()
         };
-        assert_eq!(scan_summary(&m), "Nothing found in 11,641 files");
+        // Only what was looked at counts as fine, and there is no check.
+        assert_eq!(scan_summary(&m), "Nothing found in 11,602 files");
+        assert!(!scan_more(&m).good);
+        assert_eq!(files_lines(&m), ["11,641 files", "39 not scanned"]);
         let short = m.scan_warnings.short();
         let words: Vec<&str> = short.iter().map(|(w, _)| w.as_str()).collect();
         assert_eq!(words, ["8,210 unchanged", "38 too large", "1 unreadable"]);
@@ -536,6 +553,15 @@ mod tests {
         assert!(short[0].1.contains("so not scanned again"));
         assert!(short[2].1.contains("/usr/bin/cupsd"));
         assert!(crate::scan::Warnings::default().short().is_empty());
+        m.scan_warnings.too_large = 11_640;
+        assert_eq!(scan_summary(&m), "No file could be scanned");
+        // Unchanged files are no reason to doubt it.
+        m.scan_warnings = crate::scan::Warnings {
+            unchanged: 8_210,
+            ..Default::default()
+        };
+        assert_eq!(scan_summary(&m), "Nothing found in 11,641 files");
+        assert!(scan_more(&m).good);
     }
 
     #[test]

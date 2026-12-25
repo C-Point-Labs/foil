@@ -113,6 +113,10 @@ pub fn model(variant: &str) -> Model {
             m.scan_warnings = crate::scan::Warnings {
                 unchanged: 8_210,
                 too_large: 2,
+                oversized: vec![
+                    "/home/demo/Downloads/holiday-2025.tar.gz".into(),
+                    "/home/demo/Documents/archive/old-laptop.img".into(),
+                ],
                 special: 3,
                 unreadable: vec![
                     "/home/demo/Downloads/ubuntu-26.04-desktop-amd64.iso.part".into(),

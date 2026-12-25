@@ -472,6 +472,9 @@ pub struct Planner {
     /// Each path that changed, with when it last did (milliseconds).
     pending: BTreeMap<PathBuf, u64>,
     not_before: u64,
+    /// The same for large files, which take long enough to hold up all the
+    /// others: only these wait for how long the last ones took.
+    large_not_before: u64,
 }
 
 impl Planner {
@@ -539,6 +542,7 @@ impl Planner {
             .pending
             .iter()
             .filter(|(_, t)| now >= **t + QUIET_MS)
+            .filter(|(p, _)| now >= self.large_not_before || !is_large(p))
             .map(|(p, _)| p.clone())
             .collect();
         for p in &settled {
@@ -560,10 +564,17 @@ impl Planner {
         out
     }
 
-    /// A check that took `took_ms` ended at `now`.
-    pub fn finished(&mut self, now: u64, took_ms: u64) {
-        self.not_before = now + (took_ms.saturating_mul(COOL_FACTOR)).min(MAX_COOL_MS);
+    /// A check that took `took_ms`, of which `large_ms` for large files,
+    /// ended at `now`.
+    pub fn finished(&mut self, now: u64, took_ms: u64, large_ms: u64) {
+        let pause = |ms: u64| ms.saturating_mul(COOL_FACTOR).min(MAX_COOL_MS);
+        self.not_before = now + pause(took_ms.saturating_sub(large_ms));
+        self.large_not_before = self.large_not_before.max(now + pause(large_ms));
     }
+}
+
+fn is_large(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > scan::LARGE)
 }
 
 /// The folder (or file) directly inside a root that holds `path`.
@@ -1740,9 +1751,11 @@ impl Watcher {
     }
 
     fn finished(&self, job: &Job, done: headless::Done, before: BTreeSet<String>) {
-        self.planner
-            .borrow_mut()
-            .finished(now_ms(), done.report.duration_ms);
+        self.planner.borrow_mut().finished(
+            now_ms(),
+            done.report.duration_ms,
+            done.report.warnings.large_ms,
+        );
         if headless::nothing_left(&done.report) && !matches!(job, Job::Daily) {
             return;
         }
@@ -2088,19 +2101,36 @@ mod tests {
         let roots = [p("/d")];
         let mut plan = Planner::default();
         // A check that took 30 s: the next starts no sooner than 2 min on.
-        plan.finished(100_000, 30_000);
+        plan.finished(100_000, 30_000, 0);
         plan.touch(p("/d/a"), 100_000);
         assert_eq!(plan.due(200_000, &roots), Vec::<PathBuf>::new());
         assert!(!plan.is_empty(), "it waits; it is not dropped");
         assert_eq!(plan.due(220_000, &roots), vec![p("/d/a")]);
         // A quick check costs no wait worth the name.
-        plan.finished(300_000, 40);
+        plan.finished(300_000, 40, 0);
         plan.touch(p("/d/b"), 300_000);
         assert_eq!(plan.due(300_000 + QUIET_MS, &roots), vec![p("/d/b")]);
         // However long a check took, the pause ends within ten minutes.
-        plan.finished(0, 3_600_000);
+        plan.finished(0, 3_600_000, 0);
         plan.touch(p("/d/c"), 0);
         assert_eq!(plan.due(MAX_COOL_MS, &roots), vec![p("/d/c")]);
+    }
+
+    #[test]
+    fn a_large_file_holds_up_only_large_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let (big, small) = (tmp.path().join("big.iso"), tmp.path().join("setup.exe"));
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(scan::LARGE + 1).unwrap();
+        std::fs::write(&small, "x").unwrap();
+        let mut plan = Planner::default();
+        plan.finished(100_000, 90_100, 90_000);
+        plan.touch(big.clone(), 100_000);
+        plan.touch(small.clone(), 100_000);
+        assert_eq!(plan.due(102_000, &roots), vec![small]);
+        assert!(!plan.is_empty(), "the large one waits");
+        assert_eq!(plan.due(460_000, &roots), vec![big]);
     }
 
     #[test]

@@ -498,7 +498,10 @@ impl Live {
         let last = Mutex::new(Instant::now() - Duration::from_secs(1));
         let report = scan::run_with(
             &targets,
-            full,
+            scan::Reach {
+                full,
+                largest: crate::settings::current().largest_bytes(),
+            },
             &|p| {
                 lock(&self.shared).scan = Some(p);
                 let mut l = lock(&last);
@@ -518,7 +521,7 @@ impl Live {
             lock(&self.shared).said = Some(crate::model::ChosenScan {
                 text: entry.sentence(&home_dir()),
                 found: entry.threat_count,
-                looked: report.warnings.left_out() < entry.files.max(1),
+                whole: report.warnings.left_out() == 0,
                 beside: report.warnings.short(),
             });
         }

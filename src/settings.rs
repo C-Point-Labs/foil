@@ -16,6 +16,10 @@ use std::sync::{OnceLock, RwLock};
 
 /// How long the network part of the model is reused, in seconds.
 pub const REFRESH_CHOICES: [u64; 4] = [2, 5, 10, 30];
+/// The largest file a scan looks at, in MB as ClamAV counts them (1024
+/// times 1024 bytes). The first is what the fast scanner takes by itself;
+/// ClamAV cannot scan more than the last.
+pub const LARGEST_CHOICES: [u64; 4] = [100, 500, 1000, 2000];
 pub const OPACITY_MIN: u8 = 25;
 pub const OPACITY_MAX: u8 = 100;
 
@@ -155,6 +159,8 @@ pub struct Settings {
     /// Move a file the background watch flags to quarantine at once,
     /// instead of leaving that choice to the user. It can be put back.
     pub quarantine_new: bool,
+    /// The largest file a scan looks at, in MB: one of `LARGEST_CHOICES`.
+    pub largest_file_mb: u64,
     /// Tell the desktop when the background watch sees a program connected
     /// to the internet that Foil had no note of (`outbound`). The record of
     /// what Foil did says it either way.
@@ -182,6 +188,7 @@ impl Default for Settings {
             notifications: true,
             watch: true,
             quarantine_new: false,
+            largest_file_mb: 2000,
             first_connections: true,
             vivid: false,
             unknown: serde_json::Map::new(),
@@ -206,11 +213,17 @@ pub enum Setting {
     /// Also starts or stops the background watch (`live`).
     Watch(bool),
     QuarantineNew(bool),
+    LargestFile(u64),
     FirstConnections(bool),
     Vivid(bool),
 }
 
 impl Settings {
+    /// `largest_file_mb` in bytes.
+    pub fn largest_bytes(&self) -> u64 {
+        self.largest_file_mb * 1024 * 1024
+    }
+
     /// Apply one setting. Values outside the allowed choices are refused
     /// with a sentence.
     pub fn set(&mut self, s: Setting) -> Result<(), String> {
@@ -251,6 +264,12 @@ impl Settings {
             Setting::Notifications(b) => self.notifications = b,
             Setting::Watch(b) => self.watch = b,
             Setting::QuarantineNew(b) => self.quarantine_new = b,
+            Setting::LargestFile(mb) => {
+                if !LARGEST_CHOICES.contains(&mb) {
+                    return Err("Scan files up to 100 MB, 500 MB, 1 GB or 2 GB.".into());
+                }
+                self.largest_file_mb = mb;
+            }
             Setting::FirstConnections(b) => self.first_connections = b,
             Setting::Vivid(b) => self.vivid = b,
         }
@@ -266,6 +285,12 @@ impl Settings {
                 .iter()
                 .min_by_key(|c| c.abs_diff(self.refresh_secs))
                 .unwrap_or(&2);
+        }
+        if !LARGEST_CHOICES.contains(&self.largest_file_mb) {
+            self.largest_file_mb = *LARGEST_CHOICES
+                .iter()
+                .min_by_key(|c| c.abs_diff(self.largest_file_mb))
+                .unwrap_or(&2000);
         }
         // A hand-edited endpoint that breaks the rules is not used.
         if !self.endpoint_url.is_empty() && crate::ai::chat_url(&self.endpoint_url).is_err() {
@@ -584,6 +609,24 @@ mod tests {
                 "watch: false".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn large_files_are_scanned_up_to_the_size_chosen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        // A file from before the choice existed: all ClamAV can take.
+        std::fs::write(&p, r#"{"refresh_secs": 5}"#).unwrap();
+        assert_eq!(Settings::load(&p).0.largest_bytes(), 2000 * 1024 * 1024);
+        let mut s = Settings::default();
+        assert!(s.set(Setting::LargestFile(4000)).is_err());
+        s.set(Setting::LargestFile(100)).unwrap();
+        // The smallest choice is the fast scanner's own limit.
+        assert_eq!(s.largest_bytes(), crate::scan::LARGE);
+        s.save(&p).unwrap();
+        assert_eq!(Settings::load(&p).0.largest_file_mb, 100);
+        std::fs::write(&p, r#"{"largest_file_mb": 90000}"#).unwrap();
+        assert_eq!(Settings::load(&p).0.largest_file_mb, 2000);
     }
 
     #[test]

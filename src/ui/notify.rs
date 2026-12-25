@@ -81,13 +81,19 @@ fn where_(folders: &[&str]) -> String {
 pub fn scan_finished(m: &Model) -> Note {
     let found = threats(m);
     if found.is_empty() {
+        let w = &m.scan_warnings;
+        let checked = w.looked_at(super::text::total_files(m));
         return Note {
             id: ID,
             title: "Scan finished: nothing found".into(),
-            body: format!(
-                "{} checked.",
-                plural(super::text::total_files(m) as usize, "file", "files")
-            ),
+            body: match w.left_out() {
+                0 => format!("{} checked.", plural(checked as usize, "file", "files")),
+                n => format!(
+                    "{} checked, {} not scanned.",
+                    plural(checked as usize, "file", "files"),
+                    crate::scan::thousands(n)
+                ),
+            },
             target: None,
             urgent: false,
         };
@@ -253,6 +259,14 @@ mod tests {
         assert_eq!(n.title, "Scan finished: nothing found");
         assert!(n.body.ends_with("files checked."), "{}", n.body);
         assert_eq!((n.target, n.urgent), (None, false));
+    }
+
+    #[test]
+    fn a_scan_that_left_files_out_says_so() {
+        let mut m = crate::model::demo();
+        m.scan_warnings.too_large = 41;
+        let n = scan_finished(&m);
+        assert_eq!(n.body, "11600 files checked, 41 not scanned.");
     }
 
     #[test]

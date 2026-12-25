@@ -1660,7 +1660,7 @@ impl App {
         } else if let Some(e) = self.scan_error.borrow().clone() {
             format!("The scan did not finish: {e}")
         } else if let Some(c) = &chosen {
-            more.good = c.found == 0 && c.looked;
+            more.good = c.found == 0 && c.whole;
             more.beside = c.beside.clone();
             c.text.clone()
         } else {

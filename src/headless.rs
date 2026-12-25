@@ -171,7 +171,16 @@ pub fn nothing_left(r: &ScanReport) -> bool {
 
 /// Run a scan to its end and leave its traces. Call from a worker thread.
 pub fn scan(req: Request, progress: &dyn Fn(Progress), stop: &AtomicBool) -> Done {
-    let report = scan::run_with(&req.targets, req.full, progress, stop);
+    let reach = scan::Reach {
+        full: req.full,
+        // A game is mostly large files of pictures and sound, tens of
+        // gigabytes of them: those stay with the fast scanner's own limit.
+        largest: match req.why {
+            Why::Game => 0,
+            _ => crate::settings::current().largest_bytes(),
+        },
+    };
+    let report = scan::run_with(&req.targets, reach, progress, stop);
     let stopped = stop.load(Ordering::Relaxed);
     let mut entry = activity::Scan::of(&report, req.why, req.scope, stopped);
     if let Some(name) = req.name {

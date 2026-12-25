@@ -2,6 +2,13 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.6.0
+
+- Files over 100 MB are scanned too, up to 2 GB. They were skipped, so a virus only had to be made large enough to be left out. They are checked one at a time after the other files: the first scan takes longer, and after that only new and changed ones, and a part of the others each day, are checked again.
+- **Scan files up to**, under **Files** in the settings, sets how large: 100 MB, 500 MB, 1 GB or 2 GB. It needs no password. Games from Steam keep to 100 MB.
+- The end of a scan counts only the files it looked at. **Nothing found in 26,180 files** counted the ones that were too large or unreadable as well, with a green check in front. The check is there now only when every file was scanned, and so is **clean** beside **Files**: otherwise it says how many were not scanned.
+- The page of the last scan names the files that were too large.
+
 ## 0.5.3 (2026-12-25)
 
 - **Update**, beside **Signatures**, works. In 0.5.2 it always ended in "Downloading the virus signatures did not work": ClamAV was not allowed to write its log in the place Foil gave it. ClamAV's own updates were not affected.

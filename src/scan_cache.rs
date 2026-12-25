@@ -5,7 +5,8 @@
 //! day of that scan and the version of the signatures it was scanned with.
 //! A file whose stamp still matches and that was scanned with the
 //! signatures of now is skipped; any change scans it again. Findings,
-//! unreadable files and errors are never cached. At most `MAX_ENTRIES`
+//! unreadable files and errors are never cached. A large file the scanner
+//! could not look at whole is on record as that (`Mark::cut_short`). At most `MAX_ENTRIES`
 //! files are kept. A full scan ignores the cache.
 //!
 //! New signatures come every day, and scanning everything again for them
@@ -13,7 +14,8 @@
 //! scanned with older signatures is scanned again at once only when it is
 //! the kind malware comes as (`risky`): a program, a script, an archive, a
 //! document that can carry code, or anything changed in the last
-//! `RECENT_DAYS`. The others take turns over `SPREAD_DAYS` (`turn`), so
+//! `RECENT_DAYS`. The others, and every large file (`scan::LARGE`), take
+//! turns over `SPREAD_DAYS` (`turn`), so
 //! every file has met the signatures of at most that many days ago.
 //!
 //! A scan only changes what it covered: a finished scan of a folder
@@ -60,6 +62,28 @@ pub struct Mark {
     pub signatures: Arc<str>,
 }
 
+/// What the signatures of a file start with that was not looked at whole;
+/// then the size limit it was scanned with and the signatures themselves.
+const CUT_SHORT: &str = "cut:";
+
+impl Mark {
+    /// For a file the scanner did not look at whole, with files up to
+    /// `largest` bytes and signatures `version`.
+    pub fn cut_short(day: u32, largest: u64, version: &str) -> Mark {
+        let version: String = version.split_whitespace().collect();
+        Mark {
+            day,
+            signatures: format!("{CUT_SHORT}{largest}:{version}").into(),
+        }
+    }
+
+    /// The limit and the signatures of a file not looked at whole.
+    fn limit(&self) -> Option<(u64, &str)> {
+        let (largest, version) = self.signatures.strip_prefix(CUT_SHORT)?.split_once(':')?;
+        Some((largest.parse().ok()?, version))
+    }
+}
+
 /// How a file stands in the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Known {
@@ -69,6 +93,9 @@ pub enum Known {
     Current,
     /// Scanned clean as it is now, with older signatures.
     Older(Mark),
+    /// As it is now, the scanner could not look at it whole: neither clean
+    /// nor worth unpacking again at every scan.
+    CutShort(Mark),
 }
 
 #[derive(Debug, Default)]
@@ -124,6 +151,7 @@ impl ScanCache {
     pub fn known(&self, path: &Path, now: &FileStamp) -> Known {
         match self.entries.get(path.as_os_str().as_bytes()) {
             Some((s, _)) if s != now => Known::No,
+            Some((_, m)) if m.signatures.starts_with(CUT_SHORT) => Known::CutShort(m.clone()),
             Some((_, m)) if *m.signatures == *self.version => Known::Current,
             Some((_, m)) => Known::Older(m.clone()),
             None => Known::No,
@@ -133,11 +161,20 @@ impl ScanCache {
     /// What a scan at `secs` does with `path`: `Current` is skipped,
     /// `Older` is left for its turn, `No` is scanned. An unchanged file
     /// scanned with older signatures is scanned when it is risky or its
-    /// turn has come.
-    pub fn for_scan(&self, path: &Path, now: &FileStamp, secs: u64) -> Known {
+    /// turn has come. One that was not looked at whole is tried again when
+    /// files may be larger now, up to `largest` bytes, and with new
+    /// signatures when its turn has come.
+    pub fn for_scan(&self, path: &Path, now: &FileStamp, secs: u64, largest: u64) -> Known {
         let bytes = path.as_os_str().as_bytes();
         match self.known(path, now) {
             Known::Older(m) if risky(bytes, now, secs) || turn(bytes, m.day, day_of(secs)) => {
+                Known::No
+            }
+            Known::CutShort(m)
+                if m.limit().is_none_or(|(had, version)| {
+                    largest > had || (version != self.version && turn(bytes, m.day, day_of(secs)))
+                }) =>
+            {
                 Known::No
             }
             known => known,
@@ -166,8 +203,13 @@ const RISKY_ENDINGS: &[&str] = &[
 
 /// Whether new signatures should see this unchanged file at once, without
 /// waiting for its turn: one that can be run, one of a kind malware comes
-/// as, or one changed in the last `RECENT_DAYS`.
+/// as, or one changed in the last `RECENT_DAYS`. Never a large one.
 pub fn risky(path: &[u8], stamp: &FileStamp, now: u64) -> bool {
+    // One large file takes as long as thousands of others: these take turns,
+    // whatever they are.
+    if stamp.size > crate::scan::LARGE {
+        return false;
+    }
     if stamp.exec {
         return true;
     }
@@ -205,7 +247,8 @@ pub struct Standing {
 }
 
 pub fn standing(path: &Path, version: Option<&str>) -> Standing {
-    let entries = read_entries(path);
+    let mut entries = read_entries(path);
+    entries.retain(|_, (_, m)| !m.signatures.starts_with(CUT_SHORT));
     Standing {
         files: entries.len(),
         current: version.map_or(0, |v| {
@@ -249,10 +292,10 @@ pub fn knows(cache: &Path, path: &Path) -> bool {
     let mut known = false;
     for line in lines.map_while(Result::ok) {
         if (!plain || line.ends_with(want))
-            && let Some((p, s, ..)) = parse_line(&line)
+            && let Some((p, s, _, v)) = parse_line(&line)
             && p == want
         {
-            known = s == now;
+            known = s == now && !v.starts_with(CUT_SHORT);
         }
     }
     known
@@ -326,6 +369,11 @@ pub fn merge_at<'a>(
             let mut out = Vec::new();
             for (p, s) in clean {
                 write_line(&mut out, p, &s, today, &version);
+            }
+            for (p, s, m) in waiting {
+                if m.signatures.starts_with(CUT_SHORT) {
+                    write_line(&mut out, p, &s, m.day, &m.signatures);
+                }
             }
             if out.is_empty() {
                 return Ok(());
@@ -559,6 +607,10 @@ mod tests {
         let mut renamed = old;
         renamed.ctime = recent;
         assert!(risky(b"/d/notes.txt", &renamed, now), "moved here lately");
+        // Except a large one, which takes turns whatever it is.
+        let mut large = stamp(crate::scan::LARGE + 1, recent);
+        large.exec = true;
+        assert!(!risky(b"/d/setup.exe", &large, now));
 
         // The others: each on one day in `SPREAD_DAYS`, none later.
         for name in [&b"/d/a"[..], b"/d/b", b"/home/me/notes.txt"] {
@@ -661,22 +713,25 @@ mod tests {
         let same = ScanCache::load(&p, "v/1");
         let new = ScanCache::load(&p, "v/2");
         assert_eq!(
-            same.for_scan(Path::new("/d/tool"), &tool, at(1)),
+            same.for_scan(Path::new("/d/tool"), &tool, at(1), 0),
             Known::Current
         );
-        assert_eq!(new.for_scan(Path::new("/d/tool"), &tool, at(1)), Known::No);
         assert_eq!(
-            new.for_scan(Path::new("/d/a.zip"), &stamp(1, 1), at(1)),
+            new.for_scan(Path::new("/d/tool"), &tool, at(1), 0),
             Known::No
         );
         assert_eq!(
-            new.for_scan(Path::new("/d/new"), &stamp(1, 1), at(1)),
+            new.for_scan(Path::new("/d/a.zip"), &stamp(1, 1), at(1), 0),
+            Known::No
+        );
+        assert_eq!(
+            new.for_scan(Path::new("/d/new"), &stamp(1, 1), at(1), 0),
             Known::No
         );
         let scanned = |d| {
             plain
                 .iter()
-                .filter(|n| new.for_scan(Path::new(n), &stamp(1, 1), at(d)) == Known::No)
+                .filter(|n| new.for_scan(Path::new(n), &stamp(1, 1), at(d), 0) == Known::No)
                 .count()
         };
         let (one, two) = (scanned(1), scanned(2));
@@ -688,10 +743,33 @@ mod tests {
         assert_eq!(scanned(SPREAD_DAYS), plain.len(), "all of them by then");
         // The same signatures: nothing is scanned again, however long ago.
         assert!(
-            plain
-                .iter()
-                .all(|n| { same.for_scan(Path::new(n), &stamp(1, 1), at(90)) == Known::Current })
+            plain.iter().all(|n| {
+                same.for_scan(Path::new(n), &stamp(1, 1), at(90), 0) == Known::Current
+            })
         );
+    }
+
+    #[test]
+    fn a_file_not_looked_at_whole_is_never_clean_and_not_tried_every_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scan-cache");
+        let big = tmp.path().join("big.zip");
+        std::fs::write(&big, "x").unwrap();
+        let s = FileStamp::of(&std::fs::symlink_metadata(&big).unwrap());
+        let name = big.as_os_str().as_bytes();
+        let mark = Mark::cut_short(1000, 500, "v/1");
+        // Written by a scan of a folder, and added by one of a single file.
+        for replaced in [vec![tmp.path().to_path_buf()], vec![]] {
+            merge_at(&p, "v/1", 1000, &replaced, [], [(name, s, mark.clone())]).unwrap();
+            let at = |v: &str, day: u32, largest| {
+                ScanCache::load(&p, v).for_scan(&big, &s, day as u64 * DAY_SECS, largest)
+            };
+            assert_eq!(at("v/1", 1100, 500), Known::CutShort(mark.clone()));
+            assert_eq!(at("v/1", 1000, 501), Known::No, "a higher limit");
+            assert_eq!(at("v/2", 1000 + SPREAD_DAYS, 500), Known::No, "its turn");
+            assert!(!knows(&p, &big));
+            assert_eq!(standing(&p, Some("v/1")), Standing::default());
+        }
     }
 
     #[test]
