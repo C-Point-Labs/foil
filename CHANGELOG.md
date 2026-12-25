@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.5.3
+## 0.5.3 (2026-12-25)
 
 - **Update**, beside **Signatures**, works. In 0.5.2 it always ended in "Downloading the virus signatures did not work": ClamAV was not allowed to write its log in the place Foil gave it. ClamAV's own updates were not affected.
 - When the signatures cannot be downloaded for a reason Foil does not know, it shows what ClamAV said.
