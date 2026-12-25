@@ -2,6 +2,11 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.5.3
+
+- **Update**, beside **Signatures**, works. In 0.5.2 it always ended in "Downloading the virus signatures did not work": ClamAV was not allowed to write its log in the place Foil gave it. ClamAV's own updates were not affected.
+- When the signatures cannot be downloaded for a reason Foil does not know, it shows what ClamAV said.
+
 ## 0.5.2 (2026-12-25)
 
 - Updating the virus signatures is one press: **Update**, beside **Signatures** in the settings. After the password it shows there how far it is, and then **Up to date**. No question with four paragraphs before it.

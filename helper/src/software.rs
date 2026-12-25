@@ -18,8 +18,10 @@ pub const FRESHCLAM: &str = "/usr/bin/freshclam";
 /// Where Foil's own freshclam writes its log. ClamAV's updater runs all the
 /// time, and so holds the log in freshclam.conf locked all the time: a second
 /// freshclam with that log ends at once. With a log of its own it works
-/// beside it. In `/run`, where only root can put files.
-pub const FRESHCLAM_LOG: &str = "--log=/run/foil-freshclam.log";
+/// beside it. Started as root, freshclam becomes the user `clamav` before it
+/// opens the log, so this is in that user's own folder: in `/run`, where only
+/// root can put files, it ends at once too.
+pub const FRESHCLAM_LOG: &str = "--log=/var/log/clamav/foil-freshclam.log";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 pub const UFW: &str = "/usr/bin/ufw";
 /// ClamAV's own programs: all three are there once it is installed.
@@ -294,6 +296,18 @@ pub fn plan(job: Job, f: &Facts) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// The last thing a program called an error, short enough for one notice:
+/// said when Foil has no plainer words for it.
+fn last_error(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("ERROR:"))?
+        .trim();
+    let short: String = line.chars().filter(|c| !c.is_control()).take(160).collect();
+    (!short.is_empty()).then_some(short)
+}
+
 /// What went wrong in a step, in one plain sentence, from what the program
 /// printed (in English: the helper runs it with `LC_ALL=C`). `limit`: it
 /// ran out of time.
@@ -368,7 +382,10 @@ pub fn failure(step: Step, output: &str, limit: bool) -> String {
     match step {
         Step::InstallClamav => "Installing the virus scanner did not work.".into(),
         Step::InstallUfw => "Installing the firewall did not work.".into(),
-        Step::Signatures => "Downloading the virus signatures did not work.".into(),
+        Step::Signatures => match last_error(output) {
+            Some(why) => format!("Downloading the virus signatures did not work: {why}"),
+            None => "Downloading the virus signatures did not work.".into(),
+        },
         Step::Services => {
             "The virus scanner is installed, but its background services did not start.".into()
         }
@@ -483,7 +500,7 @@ mod tests {
         );
         assert_eq!(
             Step::Signatures.command_line().unwrap(),
-            "/usr/bin/freshclam --log=/run/foil-freshclam.log"
+            "/usr/bin/freshclam --log=/var/log/clamav/foil-freshclam.log"
         );
         assert_eq!(
             Step::Services.command_line().unwrap(),
@@ -501,6 +518,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_failure_of_the_signatures_says_what_freshclam_said() {
+        let said = failure(
+            Step::Signatures,
+            "ERROR: Initialization error!\nERROR: Failed to open log file /x.log: Permission denied\n",
+            false,
+        );
+        assert_eq!(
+            said,
+            "Downloading the virus signatures did not work: Failed to open log file /x.log: Permission denied"
+        );
+        assert_eq!(
+            failure(Step::Signatures, "", false),
+            "Downloading the virus signatures did not work."
+        );
+    }
+
     /// ClamAV's updater keeps the log of freshclam.conf locked for as long
     /// as it runs, which is always: without a log of its own Foil's
     /// freshclam never gets to the signatures.
@@ -508,6 +542,9 @@ mod tests {
     fn the_signatures_are_fetched_beside_the_updater_that_always_runs() {
         let (_, words) = Step::Signatures.command().unwrap();
         assert_eq!(words, [FRESHCLAM_LOG]);
+        // Freshclam opens it as the user `clamav`, who may write here and
+        // not in /run.
+        assert!(FRESHCLAM_LOG.starts_with("--log=/var/log/clamav/"));
         for job in [Job::UpdateSignatures, Job::SetUpScanner] {
             let steps = plan(job, &facts(true, false, true)).unwrap();
             assert_eq!(steps, [Step::Signatures], "{job:?}");
@@ -594,7 +631,7 @@ mod tests {
         assert!(
             s(
                 Step::Signatures,
-                "ERROR: initialize: libfreshclam init failed.\nERROR: Initialization error!\nERROR: Failed to lock the log file /run/foil-freshclam.log: Resource temporarily unavailable"
+                "ERROR: initialize: libfreshclam init failed.\nERROR: Initialization error!\nERROR: Failed to lock the log file /var/log/clamav/foil-freshclam.log: Resource temporarily unavailable"
             )
             .contains("being updated already")
         );

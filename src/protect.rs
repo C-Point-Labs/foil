@@ -1878,7 +1878,7 @@ mod tests {
             all.commands,
             [
                 "/usr/bin/pacman -S --needed --noconfirm clamav",
-                "/usr/bin/freshclam --log=/run/foil-freshclam.log",
+                "/usr/bin/freshclam --log=/var/log/clamav/foil-freshclam.log",
                 "/usr/bin/systemctl enable --now clamav-freshclam.service clamav-daemon.service",
             ]
         );
