@@ -3766,7 +3766,8 @@ fn build(gapp: &adw::Application) -> Rc<App> {
     build_with(gapp, variant)
 }
 
-fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
+/// The state behind a window, before there is one: enough to draw with.
+fn app_with(variant: Option<String>) -> Rc<App> {
     let demo = variant.is_some();
     let model = match &variant {
         Some(v) => demo::model(v),
@@ -3834,6 +3835,11 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         monitors: RefCell::new(Vec::new()),
     });
     SELF.with(|s| s.replace(Rc::downgrade(&app)));
+    app
+}
+
+fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
+    let app = app_with(variant);
 
     let display = gtk::gdk::Display::default().expect("a display");
     let css = gtk::CssProvider::new();

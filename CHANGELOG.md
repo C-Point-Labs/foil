@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## Unreleased
+## 0.5.0
 
 ### Updating and removing Foil
 
@@ -14,6 +14,8 @@ What is new in Foil, for the people who use it. The newest version is at the top
 ### The window
 
 - The end of a scan is a few words instead of a paragraph that did not fit: **Nothing found in 26,180 files**, with **26,137 unchanged**, **38 too large** and **1 unreadable** beside it. What each means is a hover away, and **Details** opens the scan.
+- No name on the sheets stands on another any more, at any size of the window. What needs attention keeps its place: a program with an open port is moved to a free spot, with a line to its block, and the less important names give way.
+- A clean scan of one folder no longer shows as a warning because of a threat somewhere else.
 
 ## 0.4.1 (2026-12-25)
 

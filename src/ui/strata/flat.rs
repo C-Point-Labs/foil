@@ -879,11 +879,62 @@ fn network(
         cr.set_line_width(1.5);
         let _ = cr.stroke();
     }
-    let mut taken: Vec<Rect> = Vec::new();
     let mut label_hits = Vec::new();
     // The busiest first: its name gets its place before the others'.
     placed.sort_by_key(|x| std::cmp::Reverse(x.0.connections));
-    for (p, c, r, ink) in &placed {
+    let label = |p: &crate::model::Place| {
+        let name = pen::text(&pc, city(&p.label), NOTE, picked(p));
+        let count = pen::text(&pc, &p.connections.to_string(), NOTE, false);
+        let cw = pen::size(&count).0;
+        // A long name ("San Francisco (Financial District)") stays on the
+        // plan: cut short before it stands over what is beside it.
+        pen::cap(&name, (pw - 14.0 - cw).max(40.0));
+        (name, count)
+    };
+    // Where each name stands, given its place in this order; none for one
+    // that would cover another.
+    let stand = |order: &[usize]| {
+        let mut taken: Vec<Rect> = Vec::new();
+        let mut at: Vec<Option<Rect>> = vec![None; placed.len()];
+        for &i in order {
+            let (p, c, r, _) = &placed[i];
+            let (name, count) = label(p);
+            let (nw, nh) = pen::size(&name);
+            let full = nw + 6.0 + pen::size(&count).0;
+            let spots = [
+                (c.0 + r + 7.0, c.1 - nh / 2.0),
+                (c.0 - r - 7.0 - full, c.1 - nh / 2.0),
+                (c.0 - full / 2.0, c.1 - r - nh - 6.0),
+                (c.0 - full / 2.0, c.1 + r + 6.0),
+                (c.0 + r + 5.0, c.1 - nh - 4.0),
+                (c.0 + r + 5.0, c.1 + 4.0),
+                (c.0 - r - 5.0 - full, c.1 - nh - 4.0),
+                (c.0 - r - 5.0 - full, c.1 + 4.0),
+            ];
+            at[i] = spots
+                .iter()
+                .map(|s| {
+                    (
+                        within(s.0, px + 4.0, px + pw - full - 4.0),
+                        within(s.1, py + 4.0, py + ph - nh - 4.0),
+                        full,
+                        nh,
+                    )
+                })
+                .find(|b| !taken.iter().any(|x| super::overlaps(*x, super::plated(*b))));
+            taken.extend(at[i].map(super::plated));
+        }
+        at
+    };
+    let mut order: Vec<usize> = (0..placed.len()).collect();
+    let mut names = stand(&order);
+    // The one picked is always named: where it found no room it goes first,
+    // and the others stand around it.
+    if (0..placed.len()).any(|i| names[i].is_none() && picked(placed[i].0)) {
+        order.sort_by_key(|&i| !picked(placed[i].0));
+        names = stand(&order);
+    }
+    for ((p, c, r, ink), at) in placed.iter().zip(names) {
         let target = Target::Place(p.label.clone());
         let lit = picked(p);
         let dim = app.dimmed(&p.programs) || (any_picked && !lit);
@@ -897,39 +948,9 @@ fn network(
             let _ = cr.stroke();
         }
         out.hit(target.clone(), Shape::Circle(c.0, c.1, r + 4.0));
-        let name = pen::text(&pc, city(&p.label), NOTE, lit);
-        let count = pen::text(&pc, &p.connections.to_string(), NOTE, false);
-        let (cw, _) = pen::size(&count);
-        // A long name ("San Francisco (Financial District)") stays on the
-        // plan: cut short before it stands over what is beside it.
-        pen::cap(&name, (pw - 14.0 - cw).max(40.0));
-        let (nw, nh) = pen::size(&name);
-        let full = nw + 6.0 + cw;
-        let spots = [
-            (c.0 + r + 7.0, c.1 - nh / 2.0),
-            (c.0 - r - 7.0 - full, c.1 - nh / 2.0),
-            (c.0 - full / 2.0, c.1 - r - nh - 6.0),
-            (c.0 - full / 2.0, c.1 + r + 6.0),
-            (c.0 + r + 5.0, c.1 - nh - 4.0),
-            (c.0 + r + 5.0, c.1 + 4.0),
-            (c.0 - r - 5.0 - full, c.1 - nh - 4.0),
-            (c.0 - r - 5.0 - full, c.1 + 4.0),
-        ];
-        let free = spots
-            .iter()
-            .map(|s| {
-                (
-                    within(s.0, px + 4.0, px + pw - full - 4.0),
-                    within(s.1, py + 4.0, py + ph - nh - 4.0),
-                    full,
-                    nh,
-                )
-            })
-            .find(|b| !taken.iter().any(|x| super::overlaps(*x, super::plated(*b))));
-        let Some(b) = free.or(lit.then_some((c.0 + r + 7.0, c.1 - nh / 2.0, full, nh))) else {
-            continue;
-        };
-        taken.push(super::plated(b));
+        let Some(b) = at else { continue };
+        let (name, count) = label(p);
+        let nw = pen::size(&name).0;
         out.plate(b);
         let a = if dim { 0.5 } else { 1.0 };
         out.text_a(&name, b.0, b.1, t.strong, a);

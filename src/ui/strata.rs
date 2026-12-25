@@ -744,6 +744,69 @@ fn overlaps(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 
+/// A label's box: left, top, width, height.
+type Label = (f64, f64, f64, f64);
+
+/// Whether a label stands whole inside a drawing of this size, its plate
+/// included, and clear of everything in `taken`. Every label is asked this
+/// before it is drawn, whatever it says: a label on top of another is two
+/// that cannot be read.
+fn clear(b: Label, taken: &[Label], (w, h): (f64, f64)) -> bool {
+    let p = plated(b);
+    p.0 >= 0.0
+        && p.1 >= 0.0
+        && p.0 + p.2 <= w
+        && p.1 + p.3 <= h
+        && !taken.iter().any(|r| overlaps(*r, p))
+}
+
+/// The point of a box nearest to `at`, and how far away it is.
+fn nearest(at: (f64, f64), b: Label) -> ((f64, f64), f64) {
+    let to = (within(at.0, b.0, b.0 + b.2), within(at.1, b.1, b.1 + b.3));
+    (to, (to.0 - at.0).hypot(to.1 - at.1))
+}
+
+/// How wide the parts of a program's label are, those it has: its name, how
+/// busy it is, and what it has open to the network.
+#[derive(Clone, Copy)]
+struct Parts {
+    name: Option<f64>,
+    busy: Option<f64>,
+    tag: Option<f64>,
+}
+
+impl Parts {
+    fn wide(&self) -> f64 {
+        let words = match (self.name, self.busy) {
+            (Some(n), Some(b)) => Some(n + 6.0 + b),
+            (n, b) => n.or(b),
+        };
+        match (words, self.tag) {
+            (Some(w), Some(t)) => w + 8.0 + t,
+            (w, t) => w.or(t).unwrap_or(0.0),
+        }
+    }
+}
+
+/// A label that had to go further from its thing is tied to it: from where,
+/// to where, and the colour of the line.
+type Tie = ((f64, f64), (f64, f64), Rgb);
+
+/// The clear spot nearest to `at` in the whole drawing, for a label that
+/// has to be there and found no room beside its thing.
+fn anywhere(at: (f64, f64), size: (f64, f64), taken: &[Label], room: (f64, f64)) -> Option<Label> {
+    let steps = |from: f64, to: f64, by: f64| {
+        let n = ((to - from) / by).floor().max(-1.0) as i64;
+        (0..=n).map(move |i| from + i as f64 * by)
+    };
+    let (left, top) = (super::canvas::PLATE.0 + 1.0, super::canvas::PLATE.1 + 1.0);
+    steps(top, room.1 - size.1 - top, 5.0)
+        .flat_map(|y| steps(left, room.0 - size.0 - left, 8.0).map(move |x| (x, y)))
+        .map(|(x, y)| (x, y, size.0, size.1))
+        .filter(|b| clear(*b, taken, room))
+        .min_by(|a, b| nearest(at, *a).1.total_cmp(&nearest(at, *b).1))
+}
+
 /// The land's dots for one frame of the map, with what they were made for.
 type Land = ([i32; 5], Vec<(f32, f32)>);
 
@@ -966,6 +1029,14 @@ fn steady_lines(file_lines: &[String], scanning: bool) -> Vec<&str> {
         .collect()
 }
 
+/// Leave out the words that would run out of the drawing at the bottom. The
+/// canvas moves such words up to stay in view, which in a very low drawing
+/// puts them all on the last line, on top of each other.
+fn leave_out_below(out: &mut Out, h: f64) {
+    out.texts
+        .retain(|(l, _, y, ..)| y + pen::size(l).1 <= h + 0.5);
+}
+
 impl Painter for Strata {
     fn height_for(&self, width: i32) -> i32 {
         (width as f64 * 0.74).clamp(300.0, 640.0) as i32
@@ -979,6 +1050,7 @@ impl Painter for Strata {
             out.bare = true;
             flat::draw(self, app, cr, w, h, out, &sheet);
             out.bare = false;
+            leave_out_below(out, h);
             return;
         }
         let m = app.model.borrow();
@@ -1290,6 +1362,8 @@ impl Painter for Strata {
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
         // A threat's name stands by its cell: what waits is named where it is.
         let mut threat_hits: Vec<(Target, Shape)> = Vec::new();
+        let mut threat_names: Vec<((f64, f64), gtk::pango::Layout, Target)> = Vec::new();
+        let mut ties: Vec<Tie> = Vec::new();
         let waiting = super::attention::items(&m);
         let mut starts: Vec<usize> = Vec::new();
         // Where names stand under the sheet's front.
@@ -1412,16 +1486,8 @@ impl Painter for Strata {
                             n => format!("■ {} +{}", first.name(), n - 1),
                         };
                         let l = pen::text(&pc, &words, NOTE, true);
-                        pen::cap(&l, 230.0);
-                        let (lw, lh) = pen::size(&l);
-                        let b = (at.0 + 12.0, at.1 - lh - 12.0, lw, lh);
-                        taken.push(plated(b));
-                        out.plate(b);
-                        out.text(&l, b.0, b.1, t.bad_text);
-                        threat_hits.push((
-                            first.target(),
-                            Shape::Rect(b.0 - 4.0, b.1 - 2.0, b.2 + 8.0, b.3 + 4.0),
-                        ));
+                        pen::cap(&l, 230.0_f64.min(w - 14.0));
+                        threat_names.push((at, l, first.target()));
                     }
                 }
             }
@@ -1431,7 +1497,9 @@ impl Painter for Strata {
             let l = pen::text(&pc, "No folders to scan yet", NOTE, false);
             let (lw, lh) = pen::size(&l);
             let mid = g.p(g.w / 2.0, D / 2.0, z0);
-            out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
+            let b = (mid.0 - lw / 2.0, mid.1 - lh / 2.0, lw, lh);
+            out.text(&l, b.0, b.1, t.muted);
+            taken.push(b);
         }
         // Their names, in the order of the strips, each behind a mark in the
         // strip's colour. Under the sheet, on the window's own ground.
@@ -1528,6 +1596,7 @@ impl Painter for Strata {
         // Under the tray, clear of the last folders' names; over it when
         // they leave no room there.
         let lx = g.p(tx0, 0.0, z0).0.min(w - hw - cw - 13.0).max(4.0);
+        taken.extend(rows.iter().copied());
         // And of the sheet's own corner.
         let corner = g.p(g.w, 0.0, z0);
         rows.push((corner.0 - 40.0, corner.1 - 20.0, 40.0, 26.0 + THICK * g.s));
@@ -1541,13 +1610,67 @@ impl Painter for Strata {
             })
             .unwrap_or(g.p(tx1, td, z0).1 - hh - 4.0);
         let some = !m.quarantine.is_empty();
-        out.text(&held, lx, ly, if some { t.strong } else { t.muted });
-        out.text(&n, lx + hw + 7.0, ly, t.muted);
         if some {
             out.link(Shape::Quad(tray), Cmd::Show(Target::Files));
-            out.link(Shape::Rect(lx, ly, hw + 20.0, hh), Cmd::Show(Target::Files));
+        }
+        // No room on either side: the tray stands without its name.
+        let b = (lx, ly, hw + 7.0 + cw, hh);
+        if ly + hh <= h && !taken.iter().any(|r| overlaps(*r, b)) {
+            taken.push(b);
+            out.text(&held, lx, ly, if some { t.strong } else { t.muted });
+            out.text(&n, lx + hw + 7.0, ly, t.muted);
+            if some {
+                out.link(Shape::Rect(lx, ly, hw + 20.0, hh), Cmd::Show(Target::Files));
+            }
         }
         out.bare = false;
+        // The threats' names, clear of all the words around the files.
+        for (at, l, target) in threat_names {
+            let (lw, lh) = pen::size(&l);
+            let x = |x: f64| within(x, 7.0, w - lw - 7.0);
+            let spots = [
+                (x(at.0 + 12.0), at.1 - lh - 12.0),
+                (x(at.0 - lw - 12.0), at.1 - lh - 12.0),
+                (x(at.0 + 12.0), at.1 + 12.0),
+                (x(at.0 - lw - 12.0), at.1 + 12.0),
+            ];
+            let free = spots
+                .iter()
+                .map(|s| (s.0, s.1, lw, lh))
+                .find(|b| clear(*b, &taken, (w, h)))
+                .or_else(|| anywhere(at, (lw, lh), &taken, (w, h)));
+            let Some(b) = free else { continue };
+            let (to, far) = nearest(at, b);
+            if far > 24.0 {
+                ties.push((at, to, t.bad));
+            }
+            taken.push(plated(b));
+            out.plate(b);
+            out.text(&l, b.0, b.1, t.bad_text);
+            threat_hits.push((
+                target,
+                Shape::Rect(b.0 - 4.0, b.1 - 2.0, b.2 + 8.0, b.3 + 4.0),
+            ));
+        }
+        // Without a map its sheet says so: that has its place before the
+        // programs' names get theirs.
+        let placed = m.places.iter().any(|p| p.at.is_some()) || m.home.is_some();
+        if !placed {
+            let l = pen::text(&pc, "Where these places are is not known yet", NOTE, false);
+            pen::cap(&l, w - 14.0);
+            let (lw, lh) = pen::size(&l);
+            let mid = g.p(g.w / 2.0, D * 0.25, z2);
+            let b = (
+                within(mid.0 - lw / 2.0, 7.0, w - lw - 7.0),
+                mid.1 - lh / 2.0,
+                lw,
+                lh,
+            );
+            if clear(b, &taken, (w, h)) {
+                taken.push(plated(b));
+                out.text(&l, b.0, b.1, t.muted);
+            }
+        }
 
         // ------------------------------------------------- files to programs
         // The file a program runs from, when it is in a scanned folder.
@@ -1811,7 +1934,8 @@ impl Painter for Strata {
         prog_hits.reverse();
 
         // Names over the programs worth one: what counts, what is picked,
-        // what talks, what is busy. A name that would cover another is left.
+        // what talks, what is busy. A name that would cover another is left,
+        // unless it has to be there: that one is shortened, then moved.
         // What is open to the network stands at the program that opened it:
         // attention is on the stage, where the thing is.
         let open_of = |name: &str| {
@@ -1855,27 +1979,51 @@ impl Painter for Strata {
                 };
                 pen::text(&pc, &words, NOTE, true)
             });
-            let tw = tag.as_ref().map_or(0.0, |l| pen::size(l).0 + 8.0);
-            let full = nw + 6.0 + uw + tw;
+            let tw = tag.as_ref().map_or(0.0, |l| pen::size(l).0);
             // Over its leader, or a little to either side when that is taken.
+            let beside = |full: f64| {
+                let y = head.1 - nh - 5.0;
+                let spots = [
+                    (head.0 - full / 2.0, y),
+                    (head.0 - 4.0, y),
+                    (head.0 - full + 4.0, y),
+                    (head.0 - full / 2.0, y - nh - 1.0),
+                    (head.0 + 12.0, head.1 + 2.0),
+                    (head.0 + 12.0, head.1 + nh + 4.0),
+                    (head.0 - full - 12.0, head.1 + 2.0),
+                ];
+                spots
+                    .iter()
+                    .map(|at| (within(at.0, 7.0, w - full - 7.0), at.1, full, nh))
+                    .find(|b| clear(*b, &taken, (w, h)))
+            };
+            // What the label says: its name and how busy it is, and what it
+            // has open. Where that finds no room, how busy goes first, then
+            // the name; what needs attention stays.
+            let parts = |name: bool, busy: bool| Parts {
+                name: name.then_some(nw),
+                busy: busy.then_some(uw),
+                tag: tag.is_some().then_some(tw),
+            };
+            let (full, short) = (parts(true, true), parts(true, false));
+            let least = parts(tag.is_none(), false);
             let forced = x.bad || !open.is_empty() || sel_proc.is_some_and(|s| s.name == x.name);
-            let y = head.1 - nh - 5.0;
-            let spots = [
-                (head.0 - full / 2.0, y),
-                (head.0 - 4.0, y),
-                (head.0 - full + 4.0, y),
-                (head.0 - full / 2.0, y - nh - 1.0),
-                (head.0 + 12.0, head.1 + 2.0),
-                (head.0 + 12.0, head.1 + nh + 4.0),
-                (head.0 - full - 12.0, head.1 + 2.0),
-            ];
-            let free = spots
-                .iter()
-                .map(|at| (within(at.0, 4.0, w - full - 4.0), at.1, full, nh))
-                .find(|b| !taken.iter().any(|r| overlaps(*r, plated(*b))));
-            let Some(b) = free.or(forced.then_some((head.0 + 12.0, head.1 + 2.0, full, nh))) else {
+            let mut found = beside(full.wide()).map(|b| (b, full));
+            if forced {
+                let far = |p: Parts| anywhere(head, (p.wide(), nh), &taken, (w, h));
+                found = found
+                    .or_else(|| beside(short.wide()).map(|b| (b, short)))
+                    .or_else(|| far(short).map(|b| (b, short)))
+                    .or_else(|| far(least).map(|b| (b, least)));
+            }
+            let Some((b, says)) = found else {
                 continue;
             };
+            let (to, away) = nearest(head, b);
+            if away > 24.0 {
+                let ink = if x.bad { t.bad } else { colour(x) };
+                ties.push((head, to, ink));
+            }
             taken.push(plated(b));
             // A name stands on a plate of its own: blocks, threads and other
             // names behind it never run through the letters.
@@ -1885,19 +2033,18 @@ impl Painter for Strata {
             } else {
                 0.5
             };
-            out.text_a(
-                &name,
-                b.0,
-                b.1,
-                if x.bad { t.bad_text } else { t.strong },
-                fade,
-            );
-            out.text_a(&use_, b.0 + nw + 6.0, b.1, t.muted, fade);
+            if says.name.is_some() {
+                let ink = if x.bad { t.bad_text } else { t.strong };
+                out.text_a(&name, b.0, b.1, ink, fade);
+            }
+            if says.busy.is_some() {
+                out.text_a(&use_, b.0 + nw + 6.0, b.1, t.muted, fade);
+            }
             if let (Some(tag), Some(p)) = (&tag, open.first()) {
-                let tx = b.0 + nw + 6.0 + uw + 8.0;
+                let tx = b.0 + b.2 - tw;
                 out.text_a(tag, tx, b.1, t.warn, 1.0);
                 let port = super::attention::canonical(&m, Target::Port(p.key.clone()));
-                tag_hits.push((port, Shape::Rect(tx - 4.0, b.1, tw, b.3)));
+                tag_hits.push((port, Shape::Rect(tx - 4.0, b.1, tw + 8.0, b.3)));
             }
             prog_hits.insert(
                 0,
@@ -1918,7 +2065,6 @@ impl Painter for Strata {
                 (at.lat as f64 - fr[1]) / (fr[3] - fr[1]) * D,
             )
         };
-        let placed = m.places.iter().any(|p| p.at.is_some()) || m.home.is_some();
         if placed {
             // The lines of the world, then its land.
             pen::set_a(cr, t.muted, 0.1);
@@ -1950,11 +2096,6 @@ impl Painter for Strata {
             }
             pen::set_a(cr, t.fg, 0.46);
             let _ = cr.fill();
-        } else {
-            let l = pen::text(&pc, "Where these places are is not known yet", NOTE, false);
-            let (lw, lh) = pen::size(&l);
-            let mid = g.p(g.w / 2.0, D * 0.25, z2);
-            out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
         }
         // This computer's own place.
         let home_at = m.home.map(map).unwrap_or((g.w / 2.0, D / 2.0));
@@ -2019,6 +2160,13 @@ impl Painter for Strata {
                 }
             }
             dots.push((p, g.p(q.0, q.1, z2), col, grow >= 1.0));
+        }
+        for (from, to, ink) in ties {
+            cr.move_to(from.0, from.1);
+            cr.line_to(to.0, to.1);
+            pen::set_a(cr, ink.mix(t.strong, 0.3), 0.9);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
         }
         // Their points and names over all the arcs.
         let mut named = taken;
@@ -2093,17 +2241,12 @@ impl Painter for Strata {
             let free = spots
                 .iter()
                 .map(|d| (at.0 + d.0, at.1 + d.1, full, nh))
-                .find(|b| {
-                    b.0 >= 7.0
-                        && b.1 >= 4.0
-                        && b.0 + b.2 <= w - 7.0
-                        && !named.iter().any(|r| overlaps(*r, plated(*b)))
-                });
+                .find(|b| clear(*b, &named, (w, h)));
             let Some(b) = free else { continue };
             named.push(plated(b));
             // A name that had to step away from its point is tied to it.
-            let near = (within(at.0, b.0, b.0 + b.2), within(at.1, b.1, b.1 + b.3));
-            if (near.0 - at.0).hypot(near.1 - at.1) > 12.0 {
+            let (near, far) = nearest(*at, b);
+            if far > 12.0 {
                 cr.move_to(at.0, at.1);
                 cr.line_to(near.0, near.1);
                 pen::set_a(cr, *col, 0.7);
@@ -2144,6 +2287,7 @@ impl Painter for Strata {
             !over
         });
         self.moving.replace(moving);
+        leave_out_below(out, h);
 
         // What a click lands on, the nearest sheet first.
         // A tag answers before the name it stands beside.
@@ -2423,5 +2567,189 @@ mod tests {
         assert_eq!(folder_of("/home/x/.local/bin/claude", &folders), Some(1));
         assert_eq!(folder_of("/home/x/Downloads2/a", &folders), None);
         assert_eq!(folder_of("/usr/bin/ls", &folders), None);
+    }
+
+    /// The stage as it is drawn for `app` in this room: the box of every
+    /// text, where the canvas puts it, and the plates under them.
+    fn labels(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> (Vec<Said>, Vec<Label>) {
+        let mut out = Out {
+            pc: pc.clone(),
+            hits: Vec::new(),
+            texts: Vec::new(),
+            bare: false,
+            plates: Vec::new(),
+            links: Vec::new(),
+            body: None,
+        };
+        // What is drawn does not matter here, only where the words go.
+        let img = cairo::ImageSurface::create(cairo::Format::A8, 1, 1).unwrap();
+        let cr = cairo::Context::new(&img).unwrap();
+        Strata::default().draw(app, &cr, w, h, &mut out);
+        let texts = (out.texts.iter())
+            .map(|(l, x, y, ..)| {
+                let (tw, th) = pen::size(l);
+                let at = (
+                    x.min(w - tw).max(0.0).round(),
+                    y.min(h - th).max(0.0).round(),
+                );
+                (l.text().to_string(), (at.0, at.1, tw, th))
+            })
+            .collect();
+        (texts, out.plates.iter().map(|b| plated(*b)).collect())
+    }
+
+    /// What of these labels stands on another one.
+    fn collisions((texts, plates): &(Vec<Said>, Vec<Label>)) -> Vec<String> {
+        // Whole pixels: a box may end where the next one starts.
+        let less = |b: Label| (b.0 + 0.5, b.1 + 0.5, b.2 - 1.0, b.3 - 1.0);
+        let mut bad = Vec::new();
+        for (i, (a, ab)) in texts.iter().enumerate() {
+            for (b, bb) in &texts[i + 1..] {
+                if overlaps(less(*ab), less(*bb)) {
+                    bad.push(format!("{a:?} {ab:?} on {b:?} {bb:?}"));
+                }
+            }
+            // On its own plate, or on none.
+            let mid = (ab.0 + ab.2 / 2.0, ab.1 + ab.3 / 2.0);
+            for p in plates {
+                let own = Shape::Rect(p.0, p.1, p.2, p.3).contains(mid.0, mid.1);
+                if !own && overlaps(less(*ab), less(*p)) {
+                    bad.push(format!("{a:?} {ab:?} under a plate {p:?}"));
+                }
+            }
+        }
+        for (i, a) in plates.iter().enumerate() {
+            for b in &plates[i + 1..] {
+                if overlaps(less(*a), less(*b)) {
+                    bad.push(format!("plate {a:?} on plate {b:?}"));
+                }
+            }
+        }
+        bad
+    }
+
+    /// What the stage was asked to show when a label was wrong.
+    #[derive(Debug, Clone)]
+    enum Shown {
+        Standing(Option<Target>),
+        Flat(Target),
+        /// A thing picked on a sheet that lies flat.
+        On(Target, Target),
+    }
+
+    /// Every way to look at `app` in every room, and what is wrong with it.
+    fn check(app: &App, pc: &gtk::pango::Context, rooms: &[(f64, f64)]) -> Vec<String> {
+        let (views, must) = {
+            let m = app.model.borrow();
+            let places = || m.places.iter().map(|p| Target::Place(p.label.clone()));
+            let program = |x: &Group| Target::Process(x.members[0].key.clone());
+            let all = groups(&m);
+            let mut v = vec![Shown::Standing(None)];
+            v.extend(places().map(|p| Shown::Standing(Some(p))));
+            v.extend((all.iter().take(6).map(program)).map(|p| Shown::Standing(Some(p))));
+            v.extend([Target::Network, Target::Programs, Target::Files].map(Shown::Flat));
+            v.extend(places().map(|p| Shown::On(Target::Network, p)));
+            // What needs attention, in the words it has on the stage.
+            let mut must: Vec<String> = (m.open_ports.iter())
+                .filter(|p| !p.expected && all.iter().any(|x| x.name == p.program))
+                .map(|p| format!("▲ {}", p.port))
+                .collect();
+            must.extend(all.iter().filter(|x| x.bad).map(|x| x.name.to_string()));
+            if !open_threats(&m).is_empty() {
+                must.push("■ ".into());
+            }
+            (v, must)
+        };
+        let mut wrong = Vec::new();
+        for shown in views {
+            let (sel, trail) = match shown.clone() {
+                Shown::Standing(t) => (t, vec![]),
+                Shown::Flat(sheet) => (Some(sheet), vec![]),
+                Shown::On(sheet, t) => (Some(t), vec![sheet]),
+            };
+            app.sel.replace(sel);
+            app.trail.replace(trail);
+            for &(w, h) in rooms {
+                let got = labels(app, pc, w, h);
+                let mut say = |what: String| wrong.push(format!("{shown:?} {w}x{h}: {what}"));
+                collisions(&got).into_iter().for_each(&mut say);
+                // In every room a window gives the stage, what needs
+                // attention is named.
+                if matches!(shown, Shown::Standing(_)) && w >= 280.0 && h >= 300.0 {
+                    for x in &must {
+                        if !got.0.iter().any(|(text, _)| text.starts_with(x.as_str())) {
+                            say(format!("{x:?} is not there"));
+                        }
+                    }
+                }
+            }
+        }
+        wrong
+    }
+
+    /// No name covers another, in any room, and what needs attention is
+    /// named in every one a window gives. The words are measured, not
+    /// drawn, so this needs no display.
+    #[test]
+    fn no_label_stands_on_another() {
+        // One after the other this takes a while: a thread to each model.
+        std::thread::scope(|s| {
+            for (variant, points) in [
+                ("1", 11),
+                ("1", 14),
+                ("threats", 11),
+                ("process", 11),
+                ("scan", 11),
+                ("no-map", 11),
+            ] {
+                s.spawn(move || {
+                    crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
+                    let app = crate::ui::app_with(Some(variant.into()));
+                    let wrong = check(&app, &words(points), &rooms());
+                    assert!(
+                        wrong.is_empty(),
+                        "{variant} at {points} points, {} wrong, such as:\n{}",
+                        wrong.len(),
+                        wrong[..wrong.len().min(8)].join("\n")
+                    );
+                });
+            }
+        });
+    }
+
+    type Said = (String, Label);
+
+    /// Text as the window writes it, `points` large, without a display.
+    fn words(points: i32) -> gtk::pango::Context {
+        use gtk::glib::translate::from_glib_full;
+        use gtk::pango;
+        unsafe extern "C" {
+            fn pango_cairo_font_map_new() -> *mut pango::ffi::PangoFontMap;
+        }
+        // SAFETY: GTK links the library this is in; it returns a font map
+        // that is the caller's own.
+        let fonts: pango::FontMap = unsafe { from_glib_full(pango_cairo_font_map_new()) };
+        let pc = fonts.create_context();
+        let font = format!("monospace {points}");
+        pc.set_font_description(Some(&pango::FontDescription::from_string(&font)));
+        pc
+    }
+
+    /// The rooms the stage is drawn in: as high as it asks for in a window
+    /// that scrolls, and any height in one that does not.
+    fn rooms() -> Vec<(f64, f64)> {
+        let mut v = Vec::new();
+        for (i, w) in [
+            272, 330, 432, 552, 660, 752, 900, 1052, 1240, 1392, 1712, 1952,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let own = Strata::default().height_for(w);
+            let low = [160, 300, 420][i % 3];
+            let high = [520, 700, 1000][i % 3];
+            v.extend([own, low, high].map(|h| (f64::from(w), f64::from(h))));
+        }
+        v
     }
 }
