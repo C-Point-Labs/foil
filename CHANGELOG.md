@@ -7,7 +7,6 @@ What is new in Foil, for the people who use it. The newest version is at the top
 ### The window
 
 - The side panel is gone. The drawings have the whole window, and what there is to know or do about a thing stands at that thing: a click on a place, a program, a folder or a moment puts a card there, with a small drawing of it, what it has to do with and at most three things to do. The card stands on the bare ground beside the sheets where the window has it, and a click anywhere beside the card, or Esc, puts it away.
-- The menu behind **more** on a card stays open while the card's numbers change under it.
 - The three sheets stand as a compact stack, deeper and less wide, with the folders' names under them and not out to the window's edge. In a low, wide window they lie flatter, to stay large enough to read.
 - The timeline takes only the height of the ports that have a lane; the sheets get the rest.
 - A window lower than 840 pixels scrolls, as a narrow one does: the sheets get the height of the window and the timeline stands under them, where the two used to be pressed into each other.
