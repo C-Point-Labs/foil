@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.6.1
+## 0.6.1 (2026-12-25)
 
 - A city is one place on the map. The parts of it stood there as places of their own: **San Francisco (Financial District)** beside **San Francisco (South Beach)**, and Toronto twice.
 - On the network laid flat, no name covers a point any more, and this computer's own mark is always on top. A name that finds no room beside its point stands a step further out, with a line to it.
