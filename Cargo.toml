@@ -1,6 +1,6 @@
 [package]
 name = "foil"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Security at a glance for Omarchy: virus scan, network monitor, firewall and an AI second opinion"
 repository = "https://github.com/C-Point-Labs/foil"

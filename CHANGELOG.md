@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.5.2
+## 0.5.2 (2026-12-25)
 
 - Updating the virus signatures is one press: **Update**, beside **Signatures** in the settings. After the password it shows there how far it is, and then **Up to date**. No question with four paragraphs before it.
 - That update works now while ClamAV's own updater runs, which is nearly always. Before, it stopped at once and said that the system's update was "running right now", also when it was not.
