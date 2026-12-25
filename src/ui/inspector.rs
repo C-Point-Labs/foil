@@ -452,6 +452,9 @@ impl Asker {
     }
 }
 
+/// Under the files a scan left out: what a second opinion on them is worth.
+const LEFT_OUT_ASK: &str = "A second opinion gets the path, size, date, owner, permissions and package of these files and why they were left out, never what is in them. It can say what a file probably is, not that it holds no virus.";
+
 /// The question's label before it is named after the agent in use.
 pub const ASK: &str = "Ask for a second opinion";
 
@@ -3329,6 +3332,24 @@ pub fn detail(m: &Model, t: &Target) -> Option<Detail> {
             if !matches!(m.scan, ScanState::Running { .. }) {
                 actions.push(scan_everything(None));
             }
+            // About what the page lists, which is of the folder list's scan.
+            let mut note = note;
+            if let ScanState::Done { age_secs, .. } = m.scan
+                && last
+                && m.scan_warnings.left_out() > 0
+            {
+                actions.push(explain(Subject::LeftOut {
+                    scan: m.now.saturating_sub(age_secs),
+                }));
+                if m.settings.agent != AgentChoice::Off {
+                    note = Some(
+                        [note.as_deref().unwrap_or_default(), LEFT_OUT_ASK]
+                            .join(" ")
+                            .trim()
+                            .into(),
+                    );
+                }
+            }
             Detail {
                 sections,
                 note,
@@ -4498,7 +4519,7 @@ mod tests {
             unread.facts[0].copy.as_deref(),
             Some(m.scan_warnings.unreadable.join("\n").as_str())
         );
-        assert!(d.note.unwrap().contains("could not be read"));
+        assert!(d.note.as_ref().unwrap().contains("could not be read"));
         assert!(d.text.ends_with("files were not scanned."), "{}", d.text);
         let large = (d.sections.iter())
             .find(|s| s.head.starts_with("Too large ("))
@@ -4511,6 +4532,24 @@ mod tests {
             d.actions
                 .iter()
                 .any(|a| a.cmd == Cmd::Do(Action::ScanEverything(Vec::new())))
+        );
+        // The files left out can be asked about, with what that is worth.
+        let ScanState::Done { age_secs, .. } = m.scan else {
+            panic!("the demo has a last scan")
+        };
+        let scan = m.now - age_secs;
+        assert_eq!(subject_of(&d), Some(Subject::LeftOut { scan }));
+        assert!(d.note.as_ref().unwrap().ends_with(LEFT_OUT_ASK));
+        let mut off = m.clone();
+        off.settings.agent = AgentChoice::Off;
+        let o = detail(&off, &Target::Scan(at)).unwrap();
+        assert!(!o.note.unwrap().contains("second opinion"));
+        // Nothing left out: nothing to ask.
+        let mut whole = m.clone();
+        whole.scan_warnings = Default::default();
+        assert_eq!(
+            subject_of(&detail(&whole, &Target::Scan(at)).unwrap()),
+            None
         );
         // An earlier scan: what it left out is not known any more.
         let first = super::super::timeline::scan_time(m.now, &m.timeline.scans[0]);

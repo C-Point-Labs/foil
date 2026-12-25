@@ -643,6 +643,10 @@ pub enum Subject {
     Programs {
         keys: Vec<String>,
     },
+    /// The files the scan of the folder list that ran at this time left out.
+    LeftOut {
+        scan: u64,
+    },
 }
 
 /// The model of the live machine (`demo` when `FOIL_DEMO=1`). Reads /proc and

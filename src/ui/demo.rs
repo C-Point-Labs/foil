@@ -946,6 +946,12 @@ fn canned(m: &Model, subject: &Subject) -> String {
                  - If it comes back after a restart, reinstalling is the safe way out."
             )
         }
+        Subject::LeftOut { .. } => "Two of these are ordinary large or unfinished files; no scanner has looked at any of them.\n\
+             - **ubuntu-26.04-desktop-amd64.iso.part** is a download that has not finished. The next scan checks it once it has.\n\
+             - **driver-backup.bin** stands out: it is in your Downloads and you cannot read it yourself. See whose it is:\n\
+             ```\nls -l ~/Downloads/installers/driver-backup.bin\n```\n\
+             - **holiday-2025.tar.gz** and **old-laptop.img** look like your own archive and disk image. Unpacked, the files in them are scanned as usual."
+            .into(),
         _ => "Safe. Nothing here needs you right now.\n\
               - Your files were scanned recently and nothing was found.\n\
               - The open ports are programs you run; review them one by one with `r`."

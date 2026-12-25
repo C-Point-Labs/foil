@@ -1,6 +1,6 @@
 # Second opinion
 
-An AI agent of your choice explains a finding, an open port, a place on the map, or this computer as a whole, in plain language. ClamAV decides what is infected; the agent only explains. It can recommend an action but never carries one out.
+An AI agent of your choice explains a finding, the files a scan left out, an open port, a place on the map, or this computer as a whole, in plain language. ClamAV decides what is infected; the agent only explains. It can recommend an action but never carries one out.
 
 Under **Settings → Agent** you choose one of these, or **Auto**, or **Off** (Foil never asks an agent):
 
@@ -22,6 +22,7 @@ When the second opinion fails because the agent is not signed in (Claude Code, o
 **What Foil sends**, and nothing else: Foil's instructions, the answer language, and this metadata:
 
 - A finding: file path, signature name, SHA-256, size, whether it is quarantined.
+- The files the last scan left out (on that scan's page): for at most 40 of them the path, why it was left out, size, owner, permissions, whether it is a folder, how many days ago it changed, whether it is gone since, and the installed package it is from; how many there are in all; and the name of the user Foil runs as. The agent is told that no scanner looked at them, so it can say what a file probably is, not that it is clean.
 - A port: protocol, local and remote IP address and port, whether it listens and is reachable from the network, the program name and its user id (uid).
 - A place: its label ("Frankfurt, DE"), the number of connections, up to 20 remote IP addresses, the names of the local programs talking to it.
 - A program you ask about (alone or with the other flagged ones): its name, program file, command line with passwords, keys, tokens and long strings that may be one left out (`--password x`, `-px`, `token=x`, `user:x@`), its user id and whether that is root, how long it runs, up to four parents by name, up to 20 programs it started by name, its and their remote addresses, open ports and number of UDP sockets, its systemd service and whether that is one of your own, what Foil did with its program file (the old path, when and why it was quarantined, whether it was deleted), its processor and memory use, each sign with its weight and what Foil saw, how the program stands by those signs (unusual, doubtful or suspicious), and whether you marked it as expected. Asking about every program sends one line per program file: its name, file, user, how many run, their use, the names of its signs and whether you marked it as expected, without command lines.

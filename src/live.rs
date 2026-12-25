@@ -702,6 +702,17 @@ impl Live {
                     all: keys.is_empty(),
                 })
             }
+            Subject::LeftOut { scan } => {
+                let r = report
+                    .filter(|r| r.time == *scan)
+                    .ok_or("There is a newer scan. Open its page to ask about that one.")?;
+                if r.warnings.left_out() == 0 {
+                    return Err("That scan left no files out.".into());
+                }
+                f(&ai::Topic::LeftOut {
+                    skipped: &crate::skipped::look(&r.warnings),
+                })
+            }
         })
     }
 }

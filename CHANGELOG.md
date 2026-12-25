@@ -2,6 +2,10 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.6.2
+
+- You can ask for a second opinion on the files a scan left out, on the page of the last scan. The agent gets the path, size, date, owner, permissions and package of each and why it was left out, never what is in it. It can say what a file probably is, not that it holds no virus.
+
 ## 0.6.1 (2026-12-25)
 
 - A city is one place on the map. The parts of it stood there as places of their own: **San Francisco (Financial District)** beside **San Francisco (South Beach)**, and Toronto twice.

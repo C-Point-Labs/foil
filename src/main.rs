@@ -32,6 +32,7 @@ mod scan;
 mod scan_cache;
 mod settings;
 mod setup;
+mod skipped;
 mod status;
 mod steam;
 mod theme;

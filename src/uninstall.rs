@@ -29,14 +29,24 @@ pub fn valid(name: &str) -> bool {
 }
 
 /// The package that owns `path`, or the sentence why there is none for
-/// Foil to offer. Asks pacman, which answers from its own database; given
-/// up on after a moment, so the window never waits on it.
+/// Foil to offer.
 pub fn owner(path: &str) -> Result<String, String> {
-    let none = || {
-        "This program was not installed as a package, so there is nothing to uninstall. If its program file is your own, move that to quarantine instead.".to_string()
-    };
+    match package_of(path, Instant::now() + Duration::from_millis(1500)) {
+        Ok(Some(package)) => Ok(package),
+        Ok(None) => Err("This program was not installed as a package, so there is nothing to uninstall. If its program file is your own, move that to quarantine instead.".into()),
+        Err(()) => Err("The package manager did not say which package this is.".into()),
+    }
+}
+
+/// The package that owns `path`; `Ok(None)` when none does, `Err` when the
+/// package manager is not there or has not answered by `until`. Asks pacman,
+/// which answers from its own database, so the window never waits on it long.
+pub fn package_of(path: &str, until: Instant) -> Result<Option<String>, ()> {
     if !path.starts_with('/') {
-        return Err(none());
+        return Ok(None);
+    }
+    if Instant::now() >= until {
+        return Err(());
     }
     let mut child = Command::new(PACMAN)
         .args(["-Qqo", "--", path])
@@ -46,8 +56,7 @@ pub fn owner(path: &str) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "Foil could not ask the package manager which package this is.".to_string())?;
-    let until = Instant::now() + Duration::from_millis(1500);
+        .map_err(|_| ())?;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -55,17 +64,16 @@ pub fn owner(path: &str) -> Result<String, String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("The package manager did not answer in time.".into());
+                return Err(());
             }
         }
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|_| "Foil could not read the package manager's answer.".to_string())?;
-    if !out.status.success() {
-        return Err(none());
-    }
-    package_from(&String::from_utf8_lossy(&out.stdout)).ok_or_else(none)
+    let out = child.wait_with_output().map_err(|_| ())?;
+    Ok(out
+        .status
+        .success()
+        .then(|| package_from(&String::from_utf8_lossy(&out.stdout)))
+        .flatten())
 }
 
 /// The package in pacman's answer: one name on a line of its own.
