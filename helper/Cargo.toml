@@ -3,7 +3,7 @@
 # this folder and can be read in one sitting.
 [package]
 name = "foil-helper"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 

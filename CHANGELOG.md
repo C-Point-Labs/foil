@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.6.0
+## 0.6.0 (2026-12-25)
 
 - Files over 100 MB are scanned too, up to 2 GB. They were skipped, so a virus only had to be made large enough to be left out. They are checked one at a time after the other files: the first scan takes longer, and after that only new and changed ones, and a part of the others each day, are checked again.
 - **Scan files up to**, under **Files** in the settings, sets how large: 100 MB, 500 MB, 1 GB or 2 GB. It needs no password. Games from Steam keep to 100 MB.
