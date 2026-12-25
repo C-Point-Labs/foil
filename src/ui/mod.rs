@@ -33,7 +33,35 @@ use inspector::{Asker, Cmd, Notice, Opinion, Page, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long a scan shows as running at the least (`App::hold_scan`).
+const SCAN_SHOWN: Duration = Duration::from_millis(900);
+
+/// Whether the window goes on showing a scan that this machine no longer
+/// reports: one asked for here that has not come back (`asked`) or whose
+/// end has not been read yet (`unread`), and any scan that has shown for
+/// less than `SCAN_SHOWN`.
+fn still_scanning(shown_for: Duration, asked: bool, unread: bool) -> bool {
+    asked || unread || shown_for < SCAN_SHOWN
+}
+
+#[cfg(test)]
+mod scan_shown_tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_over_in_a_moment_still_shows_for_a_while() {
+        let ms = Duration::from_millis;
+        // Over at once: it shows on, then gives way to how it went.
+        assert!(still_scanning(ms(40), false, false));
+        assert!(still_scanning(ms(899), false, false));
+        assert!(!still_scanning(ms(900), false, false));
+        // Not back yet, or its end not read yet: however long it shows.
+        assert!(still_scanning(ms(60_000), true, false));
+        assert!(still_scanning(ms(60_000), false, true));
+    }
+}
 
 const APP_ID: &str = "com.cpointlabs.Foil";
 /// Selection crossfade, and how long a new arc takes to draw in.
@@ -149,6 +177,8 @@ pub struct App {
     asked: RefCell<Option<inspector::Asked>>,
     /// What just happened, with an Undo when it can be taken back.
     notice: RefCell<Option<Notice>>,
+    /// How many notices were told: the same words said again are news.
+    told: Cell<u32>,
     /// The second opinion about everything shows under the stage: asked
     /// for, and not yet put away with Esc.
     overall: Cell<bool>,
@@ -177,6 +207,20 @@ pub struct App {
     scan_stopped: Cell<bool>,
     /// The scan action failed with this sentence.
     scan_error: RefCell<Option<String>>,
+    /// Since when the window shows a scan as running (`hold_scan`).
+    scan_shown: Cell<Option<Instant>>,
+    /// A scan asked for here has not come back yet.
+    scan_asked: Cell<bool>,
+    /// A scan asked for here has ended: the reading of this machine with
+    /// this number, or a later one, shows how it went.
+    scan_due: Cell<Option<u64>>,
+    /// This machine itself said a scan runs, since the last one was asked
+    /// for here: not only the window, which shows it from the click on.
+    scan_real: Cell<bool>,
+    /// The scan ended by itself: a Stop pressed after that stopped nothing.
+    scan_over: Cell<bool>,
+    /// The scan was refused and said why: its end has nothing to add.
+    scan_quiet: Cell<bool>,
     /// The Omarchy font and Hyprland's rounding, read off the main thread.
     look: RefCell<(Option<String>, Option<u32>)>,
     /// Keyboard focus is on a control of the card, the band or the line
@@ -964,12 +1008,48 @@ impl App {
                     self.render();
                 }
                 let scan = matches!(action, Action::Scan(_) | Action::ScanEverything(_));
+                if scan {
+                    // It shows at once, not when this machine is next read:
+                    // by then a small scan is over (`hold_scan`).
+                    self.scan_error.replace(None);
+                    self.scan_over.set(false);
+                    self.scan_quiet.set(false);
+                    self.scan_due.set(None);
+                    self.scan_asked.set(true);
+                    let shows = matches!(self.model.borrow().scan, ScanState::Running { .. });
+                    if !shows {
+                        self.scan_real.set(false);
+                        self.scan_shown.set(Some(Instant::now()));
+                        self.model.borrow_mut().scan = ScanState::Running {
+                            fraction: None,
+                            current: String::new(),
+                        };
+                        self.after_change();
+                    }
+                    // A folder scanned on its own says so where it was asked.
+                    if let Some(text) = text::scanning(&action) {
+                        self.tell(text, Tone::Plain, None);
+                    }
+                }
                 let weak = self.self_weak();
                 glib::spawn_future_local(async move {
                     let result = gio::spawn_blocking(move || perform(action))
                         .await
                         .unwrap_or_else(|_| Err("Foil could not do that.".into()));
                     let Some(app) = weak.upgrade() else { return };
+                    if scan {
+                        app.scan_asked.set(false);
+                        if result.is_ok() {
+                            // How it went is in the next reading of this
+                            // machine (`scan_ended`), not in one from before.
+                            app.scan_due.set(Some(app.reload_seq.get() + 1));
+                            app.scan_over.set(!app.scan_stopped.get());
+                        } else if !app.scan_real.get() {
+                            // Refused: it never ran, and says why below.
+                            app.scan_shown.set(None);
+                            app.scan_quiet.set(true);
+                        }
+                    }
                     match (done, result) {
                         (Some(done), r) => done(&app, r),
                         // A scan that failed says why at its end (`after_change`
@@ -1365,10 +1445,13 @@ impl App {
 
     /// Show one line about what just happened.
     fn tell(&self, text: impl Into<String>, tone: Tone, undo: Option<Cmd>) {
+        let nth = self.told.get().wrapping_add(1);
+        self.told.set(nth);
         self.notice.replace(Some(Notice {
             text: text.into(),
             tone,
             undo,
+            nth,
         }));
         self.render();
     }
@@ -1527,9 +1610,14 @@ impl App {
         if !was || running {
             return;
         }
+        let over = self.scan_over.replace(false);
+        if self.scan_quiet.replace(false) {
+            self.scan_stopped.set(false);
+            return;
+        }
         // Added folders have now been looked at.
         self.unscanned.borrow_mut().clear();
-        let stopped = self.scan_stopped.replace(false);
+        let stopped = self.scan_stopped.replace(false) && !over;
         // A scan of one folder says what it scanned, not what the list holds.
         let chosen = self.model.borrow().chosen_scan.clone();
         let text = if stopped {
@@ -1689,10 +1777,11 @@ impl App {
             let read = gio::spawn_blocking(model::live).await;
             let Some(app) = weak.upgrade() else { return };
             app.reloading.set(false);
-            if let Ok(m) = read
+            if let Ok(mut m) = read
                 && seq > app.applied_seq.get()
             {
                 app.applied_seq.set(seq);
+                app.hold_scan(&mut m);
                 if *app.model.borrow() != m {
                     app.model.replace(m);
                     app.after_change();
@@ -1707,6 +1796,51 @@ impl App {
                 app.reload();
             }
         });
+    }
+
+    /// A scan shows from the click that asks for it, and for at least
+    /// `SCAN_SHOWN`: a folder of a few files, or one whose files are all
+    /// unchanged since they were found clean, is scanned within a moment,
+    /// and a window that flickers, or does not move at all, tells nothing.
+    /// So `m`, as just read, keeps the scan the window shows until that
+    /// time has passed and the scan's end has been read.
+    fn hold_scan(&self, m: &mut Model) {
+        let running = matches!(m.scan, ScanState::Running { .. });
+        if running {
+            self.scan_real.set(true);
+        }
+        let Some(since) = self.scan_shown.get() else {
+            if running {
+                self.scan_shown.set(Some(Instant::now()));
+            }
+            return;
+        };
+        if running {
+            return;
+        }
+        let wait = SCAN_SHOWN.saturating_sub(since.elapsed());
+        let unread = (self.scan_due.get()).is_some_and(|seq| self.applied_seq.get() < seq);
+        if !still_scanning(since.elapsed(), self.scan_asked.get(), unread) {
+            self.scan_shown.set(None);
+            self.scan_due.set(None);
+            return;
+        }
+        m.scan = match &self.model.borrow().scan {
+            shown @ ScanState::Running { .. } => shown.clone(),
+            _ => ScanState::Running {
+                fraction: None,
+                current: String::new(),
+            },
+        };
+        // Nothing else may change before the time is up: look again then.
+        if !self.scan_asked.get() && !unread {
+            let weak = self.self_weak();
+            glib::timeout_add_local_once(wait + Duration::from_millis(20), move || {
+                if let Some(app) = weak.upgrade() {
+                    app.reload();
+                }
+            });
+        }
     }
 
     fn scan_toggle(&self) {
@@ -3616,6 +3750,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         signing_in: RefCell::new(None),
         asked: RefCell::new(None),
         notice: RefCell::new(None),
+        told: Cell::new(0),
         overall: Cell::new(false),
         anchor: RefCell::new(None),
         search: RefCell::new(None),
@@ -3629,6 +3764,12 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         known_threats: RefCell::new(None),
         scan_stopped: Cell::new(false),
         scan_error: RefCell::new(None),
+        scan_shown: Cell::new(None),
+        scan_asked: Cell::new(false),
+        scan_due: Cell::new(None),
+        scan_real: Cell::new(false),
+        scan_over: Cell::new(false),
+        scan_quiet: Cell::new(false),
         look: RefCell::new((None, None)),
         in_panel: Cell::new(false),
         unscanned: RefCell::new(Default::default()),

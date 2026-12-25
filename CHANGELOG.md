@@ -2,6 +2,18 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.4.1 (2026-12-25)
+
+### Files
+
+- A scan shows from the click that asks for it, and for about a second at the least. A folder of a few files, or one whose files are all unchanged since they were found clean, is scanned within a moment: the window used to flicker then, or not move at all and never say how it went.
+- A folder scanned on its own says so in its card, **Scanning ~/Downloads…**, and then how it went, with why it was quick when nothing had changed: those files were not scanned again. Scanned a second time, it says so a second time.
+
+### The window
+
+- What just happened stands in the card when there is one, with its Undo: at the thing it was done to, and not on the line under the sheets, which the card can stand over.
+- In a narrow window what just happened is said whole, on as many lines as it takes, and no longer cut off after one.
+
 ## 0.4.0 (2026-12-25)
 
 ### The window

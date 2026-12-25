@@ -327,6 +327,23 @@ pub fn scan_summary(m: &Model) -> String {
     out
 }
 
+/// What a scan of chosen folders says the moment it is asked for:
+/// "Scanning ~/Downloads…". A scan of the folder list says nothing: the
+/// scan button shows it.
+pub fn scanning(action: &crate::model::Action) -> Option<String> {
+    let (paths, full) = action.scan_request()?;
+    let (first, more) = paths.split_first()?;
+    let mut what = home_short(first);
+    if !more.is_empty() {
+        what = format!("{what} and {} more", more.len());
+    }
+    Some(if full {
+        format!("Scanning every file in {what} again…")
+    } else {
+        format!("Scanning {what}…")
+    })
+}
+
 /// How long a scan still needs, roughly: "about 2 min left".
 pub fn time_left(secs: u64) -> String {
     match secs {
@@ -434,6 +451,28 @@ pub fn has_word(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_of_a_chosen_folder_says_so_at_once() {
+        use crate::model::Action;
+        let one = vec!["/srv/films".to_string()];
+        assert_eq!(
+            scanning(&Action::Scan(one.clone())).as_deref(),
+            Some("Scanning /srv/films…")
+        );
+        assert_eq!(
+            scanning(&Action::ScanEverything(one)).as_deref(),
+            Some("Scanning every file in /srv/films again…")
+        );
+        let two = vec!["/srv/films".to_string(), "/srv/music".to_string()];
+        assert_eq!(
+            scanning(&Action::Scan(two)).as_deref(),
+            Some("Scanning /srv/films and 1 more…")
+        );
+        // The folder list: the scan button shows it.
+        assert_eq!(scanning(&Action::Scan(Vec::new())), None);
+        assert_eq!(scanning(&Action::StopScan), None);
+    }
 
     #[test]
     fn remote_ports_and_sizes_read_in_plain_words() {

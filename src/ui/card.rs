@@ -152,6 +152,15 @@ pub struct Scene {
     pub on_stage: bool,
 }
 
+impl Scene {
+    /// What just happened, when the card says it: there is a card, standing
+    /// at the thing itself. Without one, and in a narrow window, where the
+    /// card lies under the line, the line says it.
+    pub fn said_in_card(&self) -> Option<&Notice> {
+        (self.notice.as_ref()).filter(|_| self.page.is_some() && !self.on_stage && !self.stacked)
+    }
+}
+
 /// What the drawing over the page shows: the line from a thing to its
 /// card, and the numbers of an answer's points at the things they name.
 pub struct Marks {
@@ -190,11 +199,16 @@ pub struct Deck {
     pub foot: gtk::Box,
     /// How wide the line was when the card was last laid out.
     seen_wide: Cell<i32>,
+    /// The notice the card showed last (`Notice::nth`).
+    said_nth: Cell<u32>,
     /// What the line shows at rest; the window fills it.
     pub rest: gtk::Box,
     pub search: gtk::SearchEntry,
     said: gtk::Box,
     said_room: gtk::ScrolledWindow,
+    /// What just happened, whole, in a narrow window: on as many lines as
+    /// it takes, where `said` keeps to one.
+    told: gtk::Box,
     tail: gtk::Box,
     band_card: gtk::Box,
     band_ask: gtk::Box,
@@ -512,6 +526,9 @@ impl Deck {
         said_room.set_child(Some(&said));
         said_room.set_visible(false);
         line.append(&said_room);
+        let told = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        told.set_visible(false);
+        line.append(&told);
         let rest = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         rest.set_hexpand(true);
         line.append(&rest);
@@ -588,10 +605,12 @@ impl Deck {
             line,
             foot,
             seen_wide: Cell::new(0),
+            said_nth: Cell::new(0),
             rest,
             search,
             said,
             said_room,
+            told,
             tail,
             band_card,
             band_ask,
@@ -718,7 +737,11 @@ impl Deck {
         {
             self.details.set(false);
         }
+        // What just happened stands in the card when there is one: at the
+        // thing it was done to, where the eye is, and not on the line the
+        // card may stand over.
         let card_same = !dirty
+            && old.said_in_card() == s.said_in_card()
             && old.page == s.page
             && old.acts == s.acts
             && old.art == s.art
@@ -885,6 +908,10 @@ impl Deck {
             body.append(&i);
         }
 
+        if let Some(n) = s.said_in_card() {
+            body.append(&self.said_here(app, n));
+        }
+
         let verbs = self.verbs(app, s, d);
         if s.stacked {
             // Name on the left, the drawing beside it, the verbs under both.
@@ -902,6 +929,40 @@ impl Deck {
         }
         root.append(&verbs);
         root
+    }
+
+    /// What just happened, in the card: the sentence whole, on as many
+    /// lines as it takes, with its Undo. Said again, it comes up again.
+    fn said_here(&self, app: &App, n: &Notice) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("foil-card-said");
+        row.add_css_class(n.tone.class());
+        let t = para(&n.text, &["foil-notice", n.tone.class()]);
+        t.set_hexpand(true);
+        selectable(&t);
+        row.append(&t);
+        if let Some(cmd) = &n.undo {
+            let u = quiet("Undo", Some("u"), "Take it back (u)");
+            u.set_valign(gtk::Align::Start);
+            let weak = app.self_weak();
+            let cmd = cmd.clone();
+            u.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.run(cmd.clone());
+                }
+            });
+            row.append(&u);
+        }
+        if matches!(n.tone, Tone::Warn | Tone::Bad) {
+            let text = n.text.clone();
+            let c = copy_button("message", move || text.clone());
+            c.set_valign(gtk::Align::Start);
+            row.append(&c);
+        }
+        if self.said_nth.replace(n.nth) != n.nth {
+            fade_in(&row);
+        }
+        row
     }
 
     /// The small drawing of a card, from its data.
@@ -1541,6 +1602,7 @@ impl Deck {
     /// the thing picked in a few facts; at rest, what the window fills in.
     fn say(&self, app: &App, s: &Scene) {
         clear(&self.said);
+        clear(&self.told);
         clear(&self.tail);
         self.search.set_visible(s.search.is_some());
         let run = |b: &gtk::Button, cmd: Cmd| {
@@ -1572,12 +1634,20 @@ impl Deck {
                 });
                 self.said.append(&b);
             }
-        } else if let Some(n) = &s.notice {
-            let t = label(&n.text, &["foil-notice", n.tone.class()]);
-            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            t.set_tooltip_text(Some(&n.text));
+        } else if let Some(n) = s.notice.as_ref().filter(|_| s.said_in_card().is_none()) {
+            // Whole: on one line where it has the width, on as many as it
+            // takes in a narrow window, where the line stands on its own.
+            let t = if s.stacked {
+                para(&n.text, &["foil-notice", n.tone.class()])
+            } else {
+                let t = label(&n.text, &["foil-notice", n.tone.class()]);
+                t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                t.set_tooltip_text(Some(&n.text));
+                t
+            };
+            let said = if s.stacked { &self.told } else { &self.said };
             selectable(&t);
-            self.said.append(&t);
+            said.append(&t);
             if let Some(cmd) = &n.undo {
                 let u = quiet("Undo", Some("u"), "Take it back (u)");
                 run(&u, cmd.clone());
@@ -1705,8 +1775,10 @@ impl Deck {
             }
         }
         let said = self.said.first_child().is_some();
+        let told = self.told.first_child().is_some();
         self.said_room.set_visible(said);
-        self.rest.set_visible(!said && s.search.is_none());
+        self.told.set_visible(told);
+        self.rest.set_visible(!said && !told && s.search.is_none());
         self.tail.set_visible(self.tail.first_child().is_some());
     }
 
@@ -2019,4 +2091,34 @@ pub fn art_of(app: &App, m: &Model, t: Option<&Target>, d: &Detail) -> Art {
         _ => {}
     }
     art
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_just_happened_stands_in_the_card_when_there_is_one() {
+        let notice = Notice {
+            text: "Scanned ~/Downloads: 2 files, no threats.".into(),
+            tone: Tone::Plain,
+            undo: None,
+            nth: 1,
+        };
+        let mut s = Scene {
+            notice: Some(notice.clone()),
+            ..Scene::default()
+        };
+        // Nothing picked: the line under the stage says it.
+        assert_eq!(s.said_in_card(), None);
+        s.page = Some(Detail::default());
+        assert_eq!(s.said_in_card(), Some(&notice));
+        // A narrow window: the card lies under the line, which says it.
+        s.stacked = true;
+        assert_eq!(s.said_in_card(), None);
+        // Drawn on the stage itself: no card to say it in.
+        s.stacked = false;
+        s.on_stage = true;
+        assert_eq!(s.said_in_card(), None);
+    }
 }

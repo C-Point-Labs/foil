@@ -727,6 +727,12 @@ button.foil-b.foil-square { min-width: 28px; padding: 0; }
 }
 .pri .foil-key { color: inherit; border-color: currentColor; opacity: 0.8; }
 .foil-notice.warn { color: @foil_warn; }
+.foil-card-said { margin-top: 2px; padding: 5px 8px; border-left: 2px solid @foil_accent; background: alpha(@foil_accent, 0.08); }
+.foil-card-said.warn { border-left-color: @foil_warn; background: alpha(@foil_warn, 0.08); }
+.foil-card-said.bad { border-left-color: @foil_bad; background: alpha(@foil_bad, 0.08); }
+.foil-card-said .foil-notice { color: @foil_strong; }
+.foil-card-said .foil-notice.warn { color: @foil_warn; }
+.foil-card-said .foil-notice.bad { color: @foil_bad; }
 .foil-notice.bad { color: @foil_bad; }
 .foil-code { border-top: 1px solid @foil_hair; border-bottom: 1px solid @foil_hair; padding: 2px 0 2px 2px; }
 .foil-code + .foil-code { border-top: none; }

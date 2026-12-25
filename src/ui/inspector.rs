@@ -406,6 +406,9 @@ pub struct Notice {
     pub text: String,
     pub tone: Tone,
     pub undo: Option<Cmd>,
+    /// Which notice of this window it is: the same words said a second
+    /// time are another notice, and show as one.
+    pub nth: u32,
 }
 
 /// Who a second opinion comes from: the agent in use, by its display name.
