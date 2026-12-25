@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.6.2
+## 0.6.2 (2026-12-26)
 
 - You can ask for a second opinion on the files a scan left out, on the page of the last scan. The agent gets the path, size, date, owner, permissions and package of each and why it was left out, never what is in it. It can say what a file probably is, not that it holds no virus.
 
