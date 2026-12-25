@@ -11,7 +11,7 @@ and your files, as three sheets in one window.
 
 [![CI](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml/badge.svg)](https://github.com/C-Point-Labs/foil/actions/workflows/ci.yml)
 
-<img src="docs/img/overview.webp" alt="Foil's window: a map of the places this computer talks to, above a sheet of running programs, above a sheet of scanned files, with the last 24 hours below and what needs attention on the right">
+<img src="docs/img/overview.webp" alt="Foil's window: a map of the places this computer talks to, above a sheet of running programs, above a sheet of scanned files, with the last 24 hours below">
 
 </div>
 
@@ -41,20 +41,20 @@ Three sheets stand above each other, and threads tie them together: from a progr
 | `2` | **Programs** | Every running program: a pillar as tall as its processor use, red when it shows signs of malware. |
 | `3` | **Files** | Your folders, scanned with ClamAV. A scan sweeps across the sheet; a threat stands out in red. |
 
-Above them, one sentence says whether this computer is all right. Below, the last 24 hours. On the right, what needs you, each with the one thing Foil can do about it.
+Above them, one sentence says whether this computer is all right. Below, the last 24 hours. A click on a thing puts a card at that thing: what it is, and what Foil can do about it.
 
 <table>
 <tr>
 <td width="50%"><img src="docs/img/scan.webp" alt="A scan sweeping across the files sheet, with the folder being scanned and how far it is"></td>
-<td width="50%"><img src="docs/img/process-page.webp" alt="A suspicious program picked: its pillar in red, the thread to its program file, and its page with what Foil found"></td>
+<td width="50%"><img src="docs/img/process-page.webp" alt="A suspicious program picked: its pillar in red, the thread to its program file, and its card with what Foil found"></td>
 </tr>
 <tr>
 <td align="center">A scan in progress</td>
 <td align="center">A suspicious program, and why</td>
 </tr>
 <tr>
-<td><img src="docs/img/selected.webp" alt="A place picked on the map: only the programs that talk to it stay lit, and its page lists the addresses"></td>
-<td><img src="docs/img/confirm.webp" alt="The page that asks before Foil changes anything: what happens in plain words, and the exact firewall rule"></td>
+<td><img src="docs/img/selected.webp" alt="A place picked on the map: only the programs that talk to it stay lit, and its card shows who talks to it"></td>
+<td><img src="docs/img/confirm.webp" alt="The band that asks before Foil changes anything: what happens in plain words, and the exact firewall rule"></td>
 </tr>
 <tr>
 <td align="center">A place, and who talks to it</td>

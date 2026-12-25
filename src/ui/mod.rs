@@ -8,6 +8,7 @@
 mod answer;
 mod attention;
 mod canvas;
+mod card;
 mod demo;
 mod fit;
 mod glyph;
@@ -28,7 +29,7 @@ use adw::prelude::*;
 use attention::{Decision, Triage};
 use canvas::Canvas;
 use gtk::{gio, glib};
-use inspector::{Asker, Cmd, Extra, Notice, Opinion, Page, Tone};
+use inspector::{Asker, Cmd, Notice, Opinion, Page, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -68,32 +69,40 @@ pub enum Target {
     Check(crate::status::Kind),
     /// What Foil did: every scan with what set it off, newest first.
     Activity,
+    /// One thing Foil did, by when (seconds since 1970): a mark on the
+    /// timeline's own lane.
+    Did(u64),
     /// What Foil checks and how, and what it does not.
     Coverage,
     /// A running program, by `procs::Program::key`.
     Process(String),
     /// Every running program, those with a sign first.
     Programs,
+    /// The network sheet as a list: every place, the open ports, what
+    /// Foil blocked.
+    Network,
+    /// The files sheet as a list: the scanned folders, the last scan, the
+    /// quarantine.
+    Files,
+    /// Foil itself: which one this is, what it did and checks, updating
+    /// and removing it.
+    Foil,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// The inspector is a wider column on the right.
-    Huge,
-    /// The inspector is a column on the right.
+    /// The drawings fill the window; what is picked gets a card at the
+    /// thing itself.
     Wide,
-    /// The inspector is a narrower column (380 px).
-    Mid,
-    /// The narrowest column (340 px); the drawings' labels may go under them.
-    Snug,
-    /// Everything stacked; the inspector slides in over the right side.
+    /// No room beside a thing: the drawings keep their size, the page
+    /// scrolls, and the card is a band between the stage and the timeline.
     Narrow,
-    /// So narrow that the sliding inspector takes the full width.
+    /// So narrow that the top bar's key hints give way too.
     Tiny,
 }
 
 impl Mode {
-    /// Everything in one column, the attention list part of the page.
+    /// The page scrolls and the card is a band.
     fn stacked(self) -> bool {
         matches!(self, Mode::Narrow | Mode::Tiny)
     }
@@ -140,13 +149,13 @@ pub struct App {
     asked: RefCell<Option<inspector::Asked>>,
     /// What just happened, with an Undo when it can be taken back.
     notice: RefCell<Option<Notice>>,
-    /// The overview's "Folders (n)" list is open.
-    folders_open: Cell<bool>,
-    /// The overview's "Places (n)" list is open.
-    places_open: Cell<bool>,
-    /// The overview's "Quarantine (n)" list is open.
-    quarantine_open: Cell<bool>,
-    /// What is typed in the side panel's search field, while it is open.
+    /// The second opinion about everything shows under the stage: asked
+    /// for, and not yet put away with Esc.
+    overall: Cell<bool>,
+    /// What the card is about now: the thing picked, or the one a review
+    /// stands at.
+    anchor: RefCell<Option<Target>>,
+    /// What is typed in the search field under the stage, while it is open.
     search: RefCell<Option<String>>,
     /// A model is being read off the main thread; another is wanted after it.
     reloading: Cell<bool>,
@@ -170,8 +179,8 @@ pub struct App {
     scan_error: RefCell<Option<String>>,
     /// The Omarchy font and Hyprland's rounding, read off the main thread.
     look: RefCell<(Option<String>, Option<u32>)>,
-    /// Keyboard focus is on a control in the inspector (Tab got there):
-    /// Enter and Space then press that control.
+    /// Keyboard focus is on a control of the card, the band or the line
+    /// (Tab got there): Enter and Space then press that control.
     in_panel: Cell<bool>,
     /// Folders added in this run that no scan has looked at yet.
     unscanned: RefCell<std::collections::HashSet<String>>,
@@ -183,12 +192,7 @@ pub struct App {
     /// Actions waiting to be carried out, one at a time.
     queue: RefCell<std::collections::VecDeque<(Action, Option<Done>)>>,
     busy: Cell<bool>,
-    /// The sliding inspector is open (when it is not a column).
-    drawer: Cell<bool>,
-    /// The overview's "Expected (n)" list is open.
-    expected_open: Cell<bool>,
-    /// When something was last picked, so the click that picked it does not
-    /// also close the sliding inspector.
+    /// When something was last picked.
     picked_at: Cell<i64>,
     /// The last key pressed moves keyboard focus (Tab, an arrow): only then
     /// may a focus ring show. Alt alone must not bring one up.
@@ -217,11 +221,14 @@ struct Widgets {
     scan_slow: gtk::Label,
     /// Beside it, while files are left out ("3 skipped").
     scan_skipped: gtk::Label,
-    drawer: gtk::Revealer,
-    drawer_box: gtk::Box,
-    /// The attention list as part of the page, when everything is stacked.
-    list: inspector::Inspector,
-    legend: gtk::FlowBox,
+    /// The card at what is picked, the line under the stage and the band
+    /// over it.
+    deck: card::Deck,
+    /// Over the drawings: where the card and the marks stand.
+    over: gtk::Overlay,
+    /// The stage and the timeline, one above the other.
+    left: gtk::Box,
+    legend: gtk::Box,
     /// What `legend` shows now, so it is rebuilt only when that changes.
     legend_key: RefCell<String>,
     time_summary: fit::Facts,
@@ -231,24 +238,16 @@ struct Widgets {
     /// DB-IP's credit, shown while located places are.
     credit: gtk::Label,
     canvases: Vec<Canvas>,
-    inspector: inspector::Inspector,
     keys: gtk::Box,
     prefs: prefs::Prefs,
     /// The window's background, alone: its opacity is a setting.
     bg_css: gtk::CssProvider,
     /// The opacity `bg_css` holds now.
     opacity: Cell<u8>,
-    /// Everything under the settings sheet.
-    page: gtk::Box,
     gear: gtk::Button,
-    main: gtk::Box,
     row: gtk::Box,
     time_panel: gtk::Box,
     mode: Cell<Option<Mode>>,
-    /// The side panel's left edge, to drag.
-    grip: gtk::Box,
-    /// The width the user is dragging the side panel to, until it is kept.
-    dragging: Cell<Option<i32>>,
     top_bar: gtk::Box,
     top: gtk::Box,
     tools: gtk::Box,
@@ -362,10 +361,10 @@ fn notifications(gapp: &adw::Application, app: &Rc<App>) {
 /// (for screenshots of a window on a hidden workspace, which gets no frames).
 /// Slide the drawer in or out. A closed drawer must not take the pointer:
 /// at the smallest size it spans the whole window, over the drawings.
-fn show_drawer(d: &gtk::Revealer, open: bool) {
-    d.set_reveal_child(open);
-    d.set_can_target(open);
-}
+/// At rest, where the scan's path stands while one runs: what the window
+/// answers to.
+const HINT: &str =
+    "Click a place, a program, a folder or a moment on the timeline. Press ? for keys.";
 
 thread_local! {
     /// The Motion setting in force: transitions and the sheets sliding apart.
@@ -397,6 +396,16 @@ impl App {
         // Picking something else leaves a review.
         if !same && self.reviewing_other(&t) {
             self.triage.replace(None);
+        }
+        // A thing on the sheet that lies flat: the sheet stays as it is,
+        // and Esc goes back to it.
+        if !same
+            && let Some(sheet) = self.flat()
+            && t != sheet
+            && sheet_of(&t) == Some(sheet.clone())
+        {
+            self.select_from(Some(t), vec![sheet]);
+            return;
         }
         self.select(if same { None } else { Some(t) });
     }
@@ -433,6 +442,9 @@ impl App {
             let d = inspector::detail(m, t)?;
             let name = match t {
                 Target::Programs => "programs".into(),
+                Target::Network => "network".into(),
+                Target::Files => "files".into(),
+                Target::Foil => "Foil".into(),
                 _ => d.title,
             };
             Some((name, t.clone()))
@@ -445,6 +457,39 @@ impl App {
             .borrow()
             .as_ref()
             .is_some_and(|tr| tr.current().map(|i| i.target()).as_ref() != Some(t))
+    }
+
+    /// A click on bare ground, beside the card: what stood over the
+    /// drawings goes away, the settings first. A sheet that lies flat stays
+    /// flat. An agent that is writing is left to write.
+    pub fn click_away(&self) {
+        if self.prefs_open() {
+            self.close_prefs();
+            return;
+        }
+        if self.asking() || self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
+            return;
+        }
+        let sheet = self.flat();
+        let sel = self.sel.borrow().clone();
+        if self.triage.replace(None).is_some() {
+            self.select(None);
+            self.render();
+        } else if self.notice.replace(None).is_some() && sel.is_none() {
+            self.render();
+        } else if sel.is_some() && sel == sheet {
+            // Nothing stands over a plan but the plan itself.
+            if self.asked.replace(None).is_some() {
+                self.render();
+            }
+        } else if sel.is_some() {
+            match sheet {
+                Some(sheet) => self.select_from(Some(sheet), Vec::new()),
+                None => self.select(None),
+            }
+        } else if self.overall.replace(false) {
+            self.render();
+        }
     }
 
     pub fn select(&self, t: Option<Target>) {
@@ -465,13 +510,18 @@ impl App {
         }
         let t = t.map(|t| attention::canonical(&self.model.borrow(), t));
         if t.is_some() {
-            self.drawer.set(true);
+            // A thing was asked for: the settings make way for it.
+            self.close_prefs();
         }
         if *self.sel.borrow() == t {
             self.render();
             return;
         }
         self.notice.replace(None);
+        // Another thing: its card starts folded.
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.deck.reset();
+        }
         self.last_seen.replace(match &t {
             Some(Target::Process(key)) => self.model.borrow().processes.find(key).cloned(),
             _ => None,
@@ -483,10 +533,10 @@ impl App {
         self.prev_sel.replace(old);
         self.fade_start.set(now_us());
         self.render();
-        // Stacked, the sliding inspector covers part of the page: bring
-        // what it is about into view, once the page has its new layout.
+        // Stacked, the page scrolls: bring what was picked into view, once
+        // the page has its new layout.
         if let Some(t) = t.clone()
-            && self.sliding()
+            && self.stacked()
         {
             let weak = self.self_weak();
             glib::idle_add_local_once(move || {
@@ -507,9 +557,14 @@ impl App {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
         let (canvas, span) = match t {
-            Target::Place(_) | Target::Folder(_) | Target::Process(_) | Target::Programs => {
-                (&w.canvases[0], None)
-            }
+            Target::Place(_)
+            | Target::Folder(_)
+            | Target::Process(_)
+            | Target::Programs
+            | Target::Network
+            | Target::Files => (&w.canvases[0], None),
+            // Not something drawn.
+            Target::Foil | Target::Activity | Target::Coverage | Target::Check(_) => return,
             Target::Port(_) => (&w.canvases[1], timeline::lane_span(self, t)),
             _ => (&w.canvases[1], None),
         };
@@ -838,9 +893,8 @@ impl App {
 
     /// Carry out an action; `done` gets the data layer's answer.
     fn act_then(&self, action: Action, done: Option<Done>) {
-        // The answer appears in the inspector: make sure it is in view.
-        if matches!(action, Action::Explain(_)) {
-            self.drawer.set(true);
+        if matches!(action, Action::Explain(Subject::Overview)) {
+            self.overall.set(true);
         }
         if self.demo {
             let subject = match &action {
@@ -1076,15 +1130,89 @@ impl App {
         self.w.borrow().as_ref().is_some_and(|w| w.prefs.is_open())
     }
 
-    /// The settings sheet, over the dimmed window. Nothing under it takes
-    /// focus while it is open.
-    fn open_prefs(&self) {
-        let w = self.w.borrow();
-        let Some(w) = w.as_ref() else { return };
-        w.keys.set_visible(false);
-        w.prefs.sync(&self.model.borrow());
-        w.page.set_can_focus(false);
-        w.prefs.open();
+    /// The settings of one part of the window, as a card at that part: the
+    /// stage stays in view and in use beside them.
+    fn open_prefs(&self, part: prefs::Part) {
+        {
+            let w = self.w.borrow();
+            let Some(w) = w.as_ref() else { return };
+            w.keys.set_visible(false);
+            w.prefs.sync(&self.model.borrow());
+            if part == prefs::Part::Foil {
+                w.prefs.look_again();
+            }
+            w.prefs.open(part);
+            self.place_prefs(w, part);
+        }
+        self.render();
+    }
+
+    /// Whose settings `,` opens: those of the sheet in view or of what is
+    /// picked on it, Foil's own otherwise.
+    fn prefs_here(&self) -> prefs::Part {
+        match self.sel.borrow().as_ref() {
+            Some(Target::Network | Target::Place(_) | Target::Address(_) | Target::Port(_)) => {
+                prefs::Part::Network
+            }
+            Some(Target::Files | Target::Folder(_) | Target::Quarantined(_)) => prefs::Part::Files,
+            Some(Target::Bucket(_) | Target::Scan(_) | Target::Signatures) => prefs::Part::History,
+            _ => prefs::Part::Foil,
+        }
+    }
+
+    /// Put the settings where their part is drawn: beside the sheet's
+    /// name, over the timeline's head, or under the gear.
+    fn place_prefs(&self, w: &Widgets, part: prefs::Part) {
+        let root = &w.prefs.root;
+        let Some(host) = root.parent() else { return };
+        let stacked = w.mode.get().is_some_and(|m| m.stacked());
+        for set in [
+            gtk::Widget::set_margin_start,
+            gtk::Widget::set_margin_end,
+            gtk::Widget::set_margin_top,
+            gtk::Widget::set_margin_bottom,
+        ] {
+            set(root.upcast_ref(), 0);
+        }
+        let at = match part {
+            prefs::Part::Network => Some(Target::Network),
+            prefs::Part::Files => Some(Target::Files),
+            _ => None,
+        };
+        let spot = at.filter(|_| !stacked).and_then(|t| {
+            let c = &w.canvases[0];
+            let (x, y) = c.spot_of(&t)?;
+            let p = c.compute_point(&host, &gtk::graphene::Point::new(x as f32, y as f32))?;
+            Some((p.x() as i32, p.y() as i32))
+        });
+        let top = w.top_bar.height() + 8;
+        match (part, spot) {
+            (_, Some((_, y))) => {
+                // At the window's left edge, where the sheets' names
+                // stand: over its own name, off the sheet itself.
+                let h = root.measure(gtk::Orientation::Vertical, 372).1;
+                root.set_halign(gtk::Align::Start);
+                root.set_valign(gtk::Align::Start);
+                root.set_margin_start(16);
+                root.set_margin_top((y - 30).clamp(top, (host.height() - h - 12).max(top)));
+            }
+            (prefs::Part::History, None) if !stacked => {
+                root.set_halign(gtk::Align::Start);
+                root.set_valign(gtk::Align::End);
+                root.set_margin_start(24);
+                root.set_margin_bottom((w.time_panel.height() - 12).max(8));
+            }
+            _ => {
+                root.set_halign(if w.mode.get() == Some(Mode::Tiny) {
+                    gtk::Align::Fill
+                } else {
+                    gtk::Align::End
+                });
+                root.set_valign(gtk::Align::Start);
+                root.set_margin_top(top);
+                root.set_margin_end(12);
+            }
+        }
     }
 
     /// End this Foil so the new one can open in its place: a scan in
@@ -1098,14 +1226,9 @@ impl App {
     }
 
     fn close_prefs(&self) {
-        let w = self.w.borrow();
-        let Some(w) = w.as_ref() else { return };
-        if !w.prefs.is_open() {
-            return;
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.prefs.close();
         }
-        w.prefs.close();
-        w.page.set_can_focus(true);
-        w.gear.grab_focus();
     }
 
     /// The ports marked as expected now, to give them back after "Forget".
@@ -1184,30 +1307,33 @@ impl App {
                     app.toggle_hl(&name);
                 }
             });
-            // Flush left in its (equal) column, so the squares line up.
-            b.set_halign(gtk::Align::Start);
             w.legend.append(&b);
         }
-        if let Some(b) = w.legend.parent() {
-            b.set_visible(w.legend.first_child().is_some());
-        }
+        w.legend.set_visible(w.legend.first_child().is_some());
     }
 
     /// The settings that change how the window itself looks and moves.
     fn apply_settings(&self, w: &Widgets, m: &Model) {
         MOTION.with(|c| c.set(m.settings.motion));
         let op = m.settings.background_opacity;
-        canvas::pen::set_area_alpha(op as f64 / 100.0);
         if w.opacity.get() != op {
             w.opacity.set(op);
-            let a = op as f64 / 100.0;
+            // A light theme lets less through for the same setting, and
+            // frosts the stage as well.
+            let light = !self.tones.get().dark;
+            let a = window_alpha(op, light);
+            canvas::pen::set_area_alpha(a);
             // The stage is clear glass; where there is text to read (the
-            // verdict, the side panel, the 24 hours) the glass is frosted,
-            // so it stays readable over whatever is behind.
-            let frost = if op < 100 {
-                "window.foil-window .foil-frost { background-color: alpha(@window_bg_color, 0.55); }\n"
-            } else {
-                ""
+            // verdict, the 24 hours) the glass is frosted, so it stays
+            // readable over whatever is behind.
+            let frost = match (op < 100, light) {
+                (false, _) => "",
+                (true, false) => {
+                    "window.foil-window .foil-frost { background-color: alpha(@window_bg_color, 0.55); }\n"
+                }
+                (true, true) => {
+                    "window.foil-window .foil-frost, window.foil-window .foil-stage { background-color: alpha(@window_bg_color, 0.55); }\n"
+                }
             };
             w.bg_css.load_from_string(&format!(
                 "window.foil-window {{ background-color: alpha(@window_bg_color, {a:.2}); }}\n{frost}"
@@ -1227,16 +1353,7 @@ impl App {
             for c in &w.canvases {
                 c.redraw();
             }
-            w.inspector.redraw();
-            w.list.redraw();
-        }
-        // The side panel as wide as it was dragged, or its usual width.
-        if let Some(mode) = w.mode.get()
-            && !mode.stacked()
-            && w.dragging.get().is_none()
-        {
-            w.inspector
-                .set_width(side_width(mode, m.settings.side_width, w.window.width()));
+            w.deck.redraw();
         }
         if w.prefs.is_open() {
             w.prefs.sync(m);
@@ -1250,7 +1367,6 @@ impl App {
             tone,
             undo,
         }));
-        self.drawer.set(true);
         self.render();
     }
 
@@ -1534,7 +1650,7 @@ impl App {
                 self.picked_at.set(now_us());
                 self.select(Some(t));
             }
-            None => self.open_overview(),
+            None => self.start_review(),
         }
     }
 
@@ -1598,12 +1714,6 @@ impl App {
 
     /// Open one list of the overview and fold the others, so the one asked
     /// for (by a key, or a click on its sheet) is in view and not below them.
-    fn open_only(&self, list: &Cell<bool>) {
-        for l in [&self.places_open, &self.folders_open, &self.quarantine_open] {
-            l.set(std::ptr::eq(l, list));
-        }
-    }
-
     /// q: quit, but ask first while a scan runs.
     fn quit(&self) {
         let running = matches!(self.model.borrow().scan, ScanState::Running { .. });
@@ -1629,14 +1739,21 @@ impl App {
         }
     }
 
-    /// Enter: open the focused thing, or run the shown Enter action.
+    /// Enter: open the focused thing, run the shown Enter action, or go
+    /// into what is picked: its card unfolds what is inside.
     fn enter(&self) {
         let focus = self.focus.borrow().clone();
         if focus.is_some() && focus != *self.sel.borrow() {
             self.select(focus);
             return;
         }
-        self.key_action("Enter");
+        if self.key_action("Enter") || self.asked.borrow().is_some() {
+            return;
+        }
+        let unfolded = (self.w.borrow().as_ref()).is_some_and(|w| w.deck.toggle_first());
+        if unfolded {
+            self.render();
+        }
     }
 
     /// a: ask for a second opinion on what is shown, or about everything.
@@ -1682,12 +1799,18 @@ impl App {
         );
     }
 
-    /// What the inspector shows now.
+    /// What the window answers to now: a question waiting for a yes, or
+    /// the page of what is picked.
     fn page(&self) -> Page {
-        let m = self.model.borrow();
         if let Some(p) = self.asked.borrow().as_ref() {
             return Page::Detail(inspector::confirmation(p));
         }
+        self.base_page()
+    }
+
+    /// The page of what is picked or reviewed, whatever is asked about it.
+    fn base_page(&self) -> Page {
+        let m = self.model.borrow();
         if let Some(t) = self.triage.borrow().as_ref() {
             return Page::Detail(inspector::triage(&m, t));
         }
@@ -1728,7 +1851,7 @@ impl App {
                     Page::Detail(d)
                 }
                 (_, _, Some(q)) => Page::Detail(inspector::search_page(&m, q)),
-                _ => Page::Overview(self.overview(&m)),
+                _ => Page::Overview(inspector::overview(&m)),
             },
         }
     }
@@ -1738,21 +1861,10 @@ impl App {
         self.search.borrow().is_some()
     }
 
-    /// `/` or Ctrl+F: open the search field in the side panel, or go back
-    /// to it from a page opened from it, with what was typed selected.
+    /// `/` or Ctrl+F: the search field on the line under the stage, or back
+    /// to it from a thing opened from it.
     fn open_search(&self) {
         if self.asked.borrow().as_ref().is_some_and(|p| p.busy) {
-            return;
-        }
-        // On a list with a filter of its own, that is what is searched.
-        if self.asked.borrow().is_none()
-            && self.triage.borrow().is_none()
-            && self
-                .w
-                .borrow()
-                .as_ref()
-                .is_some_and(|w| w.inspector.focus_filter())
-        {
             return;
         }
         self.asked.replace(None);
@@ -1760,28 +1872,25 @@ impl App {
         if self.search.borrow().is_none() {
             self.search.replace(Some(String::new()));
         }
-        self.drawer.set(true);
         self.focus.replace(None);
         self.in_panel.set(false);
         self.select(None);
-        if let Some(w) = self.w.borrow().as_ref() {
-            w.inspector.set_searching(true);
-            w.inspector.search.grab_focus();
-        }
         self.render();
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.deck.search.grab_focus();
+        }
     }
 
-    /// Close the search: the field empties and the overview is back.
+    /// Close the search: the field empties and the line is the line again.
     fn close_search(&self) {
         self.search.replace(None);
-        let window = self.w.borrow().as_ref().map(|w| {
-            w.inspector.set_searching(false);
-            w.window.clone()
-        });
+        let window = self.w.borrow().as_ref().map(|w| w.window.clone());
         if let Some(win) = window {
             gtk::prelude::GtkWindowExt::set_focus(&win, None::<&gtk::Widget>);
         }
-        self.drawer.set(false);
+        if let Some(w) = self.w.borrow().as_ref() {
+            w.deck.search.set_text("");
+        }
         self.select(None);
         self.render();
     }
@@ -1816,40 +1925,36 @@ impl App {
         }
     }
 
-    /// Down from the field: into the rows found, as Tab would.
+    /// Down from the field: into what was found, as Tab would.
     fn search_into_rows(&self) {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
-        if w.inspector.root.child_focus(gtk::DirectionType::TabForward) {
+        if w.deck.line.child_focus(gtk::DirectionType::TabForward) {
             w.window.set_focus_visible(true);
             self.in_panel.set(true);
         }
     }
 
-    /// The overview as the side panel shows it: with the folds as they
-    /// are. Before the first scan its "No scan yet" row asks for one.
-    fn overview(&self, m: &Model) -> inspector::Overview {
-        inspector::overview(m, self.folds())
-    }
-
-    /// The overview's folds as they are now.
-    fn folds(&self) -> inspector::Folds {
-        inspector::Folds {
-            expected: self.expected_open.get(),
-            folders: self.folders_open.get(),
-            places: self.places_open.get(),
-            quarantine: self.quarantine_open.get(),
-        }
-    }
-
     /// A key pressed: run the shown action bound to it, if there is one.
     fn key_action(&self, key: &str) -> bool {
-        let Page::Detail(d) = self.page() else {
-            return false;
+        let cmd = if self.asked.borrow().is_some() {
+            match self.page() {
+                Page::Detail(d) => d.actions.into_iter().find(|a| a.key == key).map(|a| a.cmd),
+                Page::Overview(_) => None,
+            }
+        } else {
+            self.w.borrow().as_ref().and_then(|w| {
+                let scene = w.deck.scene();
+                scene
+                    .acts
+                    .iter()
+                    .find(|a| a.key == key)
+                    .map(|a| a.cmd.clone())
+            })
         };
-        match d.actions.into_iter().find(|a| a.key == key) {
-            Some(a) => {
-                self.run(a.cmd);
+        match cmd {
+            Some(cmd) => {
+                self.run(cmd);
                 true
             }
             None => false,
@@ -1885,22 +1990,6 @@ impl App {
                 self.picked_at.set(now_us());
                 self.select(Some(t));
             }
-            Cmd::TogglePlaces => {
-                self.places_open.set(!self.places_open.get());
-                self.render();
-            }
-            Cmd::OpenPlaces => {
-                self.open_only(&self.places_open);
-                self.open_overview();
-                // With no places there is no list to open: say so.
-                if self.model.borrow().places.is_empty() {
-                    self.tell(
-                        "Nothing on this computer is connected to the internet right now.",
-                        Tone::Plain,
-                        None,
-                    );
-                }
-            }
             Cmd::Reveal(p) => self.reveal_file(&p),
             Cmd::Do(Action::ResetFolders) => {
                 self.act_then(
@@ -1927,30 +2016,28 @@ impl App {
             }
             Cmd::Undo => self.undo(),
             Cmd::Back => self.back(),
-            Cmd::Review => self.start_review(),
-            Cmd::ToggleExpected => self.toggle_expected_list(),
+            Cmd::Sheets => {
+                // An agent that is still answering is not cut off by it.
+                let busy = self.asked.borrow().as_ref().is_some_and(|p| p.busy);
+                if !busy && self.flat().is_some() {
+                    self.asked.replace(None);
+                    self.select(None);
+                }
+            }
+            Cmd::Attention | Cmd::Review => self.start_review(),
             Cmd::ToggleLinked(head) => {
                 if let Some(w) = self.w.borrow().as_ref() {
-                    w.inspector.toggle_linked(&head);
+                    w.deck.toggle_group(&head);
                 }
                 self.render();
             }
-            Cmd::ToggleFolders => {
-                self.folders_open.set(!self.folders_open.get());
+            Cmd::Details => {
+                if let Some(w) = self.w.borrow().as_ref() {
+                    w.deck.toggle_details();
+                }
                 self.render();
             }
-            Cmd::ToggleQuarantine => {
-                self.quarantine_open.set(!self.quarantine_open.get());
-                self.render();
-            }
-            Cmd::OpenQuarantine => {
-                self.open_only(&self.quarantine_open);
-                self.open_overview();
-            }
-            Cmd::OpenFolders => {
-                self.open_only(&self.folders_open);
-                self.open_overview();
-            }
+            Cmd::Settings(part) => self.open_prefs(part),
             Cmd::PutBack(id) => self.ask_own(inspector::Ask::Restore { id }),
             Cmd::Restore(id) => self.restore(id),
             Cmd::DeleteForGood(id) => self.ask_own(inspector::Ask::Delete { id }),
@@ -2052,7 +2139,6 @@ impl App {
                 confirm,
                 busy: false,
             }));
-            app.drawer.set(true);
             app.render();
         });
     }
@@ -2090,7 +2176,6 @@ impl App {
                 confirm,
                 busy: false,
             }));
-            app.drawer.set(true);
             app.render();
         });
     }
@@ -2134,7 +2219,6 @@ impl App {
             confirm,
             busy: false,
         }));
-        self.drawer.set(true);
         self.render();
     }
 
@@ -2265,7 +2349,7 @@ impl App {
                                     None => end(
                                         app,
                                         format!(
-                                            "Moved {name} to quarantine, where it cannot be started. It is listed under Quarantine in the overview."
+                                            "Moved {name} to quarantine, where it cannot be started. It is listed in the quarantine, beside the files."
                                         ),
                                         Tone::Plain,
                                     ),
@@ -2420,11 +2504,10 @@ impl App {
     fn start_review(&self) {
         let items = attention::items(&self.model.borrow());
         let Some(first) = items.first().map(|i| i.target()) else {
-            self.open_overview();
+            self.tell("Nothing needs your attention.", Tone::Plain, None);
             return;
         };
         self.triage.replace(Some(Triage::new(items)));
-        self.drawer.set(true);
         self.select(Some(first));
         self.render();
     }
@@ -2471,7 +2554,13 @@ impl App {
             self.render();
             return;
         }
-        // The search page goes back to the overview.
+        // Every fact was in view: away with them first.
+        let details = (self.w.borrow().as_ref()).is_some_and(|w| w.deck.details_open());
+        if details {
+            self.run(Cmd::Details);
+            return;
+        }
+        // From what was found back to rest.
         if self.sel.borrow().is_none() && self.triage.borrow().is_none() && self.searching() {
             self.close_search();
             return;
@@ -2497,43 +2586,16 @@ impl App {
         }
     }
 
-    /// The verdict was clicked: the list of what needs attention, in view.
-    fn open_overview(&self) {
-        self.triage.replace(None);
-        self.drawer.set(true);
-        self.picked_at.set(now_us());
-        self.select(None);
-        self.render();
-        // Stacked, the list is at the top of the page.
-        if let Some(w) = self.w.borrow().as_ref()
-            && w.mode.get().is_some_and(|m| m.stacked())
-        {
-            w.scroll.vadjustment().set_value(0.0);
-        }
-    }
-
-    /// Close the sliding inspector (no effect when it is a column).
-    fn close_drawer(&self) {
-        self.drawer.set(false);
-        self.triage.replace(None);
-        self.select(None);
-        self.render();
-    }
-
-    fn sliding(&self) -> bool {
+    /// The page scrolls and the card is a band.
+    fn stacked(&self) -> bool {
         self.w
             .borrow()
             .as_ref()
             .is_some_and(|w| w.mode.get().is_some_and(|m| m.stacked()))
     }
 
-    fn toggle_expected_list(&self) {
-        self.expected_open.set(!self.expected_open.get());
-        self.render();
-    }
-
     /// Tab: through the drawn things (places, folders, moments), then
-    /// through the side panel's buttons, then round again.
+    /// through the buttons of the card and the line, then round again.
     fn tab(&self, back: bool) {
         let Some(panel) = self.panel_root() else {
             self.cycle(back);
@@ -2592,17 +2654,10 @@ impl App {
         self.cycle(back);
     }
 
-    /// The side panel in use: the inspector column, the sliding one when
-    /// it is open, or the attention list on the page when stacked.
+    /// Where Tab goes after the drawn things: the card, the band or the
+    /// line under the stage.
     fn panel_root(&self) -> Option<gtk::Widget> {
-        let w = self.w.borrow();
-        let w = w.as_ref()?;
-        let stacked = w.mode.get().is_some_and(|m| m.stacked());
-        Some(if stacked && !w.drawer.reveals_child() {
-            w.list.root.clone().upcast()
-        } else {
-            w.inspector.root.clone().upcast()
-        })
+        self.w.borrow().as_ref().map(|w| w.deck.focus_root())
     }
 
     fn cycle(&self, back: bool) {
@@ -2676,6 +2731,26 @@ impl App {
         if entries.is_empty() {
             return;
         }
+        // What stands in the card, the band and the line is built again
+        // whenever its numbers change, and a menu that hung on a button
+        // there went with the button, in the middle of choosing. Such a
+        // menu hangs on the stage, which stays, at the same place.
+        let held = self.w.borrow().as_ref().and_then(|ws| {
+            let part = [&ws.deck.card, &ws.deck.band, &ws.deck.line]
+                .into_iter()
+                .any(|part| w.is_ancestor(part));
+            let stage = ws.canvases.first().filter(|_| part)?;
+            let p = w.compute_point(stage, &gtk::graphene::Point::new(x as f32, y as f32))?;
+            Some((
+                stage.clone().upcast::<gtk::Widget>(),
+                f64::from(p.x()),
+                f64::from(p.y()),
+            ))
+        });
+        let (w, x, y) = match &held {
+            Some((stage, x, y)) => (stage, *x, *y),
+            None => (w, x, y),
+        };
         let pop = gtk::Popover::new();
         pop.add_css_class("foil-menu");
         pop.set_has_arrow(false);
@@ -2798,11 +2873,25 @@ impl App {
         });
         w.scan_bar.set_visible(running && fraction.is_some());
         w.scan_bar.set_fraction(fraction.unwrap_or(0.0));
-        let here = text::scan_where(&m);
+        // Where the scan is; at rest, in the same place, what the window
+        // answers to.
+        let here = match text::scan_where(&m) {
+            h if h.is_empty() && !running => HINT.to_string(),
+            h => h,
+        };
+        // A path loses its middle, the hint its end.
+        let cut = if running {
+            gtk::pango::EllipsizeMode::Middle
+        } else {
+            gtk::pango::EllipsizeMode::End
+        };
+        if w.scan_where.ellipsize() != cut {
+            w.scan_where.set_ellipsize(cut);
+        }
         if w.scan_where.label() != here {
             w.scan_where.set_label(&here);
             w.scan_where
-                .set_tooltip_text((!here.is_empty()).then_some(here.as_str()));
+                .set_tooltip_text((running && !here.is_empty()).then_some(here.as_str()));
         }
         w.scan_slow
             .set_visible(running && m.scan_progress.scanner == crate::model::ScannerKind::Fallback);
@@ -2849,7 +2938,7 @@ impl App {
             w.unplaced.set_visible(!unplaced.is_empty());
             if !unplaced.is_empty() {
                 // Only which places, each a click away. Getting the city
-                // database is offered once, under Set up, not here as well.
+                // database is offered once, on Foil's page, not here as well.
                 let note = gtk::Label::new(Some("Not on the map"));
                 note.add_css_class("foil-muted");
                 w.unplaced.append(&note);
@@ -2872,79 +2961,261 @@ impl App {
             }
         }
         drop(m);
-        let page = self.page();
-        let page_now = page.clone();
-        let subject = match &page {
-            Page::Detail(d) => inspector::subject_of(d),
-            Page::Overview(_) => Some(Subject::Overview),
-        };
-        let extra = Extra {
-            opinion: subject.and_then(|s| self.opinion_for(&self.model.borrow(), &s)),
-            asker: Asker::of(&self.model.borrow()),
-            notice: self.notice.borrow().clone(),
-            // A question or a review step is a page of its own.
-            thing: self
-                .sel
-                .borrow()
-                .as_ref()
-                .filter(|_| {
-                    matches!(page, Page::Detail(_))
-                        && self.asked.borrow().is_none()
-                        && self.triage.borrow().is_none()
-                })
-                .map(|t| format!("thing\u{1}{}", target_uri(t))),
-        };
-        w.inspector.show(
-            self,
-            page,
-            self.focus
-                .borrow()
-                .as_ref()
-                .filter(|_| self.focus_visible.get()),
-            extra,
-        );
-        // Stacked, the attention list is part of the page; the sliding
-        // inspector is only for something picked on purpose.
-        let stacked = w.mode.get().is_some_and(|m| m.stacked());
-        if stacked {
-            let m = self.model.borrow();
-            let ov = Page::Overview(self.overview(&m));
-            let on_overview = matches!(page_now, Page::Overview(_));
-            let extra = Extra {
-                opinion: self.opinion_for(&m, &Subject::Overview),
-                asker: Asker::of(&m),
-                notice: if on_overview {
-                    self.notice.borrow().clone()
-                } else {
-                    None
-                },
-                thing: None,
-            };
-            drop(m);
-            w.list.show(
-                self,
-                ov,
-                self.focus
-                    .borrow()
-                    .as_ref()
-                    .filter(|_| self.focus_visible.get() && on_overview),
-                extra,
-            );
-        }
-        // The program legend follows the overview that is in view.
-        if stacked {
-            w.list.take_legend();
-        } else {
-            w.inspector.take_legend();
-        }
-        show_drawer(
-            &w.drawer,
-            stacked && self.drawer.get() && !matches!(page_now, Page::Overview(_)),
-        );
+        let scene = self.scene(w);
+        w.deck.show(self, scene);
+        self.place_in(w);
         // Redraw only; a drawing measures itself again when its labels
         // need another height (`Canvas::snapshot`, `after_change`).
         for c in &w.canvases {
             c.redraw();
+        }
+    }
+
+    /// What the card, the line and the band show now.
+    fn scene(&self, w: &Widgets) -> card::Scene {
+        let base = self.base_page();
+        let m = self.model.borrow();
+        let asker = Asker::of(&m);
+        let mut s = card::Scene {
+            stacked: w.mode.get().is_some_and(|m| m.stacked()),
+            tiny: w.mode.get() == Some(Mode::Tiny),
+            asked: self.asked.borrow().as_ref().map(inspector::confirmation),
+            asker: asker.clone(),
+            notice: self.notice.borrow().clone(),
+            undo: self.triage.borrow().as_ref().and_then(|t| {
+                let (i, d) = t.log.last().filter(|_| t.can_undo())?;
+                let name = t.items.get(*i)?.name();
+                Some(match d {
+                    attention::Decision::Skipped => format!("{name} skipped"),
+                    _ => format!("{name} marked as expected"),
+                })
+            }),
+            ..Default::default()
+        };
+        let mut anchor = None;
+        match base {
+            Page::Detail(d) if d.kind == inspector::SEARCH_KIND => {}
+            Page::Detail(d) => {
+                let reviewing = self.triage.borrow().is_some();
+                anchor = (self.triage.borrow().as_ref())
+                    .and_then(|t| t.current().map(|i| i.target()))
+                    .or_else(|| self.sel.borrow().clone());
+                s.opinion = inspector::subject_of(&d).and_then(|x| self.opinion_for(&m, &x));
+                s.acts = inspector::offered(&d, s.opinion.as_ref(), &asker);
+                s.art = card::art_of(self, &m, anchor.as_ref(), &d);
+                s.on_stage = !reviewing && self.flat().is_some() && anchor == self.flat();
+                s.page = Some(d);
+            }
+            Page::Overview(_) => {
+                let live = matches!(
+                    &m.agent,
+                    AgentState::Asking {
+                        subject: Subject::Overview,
+                        ..
+                    } | AgentState::Failed {
+                        subject: Subject::Overview,
+                        ..
+                    }
+                );
+                if self.overall.get() || live {
+                    s.opinion = self.opinion_for(&m, &Subject::Overview);
+                }
+                if s.opinion.is_some() {
+                    let ask = inspector::Detail {
+                        actions: vec![inspector::Act {
+                            label: inspector::ASK.into(),
+                            key: "a",
+                            tone: Tone::Plain,
+                            cmd: Cmd::Do(Action::Explain(Subject::Overview)),
+                        }],
+                        ..Default::default()
+                    };
+                    s.acts = inspector::offered(&ask, s.opinion.as_ref(), &asker)
+                        .into_iter()
+                        .filter(card::about_answer)
+                        .collect();
+                }
+            }
+        }
+        if let Some(q) = self.search.borrow().as_ref() {
+            s.search = Some((q.clone(), inspector::search_page(&m, q).rows));
+        }
+        self.anchor.replace(anchor);
+        s
+    }
+
+    /// The sheet that lies flat now, if one does: the one picked by its
+    /// name or its key, and still that one while a thing on it is picked.
+    pub fn flat(&self) -> Option<Target> {
+        if self.triage.borrow().is_some() {
+            return None;
+        }
+        let sel = self.sel.borrow();
+        let t = sel.as_ref()?;
+        if sheet_of(t).as_ref() == Some(t) {
+            return Some(t.clone());
+        }
+        let trail = self.trail.borrow();
+        let first = trail.first()?;
+        (sheet_of(first).as_ref() == Some(first) && sheet_of(t).as_ref() == Some(first))
+            .then(|| first.clone())
+    }
+
+    /// The names an answer may call the drawn things by, the longest first.
+    fn stage_names(&self, w: &Widgets, m: &Model) -> Vec<(String, Target)> {
+        let mut names: Vec<(String, Target)> = Vec::new();
+        for t in w.canvases[0].things() {
+            match &t {
+                Target::Place(label) => {
+                    names.push((label.to_lowercase(), t.clone()));
+                    if let Some((city, _)) = label.split_once(" (") {
+                        names.push((city.to_lowercase(), t.clone()));
+                    }
+                }
+                Target::Folder(path) => {
+                    if let Some((f, _)) = inspector::find_folder(m, path) {
+                        names.push((f.label.to_lowercase(), t.clone()));
+                    }
+                    if let Some(last) = path.rsplit('/').next().filter(|l| l.len() > 2) {
+                        names.push((last.to_lowercase(), t.clone()));
+                    }
+                }
+                // A program by the name over it, once.
+                Target::Process(key) => {
+                    if let Some(p) = m.processes.find(key) {
+                        let name = p.name.to_lowercase();
+                        if !names.iter().any(|(n, _)| *n == name) {
+                            names.push((name, t.clone()));
+                        }
+                    }
+                }
+                Target::Port(key) => {
+                    if let Some(g) = attention::group_of(m, key) {
+                        names.push((format!("port {}", g.port), t.clone()));
+                        names.push((g.port.to_string(), t.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        names.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        names
+    }
+
+    /// Put the card beside what it is about, and the numbers of an answer
+    /// at the things its points name.
+    fn place_in(&self, w: &Widgets) {
+        let over = &w.over;
+        let to_over = |c: &Canvas, x: f64, y: f64| {
+            c.compute_point(over, &gtk::graphene::Point::new(x as f32, y as f32))
+                .map(|p| (f64::from(p.x()), f64::from(p.y())))
+        };
+        // On the stage when it stands there (an open port at its program),
+        // else on the timeline.
+        let spot_of = |t: &Target| {
+            w.canvases.iter().find_map(|c| {
+                let (x, y) = c.spot_of(t)?;
+                to_over(c, x, y)
+            })
+        };
+        let anchor = self.anchor.borrow().clone();
+        let stacked = w.mode.get().is_some_and(|m| m.stacked());
+        let thing = anchor.as_ref().and_then(|t| {
+            w.canvases.iter().find_map(|c| {
+                let b = c.box_of(t)?;
+                let (x, y) = to_over(c, b.0, b.1)?;
+                Some((x, y, b.2, b.3))
+            })
+        });
+        let mut avoid = Vec::new();
+        for c in &w.canvases {
+            for (x, y, bw, bh) in c.boxes() {
+                if let Some((ox, oy)) = to_over(c, x, y) {
+                    avoid.push((ox, oy, bw, bh));
+                }
+            }
+        }
+        let (ow, oh) = (f64::from(over.width()), f64::from(over.height()));
+        // The card's room: the drawings, less what the band stands over.
+        let mut room = (0.0, 0.0, ow, oh);
+        if !stacked {
+            // The band stands on the timeline's upper edge, over the line.
+            let foot = (w.time_panel.compute_bounds(over))
+                .map_or(0, |b| (oh - f64::from(b.y())).round() as i32);
+            if w.deck.band.margin_bottom() != foot {
+                w.deck.band.set_margin_bottom(foot);
+            }
+            if w.deck.band.get_visible() {
+                let bh = w
+                    .deck
+                    .band
+                    .measure(gtk::Orientation::Vertical, over.width())
+                    .1
+                    - foot;
+                let above = oh - f64::from(foot) - f64::from(bh.max(0));
+                if above > 260.0 {
+                    room.3 = above;
+                }
+            }
+        }
+        // A thing on the stage keeps its card on the stage: the line under
+        // it stays readable.
+        let on_stage = anchor
+            .as_ref()
+            .is_some_and(|t| w.canvases[0].box_of(t).is_some());
+        if on_stage
+            && let Some(b) = w.deck.line.compute_bounds(over)
+            && f64::from(b.y()) > 260.0
+        {
+            room.3 = room.3.min(f64::from(b.y()));
+        }
+        // The stage with its sheets' names, where it stands with bare
+        // ground beside it.
+        let stage = w.canvases[0].body().and_then(|b| {
+            let c = &w.canvases[0];
+            let mut b = (b.0, b.1, b.0 + b.2, b.1 + b.3);
+            for n in c.boxes() {
+                b = (
+                    b.0.min(n.0),
+                    b.1.min(n.1),
+                    b.2.max(n.0 + n.2),
+                    b.3.max(n.1 + n.3),
+                );
+            }
+            let (x, y) = to_over(c, b.0, b.1)?;
+            Some((x, y, b.2 - b.0, b.3 - b.1))
+        });
+        w.deck.place(anchor.as_ref(), thing, &avoid, room, stage);
+        let numbers = {
+            let scene = w.deck.scene();
+            let mut out = Vec::new();
+            if let Some(o) = &scene.opinion {
+                let m = self.model.borrow();
+                let names = self.stage_names(w, &m);
+                for (i, p) in card::points(o).iter().enumerate() {
+                    let p = p.to_lowercase();
+                    let named = names.iter().find(|(n, _)| text::has_word(&p, n));
+                    if let Some((_, t)) = named
+                        && let Some((x, y)) = spot_of(t)
+                    {
+                        // Beside the thing, and beside an earlier number there.
+                        let taken = out.iter().filter(|(_, tx, _)| *tx == x - 16.0).count();
+                        out.push((i + 1, x - 16.0, y - 16.0 - 22.0 * taken as f64));
+                    }
+                }
+            }
+            out
+        };
+        if *w.deck.state.numbers.borrow() != numbers {
+            w.deck.state.numbers.replace(numbers);
+            w.deck.marks.queue_draw();
+        }
+    }
+
+    /// The drawings were drawn anew: things may stand elsewhere.
+    fn place(&self) {
+        if let Some(w) = self.w.borrow().as_ref() {
+            self.place_in(w);
         }
     }
 
@@ -2990,27 +3261,28 @@ impl App {
             adw::ColorScheme::ForceLight
         });
         self.queue_draw();
-        // The lists carry the theme's colours too.
+        // The card's drawings carry the theme's colours too; and how much a
+        // window lets through depends on whether the theme is light.
         if let Some(w) = self.w.borrow().as_ref() {
-            w.inspector.redraw();
-            w.list.redraw();
+            w.deck.redraw();
+            w.opacity.set(0);
         }
+        self.render();
     }
 
     /// Lay out again everything a size class change touches.
     fn requeue(&self) {
         let w = self.w.borrow();
         let Some(w) = w.as_ref() else { return };
-        let widgets: [&gtk::Widget; 9] = [
+        let widgets: [&gtk::Widget; 8] = [
             w.top_bar.upcast_ref(),
             w.top.upcast_ref(),
             w.tools.upcast_ref(),
             w.row.upcast_ref(),
             w.scroll.upcast_ref(),
-            w.main.upcast_ref(),
+            w.over.upcast_ref(),
+            w.left.upcast_ref(),
             w.time_panel.upcast_ref(),
-            w.drawer.upcast_ref(),
-            w.inspector.root.upcast_ref(),
         ];
         for x in widgets
             .into_iter()
@@ -3055,47 +3327,62 @@ impl App {
             w.review.upcast_ref::<gtk::Widget>(),
             w.scan_btn.upcast_ref(),
         ] {
-            let mut c = b.first_child().and_then(|inner| inner.first_child());
-            while let Some(x) = c {
+            // Wherever in the button they stand: the scan button is two
+            // buttons in one, with its hint a level deeper.
+            let mut todo = vec![b.clone()];
+            while let Some(x) = todo.pop() {
                 if x.has_css_class("foil-key") {
                     x.set_visible(mode != Mode::Tiny);
                 }
-                c = x.next_sibling();
+                let mut c = x.first_child();
+                while let Some(k) = c {
+                    c = k.next_sibling();
+                    todo.push(k);
+                }
             }
         }
-        let insp = w.inspector.root.clone();
-        if let Some(parent) = insp.parent().and_downcast::<gtk::Box>() {
-            parent.remove(&insp);
-        }
-        if let Some(parent) = w.grip.parent().and_downcast::<gtk::Box>() {
-            parent.remove(&w.grip);
-        }
-        insp.remove_css_class("rule-left");
-        insp.remove_css_class("rule-top");
-        // One width per size class; the content never changes it.
+        // Side by side, the band stands over the line under the stage and
+        // pushes nothing; stacked, it is part of the page, between the
+        // stage and the timeline.
         let stacked = mode.stacked();
-        if !stacked {
-            w.main.append(&w.grip);
-            w.main.append(&insp);
-            insp.add_css_class("rule-left");
-            let kept = self.model.try_borrow().map_or(0, |m| m.settings.side_width);
-            w.inspector
-                .set_width(side_width(mode, kept, w.window.width()));
-            insp.set_hexpand(false);
-            show_drawer(&w.drawer, false);
+        let band = w.deck.band.clone();
+        match band.parent() {
+            Some(p) if p.is::<gtk::Overlay>() => w.over.remove_overlay(&band),
+            Some(p) => {
+                if let Some(b) = p.downcast_ref::<gtk::Box>() {
+                    b.remove(&band);
+                }
+            }
+            None => {}
+        }
+        if stacked {
+            band.set_valign(gtk::Align::Fill);
+            band.set_margin_bottom(0);
+            w.left.insert_child_after(&band, Some(&w.row));
         } else {
-            // Over the page, on the right, only for something picked.
-            w.drawer_box.append(&insp);
-            let tiny = mode == Mode::Tiny;
-            w.inspector.set_width(if tiny { -1 } else { 380 });
-            insp.set_hexpand(tiny);
-            w.drawer.set_halign(if tiny {
-                gtk::Align::Fill
+            band.set_valign(gtk::Align::End);
+            w.over.add_overlay(&band);
+        }
+        if w.prefs.is_open() {
+            w.prefs.close();
+        }
+        // The programs' colours beside the timeline's name, or under it
+        // where there is no room beside.
+        if let Some(room) = w.legend.parent().and_then(|v| v.parent())
+            && let Some(head) = room.parent().and_downcast::<gtk::Box>()
+        {
+            head.set_orientation(if stacked {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            head.set_spacing(if stacked { 6 } else { 12 });
+            room.set_halign(if stacked {
+                gtk::Align::Start
             } else {
                 gtk::Align::End
             });
         }
-        w.list.root.set_visible(stacked);
         // Side by side, the drawings fill the window and do not scroll;
         // stacked, they keep their size and the area scrolls.
         w.scroll.set_vscrollbar_policy(if stacked {
@@ -3108,6 +3395,26 @@ impl App {
         }
         w.row.set_vexpand(!stacked);
         w.time_panel.set_vexpand(stacked);
+    }
+}
+
+/// How solid the window's own ground is at an opacity setting (percent).
+/// A light window over a dark desktop turns to mud long before a dark one
+/// over a light desktop does, so a light theme lets less through.
+fn window_alpha(op: u8, light: bool) -> f64 {
+    let a = f64::from(op) / 100.0;
+    if light { 1.0 - (1.0 - a) * 0.4 } else { a }
+}
+
+/// The sheet of the stage a thing is on; a sheet is on itself.
+fn sheet_of(t: &Target) -> Option<Target> {
+    match t {
+        Target::Network | Target::Place(_) | Target::Address(_) | Target::Port(_) => {
+            Some(Target::Network)
+        }
+        Target::Programs | Target::Process(_) => Some(Target::Programs),
+        Target::Files | Target::Folder(_) | Target::Quarantined(_) => Some(Target::Files),
+        _ => None,
     }
 }
 
@@ -3254,106 +3561,6 @@ fn panel_header(title: &str) -> (gtk::Box, fit::Facts) {
     (row, summary)
 }
 
-/// How wide the side panel is as a column: the width the user dragged it
-/// to, as far as the window leaves the stage its room, or the usual one for
-/// this size of window.
-fn side_width(mode: Mode, kept: u16, window: i32) -> i32 {
-    use crate::settings::{SIDE_MAX, SIDE_MIN};
-    if kept == 0 {
-        return match mode {
-            Mode::Huge => 440,
-            Mode::Wide => 400,
-            Mode::Mid => 380,
-            _ => 340,
-        };
-    }
-    let (least, most) = (SIDE_MIN as i32, SIDE_MAX as i32);
-    let room = if window > 0 { window - 640 } else { most };
-    (kept as i32).clamp(least, room.clamp(least, most))
-}
-
-/// The side panel's left edge: drag it to make the panel wider or narrower,
-/// double-click it for the usual width. The width is kept with the settings.
-fn side_grip(app: &Rc<App>, main: &gtk::Box) -> gtk::Box {
-    let grip = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    grip.add_css_class("foil-grip");
-    grip.set_cursor_from_name(Some("col-resize"));
-    grip.set_tooltip_text(Some(
-        "Drag to make the panel wider or narrower; double-click for its usual width",
-    ));
-    // The drag is followed on the row the panel stands in, which stays
-    // where it is while the grip moves with the panel.
-    let drag = gtk::GestureDrag::new();
-    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let start = Rc::new(Cell::new(0));
-    {
-        let (weak, start, grip, main) = (
-            Rc::downgrade(app),
-            start.clone(),
-            grip.clone(),
-            main.clone(),
-        );
-        drag.connect_drag_begin(move |d, x, _| {
-            let on_grip = grip.parent().is_some()
-                && grip.compute_bounds(&main).is_some_and(|b| {
-                    x as f32 >= b.x() - 2.0 && x as f32 <= b.x() + b.width() + 2.0
-                });
-            let app = weak.upgrade();
-            let w = app.as_ref().map(|a| a.w.borrow());
-            let Some(w) = w.as_ref().and_then(|w| w.as_ref()).filter(|_| on_grip) else {
-                d.set_state(gtk::EventSequenceState::Denied);
-                return;
-            };
-            d.set_state(gtk::EventSequenceState::Claimed);
-            start.set(w.inspector.root.width());
-            w.dragging.set(Some(start.get()));
-            w.grip.add_css_class("dragging");
-        });
-    }
-    {
-        let (weak, start) = (Rc::downgrade(app), start.clone());
-        drag.connect_drag_update(move |_, dx, _| {
-            let Some(app) = weak.upgrade() else { return };
-            let w = app.w.borrow();
-            let Some(w) = w.as_ref() else { return };
-            let (Some(mode), Some(_)) = (w.mode.get(), w.dragging.get()) else {
-                return;
-            };
-            let asked = (start.get() - dx.round() as i32).clamp(1, u16::MAX as i32) as u16;
-            let width = side_width(mode, asked, w.window.width());
-            w.dragging.set(Some(width));
-            w.inspector.set_width(width);
-        });
-    }
-    {
-        let weak = Rc::downgrade(app);
-        drag.connect_drag_end(move |_, _, _| {
-            let Some(app) = weak.upgrade() else { return };
-            let width = {
-                let w = app.w.borrow();
-                let Some(w) = w.as_ref() else { return };
-                w.grip.remove_css_class("dragging");
-                w.dragging.take()
-            };
-            if let Some(width) = width {
-                app.act(Action::SetSetting(model::Setting::SideWidth(width as u16)));
-            }
-        });
-    }
-    main.add_controller(drag);
-    let click = gtk::GestureClick::new();
-    let weak = Rc::downgrade(app);
-    click.connect_pressed(move |_, n, _, _| {
-        if n == 2
-            && let Some(app) = weak.upgrade()
-        {
-            app.act(Action::SetSetting(model::Setting::SideWidth(0)));
-        }
-    });
-    grip.add_controller(click);
-    grip
-}
-
 fn panel(classes: &[&str]) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
     b.add_css_class("foil-panel");
@@ -3402,9 +3609,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         signing_in: RefCell::new(None),
         asked: RefCell::new(None),
         notice: RefCell::new(None),
-        folders_open: Cell::new(false),
-        places_open: Cell::new(false),
-        quarantine_open: Cell::new(false),
+        overall: Cell::new(false),
+        anchor: RefCell::new(None),
         search: RefCell::new(None),
         reloading: Cell::new(false),
         reload_again: Cell::new(false),
@@ -3424,8 +3630,6 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         triage: RefCell::new(None),
         queue: RefCell::new(Default::default()),
         busy: Cell::new(false),
-        drawer: Cell::new(false),
-        expected_open: Cell::new(false),
         picked_at: Cell::new(0),
         nav_key: Cell::new(false),
         w: RefCell::new(None),
@@ -3479,7 +3683,25 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     top_bar.append(&top);
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     tools.set_valign(gtk::Align::Center);
-    top.append(&crate::icons::app_icon(20));
+    let foil_btn = gtk::Button::new();
+    foil_btn.add_css_class("foil-b");
+    foil_btn.add_css_class("quiet");
+    foil_btn.add_css_class("foil-logo");
+    foil_btn.set_focus_on_click(false);
+    foil_btn.set_valign(gtk::Align::Center);
+    foil_btn.set_cursor_from_name(Some("pointer"));
+    foil_btn.set_child(Some(&crate::icons::app_icon(20)));
+    foil_btn.set_tooltip_text(Some(
+        "Foil: which one this is, what it did and what it checks",
+    ));
+    foil_btn.update_property(&[gtk::accessible::Property::Label("About this Foil")]);
+    let weak = Rc::downgrade(&app);
+    foil_btn.connect_clicked(move |_| {
+        if let Some(app) = weak.upgrade() {
+            app.pick(Target::Foil);
+        }
+    });
+    top.append(&foil_btn);
     let mark = label("●", &["foil-mark", "ok"]);
     mark.update_property(&[gtk::accessible::Property::Label("Verdict")]);
     top.append(&mark);
@@ -3502,7 +3724,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
                     app.focus.replace(Some(t.clone()));
                     app.select(Some(t));
                 }
-                None => app.open_overview(),
+                None => app.start_review(),
             }
         }
         glib::Propagation::Stop
@@ -3514,7 +3736,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         if vl.current_uri().is_none()
             && let Some(app) = weak.upgrade()
         {
-            app.open_overview();
+            app.start_review();
         }
     });
     verdict.add_controller(click);
@@ -3532,7 +3754,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
                 y,
                 vec![
                     ("Copy verdict".into(), Cmd::Copy(text)),
-                    ("Show what needs attention".into(), Cmd::Back),
+                    ("Go through what needs attention".into(), Cmd::Review),
                 ],
             );
         }
@@ -3631,7 +3853,29 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     scan_over.add_overlay(&scan_bar);
     scan_btn.set_child(Some(&scan_over));
     scan_btn.set_cursor_from_name(Some("pointer"));
-    tools.append(&scan_btn);
+    // The scan and, behind a small arrow against it, its rarer sibling.
+    let scan_pair = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    scan_pair.add_css_class("foil-scan-pair");
+    scan_pair.set_valign(gtk::Align::Center);
+    scan_pair.append(&scan_btn);
+    let scan_more = gtk::Button::with_label("▾");
+    scan_more.add_css_class("foil-b");
+    scan_more.add_css_class("foil-scan-more");
+    scan_more.set_focus_on_click(false);
+    scan_more.set_cursor_from_name(Some("pointer"));
+    scan_more.set_tooltip_text(Some("More ways to scan"));
+    scan_more.update_property(&[gtk::accessible::Property::Label("More ways to scan")]);
+    {
+        let weak = Rc::downgrade(&app);
+        scan_more.connect_clicked(move |b| {
+            if let Some(app) = weak.upgrade() {
+                let entries = inspector::scan_menu(&app.model.borrow());
+                app.popup(b.upcast_ref(), 0.0, f64::from(b.height()), entries);
+            }
+        });
+    }
+    scan_pair.append(&scan_more);
+    tools.append(&scan_pair);
     let help = glyph::button(Glyph::Help, "Keys and help", Some("?"));
     help.set_focus_on_click(false);
     help.set_valign(gtk::Align::Center);
@@ -3656,7 +3900,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         "A timeline of the last 24 hours: connections, open ports, scans and signature updates",
     );
 
-    let row = panel(&[]);
+    let row = panel(&["foil-stage"]);
     row.set_hexpand(true);
     // A folder dropped from a file manager is added to the scan list.
     let drop = gtk::DropTarget::new(
@@ -3687,9 +3931,11 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     unplaced.set_max_children_per_line(12);
     unplaced.set_homogeneous(false);
     row.append(&unplaced);
-    // Where the scan is, on one line that never grows: long paths lose
-    // their middle. Empty (but there) when no scan runs.
-    let where_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // One line under the stage, never higher: where the scan is, what the
+    // window answers to, and what is picked in a few facts. Long paths
+    // lose their middle.
+    let deck = card::Deck::new(&app);
+    search_field(&app, &deck.search);
     let scan_where = label("", &["foil-muted", "foil-small"]);
     scan_where.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     scan_where.set_width_chars(1);
@@ -3701,27 +3947,47 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         "The fast scanner is not running, so Foil uses the slower one, which loads every virus signature first and checks files more slowly.",
     ));
     scan_slow.set_visible(false);
-    where_row.append(&scan_where);
+    deck.rest.append(&scan_where);
     let scan_skipped = label("", &["foil-muted", "foil-small", "foil-tnum"]);
     scan_skipped.set_tooltip_text(Some(
         "Files left out of this scan: sockets, pipes and device files, which hold nothing to scan, and files over the scanner's size limit.",
     ));
     scan_skipped.set_visible(false);
-    where_row.append(&scan_skipped);
-    where_row.append(&scan_slow);
+    deck.rest.append(&scan_skipped);
+    deck.rest.append(&scan_slow);
     // DB-IP's CC BY 4.0 licence asks for this credit wherever places are
     // shown; a click opens their site in the browser.
     let credit = label("", &["foil-muted", "foil-small"]);
     credit.set_markup("Locations: <a href=\"https://db-ip.com\">DB-IP.com</a>");
     credit.set_tooltip_text(Some("Opens db-ip.com in your browser"));
     credit.set_visible(false);
-    where_row.append(&credit);
-    row.append(&where_row);
+    credit.set_halign(gtk::Align::Start);
+    deck.foot.append(&credit);
+    row.append(&deck.line);
 
     let time_panel = panel(&["rule-top", "foil-frost"]);
     time_panel.set_vexpand(true);
     let (h, time_summary) = panel_header("Last 24 hours");
-    time_panel.append(&h);
+    // The programs' colours, once, over the timeline they colour: click
+    // one to follow it on the stage and the timeline.
+    let legend = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    legend.add_css_class("foil-legend");
+    legend.set_tooltip_text(Some(
+        "Each program's colour on the stage and the timeline. Click one to follow it.",
+    ));
+    // Never the reason the window cannot be narrower: what does not fit
+    // is cut off, not asked room for.
+    let legend_room = gtk::ScrolledWindow::new();
+    legend_room.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+    legend_room.set_propagate_natural_width(true);
+    legend_room.set_halign(gtk::Align::End);
+    legend_room.set_valign(gtk::Align::Center);
+    legend_room.set_child(Some(&legend));
+    h.set_hexpand(true);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    head.append(&h);
+    head.append(&legend_room);
+    time_panel.append(&head);
     time_panel.append(&tl);
 
     let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -3729,85 +3995,38 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     left.append(&row);
     left.append(&time_panel);
 
-    let inspector = inspector::Inspector::new(&app);
-    search_field(&app, &inspector.search);
-    let list = inspector::Inspector::new(&app);
-    list.set_flow();
-    // The programs' colours, once, at the end of the overview: click one to
-    // follow it on the stage and the timeline.
-    let legend = gtk::FlowBox::new();
-    legend.set_selection_mode(gtk::SelectionMode::None);
-    legend.set_column_spacing(4);
-    legend.set_row_spacing(2);
-    // Equal columns, so the squares line up from row to row.
-    legend.set_homogeneous(true);
-    legend.set_halign(gtk::Align::Fill);
-    legend.set_min_children_per_line(2);
-    legend.set_max_children_per_line(3);
-    let legend_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    legend_box.add_css_class("foil-legend");
-    // Short, and free to wrap: this line must never set the column's width.
-    let legend_title = label("Programs", &["foil-muted", "foil-small"]);
-    legend_title.set_wrap(true);
-    legend_title.set_tooltip_text(Some(
-        "Each program's colour on the stage and the timeline. Click one to follow it.",
-    ));
-    legend_box.append(&legend_title);
-    legend_box.append(&legend);
-    inspector.set_legend(&legend_box);
-    list.set_legend(&legend_box);
-    list.root.set_visible(false);
-    left.prepend(&list.root);
-    // The window's tracks: drawings (scrolling only when stacked), and the
-    // inspector column beside them in the wide layouts.
+    // The drawings, with the card and the marks over them. They scroll
+    // only when stacked.
+    let over = gtk::Overlay::new();
+    over.set_child(Some(&left));
+    over.add_overlay(&deck.marks);
+    over.add_overlay(&deck.card);
     let scroll = gtk::ScrolledWindow::new();
     scroll.add_css_class("foil-page");
     scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
     scroll.set_vexpand(true);
     scroll.set_hexpand(true);
-    scroll.set_child(Some(&left));
-    let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    main.append(&scroll);
-    let grip = side_grip(&app, &main);
-
-    // The inspector slides in over the content when it is not a column.
-    let drawer_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    drawer_box.add_css_class("foil-drawer");
-    let drawer = gtk::Revealer::new();
-    drawer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-    drawer.set_transition_duration(if animations() { MOTION_MS } else { 0 });
-    drawer.set_halign(gtk::Align::End);
-    drawer.set_valign(gtk::Align::Fill);
-    drawer.set_child(Some(&drawer_box));
-    drawer.set_can_target(false);
-    let content = gtk::Overlay::new();
-    content.set_child(Some(&main));
-    content.add_overlay(&drawer);
-    content.set_vexpand(true);
-    // A click outside the sliding inspector closes it.
-    let outside = gtk::GestureClick::new();
-    let weak = Rc::downgrade(&app);
-    outside.connect_released(move |_, _, _, _| {
-        if let Some(app) = weak.upgrade()
-            && app.sliding()
-            && app.drawer.get()
-            && now_us() - app.picked_at.get() > 200_000
-        {
-            app.close_drawer();
-        }
-    });
-    scroll.add_controller(outside);
+    scroll.set_child(Some(&over));
+    // The card follows the thing it is about, wherever that is drawn now.
+    for c in [&stage, &tl] {
+        let weak = Rc::downgrade(&app);
+        c.on_drawn(move || {
+            if let Some(app) = weak.upgrade() {
+                app.place();
+            }
+        });
+    }
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.append(&top_bar);
-    page.append(&content);
+    page.append(&scroll);
 
     let keys = keys_panel();
     let prefs = prefs::Prefs::new(&app);
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&page));
-    overlay.add_overlay(&keys);
     overlay.add_overlay(&prefs.root);
+    overlay.add_overlay(&keys);
     window.set_content(Some(&overlay));
     let bg_css = gtk::CssProvider::new();
     #[allow(deprecated)]
@@ -3819,7 +4038,11 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
     let weak = Rc::downgrade(&app);
     gear.connect_clicked(move |_| {
         if let Some(app) = weak.upgrade() {
-            app.open_prefs();
+            if app.prefs_open() {
+                app.close_prefs();
+            } else {
+                app.open_prefs(prefs::Part::Foil);
+            }
         }
     });
 
@@ -3837,9 +4060,9 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         scan_where,
         scan_slow,
         scan_skipped,
-        drawer,
-        drawer_box,
-        list,
+        deck,
+        over,
+        left,
         legend,
         legend_key: RefCell::new(String::new()),
         time_summary,
@@ -3847,20 +4070,15 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         unplaced_key: RefCell::new(String::new()),
         credit,
         canvases: vec![stage, tl],
-        inspector,
         scroll: scroll.clone(),
         keys,
         prefs,
         bg_css,
         opacity: Cell::new(0),
-        page: page.clone(),
         gear: gear.clone(),
-        main,
         row,
         time_panel,
         mode: Cell::new(None),
-        grip: grip.clone(),
-        dragging: Cell::new(None),
         top_bar,
         top,
         tools,
@@ -3887,19 +4105,17 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         }
     });
 
-    // Size classes. The inspector is a column (400 px, 440 from 2000)
-    // beside the stage while the stage keeps room for its sheets and their
-    // names; below 1100 it slides over the stage, and at 520 and below it
-    // takes the full width.
+    // Size classes. From 900 wide and 680 high the drawings fill the window
+    // and what is picked gets a card at the thing itself; below either the
+    // page scrolls and the card is a band between the stage and the
+    // timeline. A low window has no height for both drawings at once.
     let bp = |cond: &str| {
         let b = adw::Breakpoint::new(adw::BreakpointCondition::parse(cond).expect("condition"));
         window.add_breakpoint(b.clone());
         b
     };
-    let huge = bp("min-width: 2000px");
-    let mid = bp("max-width: 1759px and min-width: 1440px");
-    let snug = bp("max-width: 1439px and min-width: 1100px");
-    let narrow = bp("max-width: 1099px and min-width: 521px");
+    let narrow =
+        bp("max-width: 899px and min-width: 521px or max-height: 839px and min-width: 521px");
     let tiny = bp("max-width: 520px");
     let weak = Rc::downgrade(&app);
     window.connect_current_breakpoint_notify(move |w| {
@@ -3907,9 +4123,6 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         let mode = match w.current_breakpoint() {
             Some(b) if b == tiny => Mode::Tiny,
             Some(b) if b == narrow => Mode::Narrow,
-            Some(b) if b == mid => Mode::Mid,
-            Some(b) if b == snug => Mode::Snug,
-            Some(b) if b == huge => Mode::Huge,
             _ => Mode::Wide,
         };
         app.relayout(mode);
@@ -3919,7 +4132,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         let weak = Rc::downgrade(&app);
         glib::idle_add_local_once(move || {
             if let Some(app) = weak.upgrade() {
-                // The page's attention list appears or goes with the size class.
+                // The card becomes a band, or the band a card.
                 app.render();
                 app.requeue();
             }
@@ -3938,7 +4151,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 
 /// `FOIL_DEMO_PICK`: steps to play on start (for checks and screenshots), separated by `;`:
 /// `place:<label>`, `port:<key>`, `folder:<path>`, `scan:<n>`, `bucket:<n>`,
-/// `sig`, `quarantine:<n>`, `quarantine-fold`, `quarantine-file:<path>`, `focus:<same forms>`,
+/// `sig`, `quarantine:<n>`, `network`, `files`, `foil`, `last-scan`, `calm` (every port
+/// expected, the side panel away), `scan-menu`, `quarantine-file:<path>`, `focus:<same forms>`,
 /// `row:<n>` (a click on the side panel's row n), `linked:<heading>` (its "Show all"), `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
@@ -4035,8 +4249,18 @@ fn window_shot(app: &App, path: &str) {
     let paint = gtk::WidgetPaintable::new(Some(&content));
     let snap = gtk::Snapshot::new();
     // FOIL_SHOT_BACKDROP: a busy desktop behind the window, to judge a
-    // translucent background (without the compositor's blur).
-    if std::env::var_os("FOIL_SHOT_BACKDROP").is_some() {
+    // translucent background (without the compositor's blur); a colour
+    // ("#14161c") for a desktop of that one colour.
+    let flat = std::env::var("FOIL_SHOT_BACKDROP")
+        .ok()
+        .filter(|c| c.starts_with('#'))
+        .map(|c| Rgb::parse(&c));
+    if let Some(c) = flat {
+        snap.append_color(
+            &gtk::gdk::RGBA::new(c.0 as f32, c.1 as f32, c.2 as f32, 1.0),
+            &gtk::graphene::Rect::new(0.0, 0.0, pw, ph),
+        );
+    } else if std::env::var_os("FOIL_SHOT_BACKDROP").is_some() {
         let colours = [
             (0.85, 0.30, 0.25),
             (0.95, 0.80, 0.20),
@@ -4066,7 +4290,7 @@ fn window_shot(app: &App, path: &str) {
     }
     let bg = app.tones.get().bg;
     let alpha = if std::env::var_os("FOIL_SHOT_BACKDROP").is_some() {
-        w.opacity.get().clamp(1, 100) as f32 / 100.0
+        window_alpha(w.opacity.get().clamp(1, 100), !app.tones.get().dark) as f32
     } else {
         1.0
     };
@@ -4092,6 +4316,7 @@ fn demo_step(app: &Rc<App>, step: &str) {
     {
         match step {
             "a" => app.explain(),
+            "A" => app.act(Action::Explain(Subject::Overview)),
             "e" => {
                 app.key_action("e");
             }
@@ -4108,14 +4333,57 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 app.key_action(step);
             }
             "esc" => escape(app),
-            "verdict" => app.open_overview(),
+            // A click on bare ground, as a drawing passes it on.
+            "away" => app.click_away(),
+            // The way back on a sheet lying flat.
+            "sheets" => app.run(Cmd::Sheets),
+            "verdict" => app.start_review(),
             "tab" => app.tab(false),
             "copy" => app.copy_main(),
-            "places" => app.run(Cmd::OpenPlaces),
-            "quarantine-fold" => app.run(Cmd::ToggleQuarantine),
+            "places" | "network" => app.select(Some(Target::Network)),
+            "programs" => app.select(Some(Target::Programs)),
+            // A click on a drawn thing, as the stage passes it on.
+            s if s.starts_with("pick:") => {
+                if let Some(t) = parse(&s[5..]) {
+                    app.pick(t);
+                }
+            }
+            "quarantine-fold" | "folders-fold" | "files" => app.select(Some(Target::Files)),
+            "foil" => app.select(Some(Target::Foil)),
+            // The last scan's page.
+            "last-scan" => {
+                let t = {
+                    let m = app.model.borrow();
+                    m.timeline
+                        .scans
+                        .last()
+                        .map(|s| Target::Scan(timeline::scan_time(m.now, s)))
+                };
+                app.select(t);
+            }
+            // Every open port marked as expected and the side panel put
+            // away: the window at rest.
+            "calm" => {
+                let keys: Vec<String> = app
+                    .model
+                    .borrow()
+                    .open_ports
+                    .iter()
+                    .map(|p| p.key.clone())
+                    .collect();
+                app.set_expected(&keys, true);
+                app.triage.replace(None);
+                app.select(None);
+            }
+            "scan-menu" => {
+                if let Some(w) = app.w.borrow().as_ref()
+                    && let Some(more) = w.scan_btn.next_sibling().and_downcast::<gtk::Button>()
+                {
+                    more.emit_clicked();
+                }
+            }
             "search" => app.open_search(),
             "about" => app.about(),
-            "folders-fold" => app.run(Cmd::ToggleFolders),
             "p" | "Delete" => {
                 app.key_action(step);
             }
@@ -4142,22 +4410,29 @@ fn demo_step(app: &Rc<App>, step: &str) {
             }
             s if s.starts_with("shot:") => page_shot(app, &s[5..]),
             s if s.starts_with("window:") => window_shot(app, &s[7..]),
-            "prefs" => app.open_prefs(),
+            "prefs" => app.open_prefs(prefs::Part::Foil),
+            "prefs:network" => app.open_prefs(prefs::Part::Network),
+            "prefs:files" => app.open_prefs(prefs::Part::Files),
+            "prefs:history" => app.open_prefs(prefs::Part::History),
             "prefs-agents" => {
+                app.open_prefs(prefs::Part::Foil);
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.prefs.show_agents();
                 }
             }
             "prefs-scanner" => {
+                app.open_prefs(prefs::Part::Files);
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.prefs.show_scanner();
                 }
             }
             "prefs-background" => {
+                app.open_prefs(prefs::Part::Files);
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.prefs.show_background();
                 }
             }
+            "i" => app.run(Cmd::Details),
             s if s.starts_with("agent:") => {
                 let choice = match &s[6..] {
                     "off" => Some(model::AgentChoice::Off),
@@ -4189,33 +4464,18 @@ fn demo_step(app: &Rc<App>, step: &str) {
             s if s.starts_with("search:") => {
                 app.open_search();
                 if let Some(w) = app.w.borrow().as_ref() {
-                    w.inspector.search.set_text(&s[7..]);
+                    w.deck.search.set_text(&s[7..]);
                 }
             }
             "vivid" => app.act(Action::SetSetting(model::Setting::Vivid(true))),
-            s if s.starts_with("filter:") => {
-                if let Some(w) = app.w.borrow().as_ref() {
-                    w.inspector.set_filter(&s[7..]);
-                }
-            }
             s if s.starts_with("row:") => {
-                let t = (app.w.borrow().as_ref())
-                    .and_then(|w| w.inspector.row_target(s[4..].parse().ok()?));
+                let t =
+                    (app.w.borrow().as_ref()).and_then(|w| w.deck.row_target(s[4..].parse().ok()?));
                 if let Some(t) = t {
                     app.follow(t);
                 }
             }
             s if s.starts_with("linked:") => app.run(Cmd::ToggleLinked(s[7..].into())),
-            "sidepos" => {
-                if let Some(w) = app.w.borrow().as_ref() {
-                    eprintln!("sidepos {}", w.inspector.scroll_pos());
-                }
-            }
-            s if s.starts_with("sidescroll:") => {
-                if let (Some(w), Ok(y)) = (app.w.borrow().as_ref(), s[11..].parse()) {
-                    w.inspector.scroll_to(y);
-                }
-            }
             "updating" => {
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.prefs.show_updating();
@@ -4231,11 +4491,6 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
                 app.after_change();
                 app.render();
-            }
-            s if s.starts_with("side:") => {
-                if let Ok(w) = s[5..].parse() {
-                    app.act(Action::SetSetting(model::Setting::SideWidth(w)));
-                }
             }
             s if s.starts_with("opacity:") => {
                 if let Ok(p) = s[8..].parse() {
@@ -4312,6 +4567,7 @@ enum KeyCmd {
     Delete,
     Search,
     Refresh,
+    Facts,
     Settings,
     Help,
     Quit,
@@ -4337,7 +4593,7 @@ const KEYS: &[Binding] = {
                 (K::ISO_Left_Tab, false),
             ],
             shown: "Tab  Shift+Tab",
-            what: "move between things, then through the side panel's buttons",
+            what: "move between things, then through the buttons of the card and the line",
         },
         Binding {
             cmd: KeyCmd::Enter,
@@ -4353,7 +4609,7 @@ const KEYS: &[Binding] = {
             cmd: KeyCmd::Escape,
             keys: &[(K::Escape, false)],
             shown: "Esc",
-            what: "back, or close the side panel; also shows every program again",
+            what: "back, or put the card away; also shows every program again",
         },
         Binding {
             cmd: KeyCmd::Scan,
@@ -4443,7 +4699,7 @@ const KEYS: &[Binding] = {
             cmd: KeyCmd::Copy,
             keys: &[(K::c, true), (K::C, true)],
             shown: "Ctrl+C",
-            what: "copy the address, path or port shown (the verdict on the overview)",
+            what: "copy the address, path or port shown (the verdict when nothing is picked)",
         },
         Binding {
             cmd: KeyCmd::Menu,
@@ -4461,19 +4717,19 @@ const KEYS: &[Binding] = {
             cmd: KeyCmd::Network,
             keys: &[(K::_1, false), (K::KP_1, false)],
             shown: "1",
-            what: "the network sheet as a list: every place",
+            what: "lay the network sheet flat: every place and what is open to your network; again stands it up",
         },
         Binding {
             cmd: KeyCmd::Programs,
             keys: &[(K::_2, false), (K::KP_2, false)],
             shown: "2",
-            what: "the programs sheet as a list: every running program",
+            what: "lay the programs sheet flat: every program that does something, by name",
         },
         Binding {
             cmd: KeyCmd::Files,
             keys: &[(K::_3, false), (K::KP_3, false)],
             shown: "3",
-            what: "the files sheet as a list: every folder",
+            what: "lay the files sheet flat: every folder with its subfolders, the last scan, the quarantine",
         },
         Binding {
             cmd: KeyCmd::AddFolder,
@@ -4511,10 +4767,16 @@ const KEYS: &[Binding] = {
             what: "look at the network and the firewall again now",
         },
         Binding {
+            cmd: KeyCmd::Facts,
+            keys: &[(K::i, false), (K::I, false)],
+            shown: "i",
+            what: "every fact about what is picked, under the stage; again puts them away",
+        },
+        Binding {
             cmd: KeyCmd::Settings,
             keys: &[(K::comma, false)],
             shown: ",",
-            what: "settings",
+            what: "settings: of the sheet in view or of what is picked on it, else Foil's own",
         },
         Binding {
             cmd: KeyCmd::Help,
@@ -4568,7 +4830,7 @@ fn keys_panel() -> gtk::Box {
     scroll.set_child(Some(&grid));
     b.append(&scroll);
     let hint = label(
-        "Click a place, a program, a folder or a moment on the timeline to see it in the side panel. Right-click one for more.",
+        "Click a place, a program, a folder or a moment on the timeline for its card. Right-click one for more.",
         &["foil-muted", "foil-small"],
     );
     hint.set_wrap(true);
@@ -4678,8 +4940,8 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
                 w.keys.set_visible(on);
             }
         };
-        // On a button of the side panel that Tab reached, Enter and Space
-        // press that button.
+        // On a button of the card or the line that Tab reached, Enter and
+        // Space press that button.
         if app.in_panel.get()
             && (matches!(cmd, Some(KeyCmd::Enter)) || key == Key::space)
             && gtk::prelude::GtkWindowExt::focus(&win).is_some_and(|f| f.is::<gtk::Button>())
@@ -4694,8 +4956,9 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::Help => set_keys(!keys_open),
             KeyCmd::Settings => {
                 set_keys(false);
-                app.open_prefs();
+                app.open_prefs(app.prefs_here());
             }
+            KeyCmd::Facts => app.run(Cmd::Details),
             KeyCmd::Escape if keys_open => set_keys(false),
             KeyCmd::Move => {
                 let back = shift || key == Key::ISO_Left_Tab;
@@ -4734,9 +4997,9 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::Pause => {
                 app.key_action("z");
             }
-            KeyCmd::Network => app.run(Cmd::OpenPlaces),
+            KeyCmd::Network => app.pick(Target::Network),
             KeyCmd::Programs => app.pick(Target::Programs),
-            KeyCmd::Files => app.run(Cmd::OpenFolders),
+            KeyCmd::Files => app.pick(Target::Files),
             KeyCmd::Copy => {
                 if selecting(&win) {
                     return glib::Propagation::Proceed;
@@ -4778,6 +5041,46 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
         glib::Propagation::Stop
     });
     window.add_controller(keys);
+    // A click anywhere else on bare ground (the bar, the line, beside the
+    // timeline's name) puts the card away too. Buttons and fields claim
+    // their own clicks, so those never arrive here; the drawings and what
+    // stands over them deal with theirs.
+    let away = gtk::GestureClick::new();
+    away.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let weak = Rc::downgrade(app);
+    away.connect_released(move |g, n, x, y| {
+        let Some(app) = weak.upgrade() else { return };
+        if n != 1 {
+            return;
+        }
+        let Some(win) = g.widget() else { return };
+        let Some(hit) = win.pick(x, y, gtk::PickFlags::DEFAULT) else {
+            return;
+        };
+        let own = {
+            let w = app.w.borrow();
+            let Some(w) = w.as_ref() else { return };
+            let over: [&gtk::Widget; 3] = [
+                w.deck.card.upcast_ref(),
+                w.deck.band.upcast_ref(),
+                w.prefs.root.upcast_ref(),
+            ];
+            let mut at = Some(hit);
+            let mut own = false;
+            while let Some(a) = at {
+                if a.is::<Canvas>() || a.is::<gtk::Popover>() || over.contains(&&a) {
+                    own = true;
+                    break;
+                }
+                at = a.parent();
+            }
+            own
+        };
+        if !own {
+            app.click_away();
+        }
+    });
+    window.add_controller(away);
     // Holding Alt makes GTK show focus rings and mnemonic underlines. Foil
     // has no mnemonics, and a ring belongs to keyboard navigation only.
     window.connect_mnemonics_visible_notify(|w| {
@@ -4811,10 +5114,14 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
     });
 }
 
-/// Esc: out of a review, then the selection, then the sliding inspector.
+/// Esc: out of what is on top, one step at a time: the settings, a
+/// question to an agent, what was just said, a question or a review, the
+/// facts in the band, and then what is picked.
 fn escape(app: &App) {
-    // While the agent writes, Esc stops the question, not the selection.
-    if app.asking() {
+    if app.prefs_open() {
+        app.close_prefs();
+    } else if app.asking() {
+        // While the agent writes, Esc stops the question, not the selection.
         app.act(Action::CancelExplain);
     } else if app.notice.borrow().is_some() {
         app.notice.replace(None);
@@ -4822,21 +5129,22 @@ fn escape(app: &App) {
     } else if app.asked.borrow().is_some() || app.triage.borrow().is_some() {
         app.back();
     } else if app.sel.borrow().is_some() {
+        let details = (app.w.borrow().as_ref()).is_some_and(|w| w.deck.details_open());
         let parent = matches!(app.page(), Page::Detail(d) if d.parent.is_some());
-        if parent {
+        if details || parent {
             app.back();
         } else if app.searching() {
             // Back to what was found, the field ready for more typing.
             app.open_search();
-        } else if app.sliding() {
-            app.close_drawer();
         } else {
             app.select(None);
         }
     } else if app.searching() {
         app.close_search();
-    } else if app.sliding() && app.drawer.get() {
-        app.close_drawer();
+    } else if app.overall.get() {
+        // The answer about everything goes away; asking again brings it back.
+        app.overall.set(false);
+        app.render();
     } else if app.hl.borrow().is_some() {
         // Every program shows again.
         app.hl.replace(None);
@@ -4877,9 +5185,15 @@ fn parse_target(s: &str, m: &Model) -> Option<Target> {
         }
         "check" => Target::Check(crate::status::Kind::from_name(rest)?),
         "activity" => Target::Activity,
+        "did-at" => Target::Did(rest.parse().ok()?),
+        // By place in the record, newest first, for check steps.
+        "did" => Target::Did(m.activity.get(rest.parse::<usize>().ok()?)?.time),
         "coverage" => Target::Coverage,
         "process" => Target::Process(rest.into()),
         "programs" => Target::Programs,
+        "network" => Target::Network,
+        "files" => Target::Files,
+        "foil" => Target::Foil,
         _ => return None,
     })
 }
@@ -4896,9 +5210,13 @@ fn target_uri(t: &Target) -> String {
         Target::Quarantined(id) => format!("quarantined:{id}"),
         Target::Check(k) => format!("check:{}", k.name()),
         Target::Activity => "activity".into(),
+        Target::Did(at) => format!("did-at:{at}"),
         Target::Coverage => "coverage".into(),
         Target::Process(k) => format!("process:{k}"),
         Target::Programs => "programs".into(),
+        Target::Network => "network".into(),
+        Target::Files => "files".into(),
+        Target::Foil => "foil".into(),
     }
 }
 
@@ -5036,9 +5354,27 @@ mod tests {
         }
     }
 
-    /// The drawings never move or change size because of what the inspector
-    /// shows: not while an answer streams, not when the selection
-    /// changes. Needs a display; skipped without one.
+    /// The button somewhere under `root` with this tooltip.
+    fn button_with_tip(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
+        if let Some(b) = root.downcast_ref::<gtk::Button>()
+            && b.tooltip_text().as_deref() == Some(tip)
+        {
+            return Some(b.clone());
+        }
+        let mut c = root.first_child();
+        while let Some(x) = c {
+            if let Some(b) = button_with_tip(&x, tip) {
+                return Some(b);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+
+    /// The drawings never move or change size because of what is picked or
+    /// said: not while an answer streams, not when the selection changes,
+    /// not when a sheet is laid flat. There is no panel beside them to make
+    /// room for. Needs a display; skipped without one.
     #[test]
     fn drawings_hold_still_while_an_agent_answers_and_selection_changes() {
         // It opens a real window for half a minute: only on an offscreen or
@@ -5068,7 +5404,7 @@ mod tests {
             let Some(window) = window else { return };
             window.present();
             pump(800);
-            for (ww, hh) in [(1800, 950), (1250, 800), (800, 900)] {
+            for (ww, hh) in [(1800, 950), (1250, 800), (880, 900), (800, 900)] {
                 // A minimum size, so a small offscreen display cannot clamp it.
                 window.set_size_request(ww, hh);
                 window.set_default_size(ww, hh);
@@ -5087,8 +5423,20 @@ mod tests {
                     f.borrow_mut()
                         .push(format!("asked for {ww} wide, got {got}"));
                 }
+                // In a narrow window the card and the answer stand in the
+                // page, between the stage and the timeline: there the stage
+                // holds still and the timeline makes room.
+                let stacked = app.stacked();
+                let held = move |g: Vec<(i32, i32, i32, i32)>| {
+                    if stacked {
+                        g.into_iter().take(2).collect()
+                    } else {
+                        g
+                    }
+                };
+                let base = held(base);
                 let check = |when: &str| {
-                    let g = geometry(&app);
+                    let g = held(geometry(&app));
                     n.set(n.get() + 1);
                     if g != base {
                         f.borrow_mut()
@@ -5121,13 +5469,147 @@ mod tests {
                 app.select(None);
                 pump(300);
                 check("nothing selected");
+                // A click on bare ground puts the card away, and moves
+                // nothing either.
+                let place = app.model.borrow().places.first().map(|p| p.label.clone());
+                if let Some(p) = place {
+                    app.select(Some(Target::Place(p)));
+                    pump(300);
+                    app.click_away();
+                    pump(300);
+                    check("clicked away");
+                    if app.sel.borrow().is_some() {
+                        f.borrow_mut()
+                            .push(format!("{ww}x{hh}: a click beside the card left it up"));
+                    }
+                }
+                // The menu behind "more" stays up while the card is built
+                // again under it, as it is whenever its numbers change.
+                let place = app.model.borrow().places.first().map(|p| p.label.clone());
+                if let Some(p) = place {
+                    app.select(Some(Target::Place(p)));
+                    pump(300);
+                    let (more, stage) = {
+                        let w = app.w.borrow();
+                        let w = w.as_ref().expect("widgets");
+                        let more = [&w.deck.card, &w.deck.band].into_iter().find_map(|part| {
+                            button_with_tip(part.upcast_ref(), "More to do with this")
+                        });
+                        (more, w.canvases[0].clone())
+                    };
+                    let menu_up = || {
+                        let mut c = stage.first_child();
+                        while let Some(x) = c {
+                            if x.is::<gtk::Popover>() && x.is_visible() {
+                                return Some(x);
+                            }
+                            c = x.next_sibling();
+                        }
+                        None
+                    };
+                    match more {
+                        None => f
+                            .borrow_mut()
+                            .push(format!("{ww}x{hh}: a place's card has no \"more\"")),
+                        Some(more) => {
+                            more.emit_clicked();
+                            pump(300);
+                            if menu_up().is_none() {
+                                f.borrow_mut()
+                                    .push(format!("{ww}x{hh}: \"more\" opened no menu"));
+                            }
+                            for _ in 0..3 {
+                                if let Some(w) = app.w.borrow().as_ref() {
+                                    w.deck.redraw();
+                                }
+                                app.render();
+                                pump(250);
+                            }
+                            n.set(n.get() + 1);
+                            match menu_up() {
+                                Some(menu) => {
+                                    if let Some(p) = menu.downcast_ref::<gtk::Popover>() {
+                                        p.popdown();
+                                    }
+                                }
+                                None => f.borrow_mut().push(format!(
+                                    "{ww}x{hh}: the menu went away when the card was built again"
+                                )),
+                            }
+                            pump(200);
+                        }
+                    }
+                    app.select(None);
+                    pump(300);
+                    check("menu closed");
+                }
+                // A sheet laid flat is drawn where the stage was; the
+                // settings and every fact stand over the drawings, not
+                // beside them.
+                // On every sheet laid flat the way back stands where a
+                // click reaches it, and takes one click from anything
+                // picked there. Every place is picked once: a dot whose box
+                // was worked out a hair wrong closed the window.
+                let places: Vec<String> =
+                    (app.model.borrow().places.iter().map(|p| p.label.clone())).collect();
+                for sheet in [Target::Network, Target::Programs, Target::Files] {
+                    app.select(Some(sheet.clone()));
+                    pump(300);
+                    if sheet == Target::Network {
+                        for p in &places {
+                            app.pick(Target::Place(p.clone()));
+                            pump(120);
+                        }
+                    }
+                    let stage = app.w.borrow().as_ref().map(|w| w.canvases[0].clone());
+                    let spot = stage
+                        .as_ref()
+                        .and_then(|c| c.link_spot(|c| matches!(c, Cmd::Sheets)));
+                    match (stage, spot) {
+                        (Some(c), Some((x, y))) => {
+                            if let Some(t) = c.target_at(x, y) {
+                                f.borrow_mut().push(format!(
+                                    "{ww}x{hh}: on {sheet:?} the way back lies under {t:?}"
+                                ));
+                            }
+                            if x < 0.0 || x > f64::from(c.width()) {
+                                f.borrow_mut().push(format!(
+                                    "{ww}x{hh}: on {sheet:?} the way back is out of view"
+                                ));
+                            }
+                            app.run(Cmd::Sheets);
+                            pump(300);
+                            if app.sel.borrow().is_some() {
+                                f.borrow_mut().push(format!(
+                                    "{ww}x{hh}: the way back left {sheet:?} lying flat"
+                                ));
+                            }
+                        }
+                        _ => f
+                            .borrow_mut()
+                            .push(format!("{ww}x{hh}: {sheet:?} laid flat has no way back")),
+                    }
+                    app.select(None);
+                    pump(200);
+                }
+                check("back from every plan");
+                app.select(Some(Target::Files));
+                pump(300);
+                check("files laid flat");
+                app.open_prefs(prefs::Part::Files);
+                pump(300);
+                check("settings open");
+                app.close_prefs();
+                app.select(None);
+                pump(300);
+                check("at rest again");
             }
             window.close();
             gapp.quit();
         });
         gapp.run_with_args::<&str>(&[]);
         assert!(failures.borrow().is_empty(), "{:#?}", failures.borrow());
-        assert!(checked.get() >= 21, "only {} checks ran", checked.get());
+        assert!(checked.get() >= 25, "only {} checks ran", checked.get());
     }
 }
 

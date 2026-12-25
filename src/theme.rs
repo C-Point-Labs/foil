@@ -674,26 +674,11 @@ window.foil-window { background-color: @window_bg_color; color: @foil_fg; }
 .foil-mark.warn { color: @foil_warn; }
 .foil-mark.bad { color: @foil_bad; }
 .foil-panel { padding: 16px 24px; }
-/* The edge of the side panel, to drag it wider or narrower. */
-.foil-grip { min-width: 7px; margin-right: -4px; background: none; transition: background-color 120ms; }
-.foil-grip:hover, .foil-grip.dragging { background-color: alpha(@foil_accent, 0.55); }
 .foil-panel.rule-left { border-left: 1px solid @foil_hair; }
 .foil-panel.rule-top { border-top: 1px solid @foil_hair; }
-.foil-inspector, .foil-inspector > viewport { background: none; }
-.foil-insp-head { padding: 16px 20px 10px 20px; }
-.foil-insp-search { padding: 16px 20px 6px 20px; }
-/* Over a long list: the field that filters it and its order. */
-.foil-listing { padding: 2px 20px 12px 20px; }
 .foil-seg.small > button { min-height: 22px; padding: 0 9px; font-size: 0.92em; }
-.foil-search-results { padding-top: 6px; }
-.foil-insp-body { padding: 4px 20px 16px 20px; }
-.foil-insp-foot { padding: 8px 20px 14px 20px; border-top: 1px solid @foil_hair; }
-.foil-insp-foot > .foil-rows { border-top: none; }
-.foil-insp-inline { padding: 0; }
 .foil-fade { transition: opacity 120ms ease-out; }
 .foil-enter { opacity: 0; }
-.foil-inspector.rule-left { border-left: 1px solid @foil_hair; }
-.foil-inspector.rule-top { border-top: 1px solid @foil_hair; }
 .foil-h2 { font-size: 1.14em; font-weight: 700; color: @foil_strong; }
 .foil-title { font-size: 1.57em; font-weight: 700; color: @foil_strong; }
 button.foil-b {
@@ -721,6 +706,17 @@ button.foil-b.foil-scan.scanning {
   box-shadow: 0 0 12px alpha(@foil_accent, 0.25);
 }
 button.foil-b.foil-scan.scanning:hover { background-color: @foil_accent; }
+/* The scan and the small arrow against it: one control, two buttons. */
+.foil-scan-pair button.foil-b.foil-scan { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+button.foil-b.foil-scan-more {
+  min-height: 30px; min-width: 22px; padding: 0 4px; margin-left: -1px;
+  border-color: @foil_accent; color: @foil_accent;
+  border-top-left-radius: 0; border-bottom-left-radius: 0;
+  background-color: alpha(@foil_accent, 0.10);
+}
+button.foil-b.foil-scan-more:hover { background-color: @foil_accent; color: @foil_on_accent; }
+button.foil-b.foil-logo { padding: 0; min-height: 0; border: none; }
+button.foil-b.foil-logo:hover { opacity: 0.8; }
 .foil-fact-long { margin: 5px 0; }
 button.foil-b.quiet { border-color: transparent; padding-left: 0; color: @foil_muted; }
 button.foil-b.quiet:hover { background: none; color: @foil_strong; }
@@ -789,21 +785,17 @@ window.foil-window scale:focus:focus-visible { outline: none; }
 window.foil-window scale:focus:focus-visible slider { outline: 1px solid @foil_accent; outline-offset: 2px; }
 window.foil-window label:focus:focus-visible { outline-offset: 1px; border-radius: 2px; }
 
-.foil-legend { margin-top: 18px; }
-.foil-legend flowbox { margin-left: -6px; }
-.foil-legend flowboxchild { padding: 0; }
+.foil-legend { margin: -3px -6px -3px 0; }
 button.foil-b.foil-pick { padding: 0 6px; min-height: 22px; font-size: 0.86em; color: @foil_muted; border-radius: 4px; }
 button.foil-pick:hover { color: @foil_strong; }
 button.foil-pick.on { color: @foil_strong; border-color: @foil_border; }
 button.foil-pick.off { opacity: 0.55; }
 
-/* Settings: a sheet over the dimmed window. */
-.foil-dim { background-color: rgba(0, 0, 0, 0.5); }
+/* Settings: a sheet in the place of the side panel. */
 .foil-sheet {
   background-color: @window_bg_color; color: @foil_fg;
   border: 1px solid @foil_border; border-radius: 6px;
 }
-.foil-sheet.foil-side { border-width: 0 0 0 1px; border-radius: 0; }
 .foil-sheet-head { padding: 16px 24px 12px 24px; border-bottom: 1px solid @foil_hair; }
 .foil-sheet-body { padding: 0 24px 20px 24px; }
 .foil-sec { margin-top: 20px; margin-bottom: 2px; }
@@ -872,7 +864,61 @@ scale marks mark indicator { min-height: 5px; min-width: 1px; background-color: 
 scrolledwindow.foil-page > viewport, scrolledwindow.foil-page { background: none; }
 .foil-pair { border-bottom: 1px solid @foil_hair; }
 .foil-pair > button.foil-row { border-bottom: none; }
-.foil-drawer { background-color: @window_bg_color; border-left: 1px solid @foil_border; }
+/* What is picked: a card at the thing itself, never a column beside it. */
+.foil-card {
+  background-color: @window_bg_color; color: @foil_fg;
+  border: 1px solid @foil_accent; border-radius: 6px;
+  padding: 11px 14px 8px 14px; box-shadow: 0 6px 22px alpha(black, 0.28);
+}
+.foil-card.warn { border-color: @foil_warn; }
+.foil-card.bad { border-color: @foil_bad; }
+.foil-kind { font-size: 0.8em; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.foil-kind.warn { color: @foil_warn; }
+.foil-kind.bad { color: @foil_bad; }
+.foil-card-title { font-size: 1.22em; font-weight: 700; color: @foil_strong; }
+.foil-accent { color: @foil_accent; }
+.foil-chip {
+  font-size: 0.86em; padding: 1px 7px; border: 1px solid @foil_border; border-radius: 9px;
+}
+.foil-chip.warn { color: @foil_warn; border-color: alpha(@foil_warn, 0.6); }
+.foil-chip.bad { color: @foil_bad; border-color: alpha(@foil_bad, 0.6); }
+.foil-verbs { margin-top: 9px; padding-top: 6px; border-top: 1px solid @foil_hair; }
+button.foil-b.foil-verb {
+  border-color: transparent; padding: 0; min-height: 24px; color: @foil_strong; background: none;
+}
+button.foil-b.foil-verb:hover { color: @foil_accent; background: none; }
+button.foil-b.foil-verb .foil-key { margin-left: 0; }
+button.foil-b.foil-verb.lead { color: @foil_accent; }
+button.foil-b.foil-verb.quiet { color: @foil_muted; }
+button.foil-b.foil-verb.quiet:hover { color: @foil_strong; }
+button.foil-b.foil-back { font-size: 0.86em; min-height: 0; }
+.foil-inside { margin: 2px -6px 0 -6px; }
+button.foil-row.foil-fold, button.foil-row.foil-inner {
+  border-bottom: none; min-height: 24px; padding: 1px 6px; border-radius: 4px;
+}
+button.foil-row.foil-inner { padding-left: 14px; }
+.foil-none { padding: 3px 6px; }
+/* Under the stage: one line, never higher. */
+.foil-line { min-height: 28px; margin-top: 6px; }
+button.foil-b.foil-found { color: @foil_strong; border-color: @foil_border; padding: 0 8px; }
+/* Over that line when there is more to say: a question, an answer, every fact. */
+.foil-band {
+  background-color: @window_bg_color; color: @foil_fg;
+  border-top: 1px solid @foil_accent; border-bottom: 1px solid @foil_hair;
+  box-shadow: 0 -8px 22px alpha(black, 0.22);
+}
+.foil-band-part { padding: 12px 24px; }
+/* The cells that keep a band's columns: nothing of their own to see. */
+flowbox.foil-cols > flowboxchild { padding: 0; margin: 0; border: none; outline: none; background: none; box-shadow: none; min-width: 0; min-height: 0; }
+.foil-band-part + .foil-band-part { border-top: 1px solid @foil_hair; }
+.foil-num {
+  min-width: 20px; min-height: 20px; border-radius: 10px; font-size: 0.86em; font-weight: 700;
+  background-color: @foil_accent; color: @foil_on_accent;
+}
+/* Settings: a card at the part of the window they are about. */
+.foil-prefs { border-radius: 6px; box-shadow: 0 6px 22px alpha(black, 0.28); }
+.foil-prefs, .foil-prefs > viewport { background: none; }
+.foil-prefs-tabs { margin: 10px 24px 0 24px; }
 /* Room for two lines always, so a longer verdict does not move the page. */
 .foil-verdict { min-height: 39px; }
 .foil-verdict link { color: @foil_strong; text-decoration-line: underline; }

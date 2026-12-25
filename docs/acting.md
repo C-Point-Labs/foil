@@ -1,6 +1,6 @@
 # Doing something about it
 
-Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the firewall already keeps other computers out of does not count as open. What is left can be acted on from the side panel:
+Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the firewall already keeps other computers out of does not count as open. What is left can be acted on from the card of the thing itself, which a click on it brings up:
 
 - A place on the map: **Block this address** (nothing on this computer can reach it any more; open TCP connections are closed, and with `conntrack` installed all other open traffic too).
 - An open port: **Close this port** (other computers can no longer connect; the program keeps working here). A port that may belong to a Docker container is never called closed: Docker lets other computers reach it past the firewall's rules.
@@ -9,7 +9,7 @@ Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the fi
 - A file the scanner flagged: **Move to quarantine**, and from there **Put it back** or **Delete for good**. See [Scanning and quarantine](scanning.md).
 - The firewall being off: **Turn on**. Foil never turns it off.
 
-Every action first shows what will happen in plain words, with the exact firewall rule or command, and says whether it can be undone. Firewall changes then ask for your password. A block lasts until the computer restarts unless you choose to keep it. Everything Foil changed is listed under **Changes Foil made**, each with **Remove**; the list is read from the firewall itself. An agent's second opinion can recommend an action but never carries one out.
+Every action first shows what will happen in plain words, with the exact firewall rule or command, and says whether it can be undone. Firewall changes then ask for your password. A block lasts until the computer restarts unless you choose to keep it. Everything Foil changed is listed under **Changes Foil made**, each with **Remove**: lay the network sheet flat (a click on **Network**, or `1`) and press `i`. The list is read from the firewall itself. An agent's second opinion can recommend an action but never carries one out.
 
 | Action | On | Undo | Password |
 |---|---|---|---|

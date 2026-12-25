@@ -153,6 +153,27 @@ fn days(list: &[Did], now: u64) -> Vec<Told> {
         .collect()
 }
 
+/// One thing Foil did, as the timeline's mark opens it: when, the sentence,
+/// and what the sentence leaves out.
+pub fn did_page(m: &Model, at: u64) -> Option<Detail> {
+    let d = m.activity.iter().find(|d| d.time == at)?;
+    let s = said(d);
+    Some(Detail {
+        kind: "Foil's record".into(),
+        tone: s.tone,
+        title: format!("{} · {}", time_of(d.time), day_name(d.time, m.now)),
+        text: d.text.clone(),
+        note: (!d.details.is_empty()).then(|| d.details.join(" ")),
+        actions: vec![super::inspector::Act {
+            label: "The whole record".into(),
+            key: "o",
+            tone: Tone::Plain,
+            cmd: super::inspector::Cmd::Show(Target::Activity),
+        }],
+        ..Default::default()
+    })
+}
+
 pub fn activity_page(m: &Model) -> Detail {
     let n = m.activity.len();
     Detail {
@@ -203,7 +224,7 @@ fn files(m: &Model) -> Told {
         (None, _) => item(
             "The scanner",
             Tone::Bad,
-            "No virus scanner is installed, so no file is checked. Foil can install ClamAV for you: the row is on the overview.",
+            "No virus scanner is installed, so no file is checked. Foil can install ClamAV for you: Review, at the top of the window, leads to it.",
             vec![],
         ),
         (Some(s), age) => item(
@@ -239,7 +260,7 @@ fn files(m: &Model) -> Told {
                     folders(listed(m))
                 ),
                 State::Stopped => format!(
-                    "All {} are scanned when you choose Scan now. Files are not checked as they arrive until the background watch runs again: the row on the overview starts it.",
+                    "All {} are scanned when you choose Scan now. Files are not checked as they arrive until the background watch runs again: Review, at the top of the window, leads to the row that starts it.",
                     folders(listed(m))
                 ),
                 State::Off => format!(
@@ -285,7 +306,7 @@ fn files(m: &Model) -> Told {
             "Files that arrive or change",
             Tone::Muted,
             format!(
-                "Not checked right now: you paused the background watch, {}. Foil remembers what comes in, the games Steam installs too, and checks it when you resume. The row on the overview does that.",
+                "Not checked right now: you paused the background watch, {}. Foil remembers what comes in, the games Steam installs too, and checks it when you resume. Review, at the top of the window, leads to the row that does that.",
                 crate::activity::when(since, m.now)
             ),
             vec![],
@@ -293,7 +314,7 @@ fn files(m: &Model) -> Told {
         (State::Stopped, _) | (State::Running, None) => item(
             "Files that arrive or change",
             Tone::Warn,
-            "Not checked right now: the background watch is switched on but not running. The row on the overview starts it.",
+            "Not checked right now: the background watch is switched on but not running. Review, at the top of the window, leads to the row that starts it.",
             vec![],
         ),
         (State::Off, _) => item(
@@ -401,7 +422,7 @@ fn network(m: &Model) -> Told {
             item(
                 "Firewall",
                 Tone::Muted,
-                "Foil reads whether the firewall is on and what it lets in. It changes it only when you choose to block an address or close a port, and the overview lists every change it made.",
+                "Foil reads whether the firewall is on and what it lets in. It changes it only when you choose to block an address or close a port, and the network sheet lists every change it made: lay it flat (1) and press i.",
                 vec![],
             ),
         ],

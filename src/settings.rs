@@ -18,9 +18,6 @@ use std::sync::{OnceLock, RwLock};
 pub const REFRESH_CHOICES: [u64; 4] = [2, 5, 10, 30];
 pub const OPACITY_MIN: u8 = 25;
 pub const OPACITY_MAX: u8 = 100;
-/// The side panel's width when the user set one, in pixels.
-pub const SIDE_MIN: u16 = 300;
-pub const SIDE_MAX: u16 = 760;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -162,9 +159,6 @@ pub struct Settings {
     /// to the internet that Foil had no note of (`outbound`). The record of
     /// what Foil did says it either way.
     pub first_connections: bool,
-    /// The side panel's width in pixels, as dragged; 0 is the usual width
-    /// for the window's size.
-    pub side_width: u16,
     /// Programs and folders in strong colours of every hue, in place of
     /// the theme's own (which may be few, or pale).
     pub vivid: bool,
@@ -189,7 +183,6 @@ impl Default for Settings {
             watch: true,
             quarantine_new: false,
             first_connections: true,
-            side_width: 0,
             vivid: false,
             unknown: serde_json::Map::new(),
         }
@@ -214,8 +207,6 @@ pub enum Setting {
     Watch(bool),
     QuarantineNew(bool),
     FirstConnections(bool),
-    /// 0 for the usual width, else `SIDE_MIN..=SIDE_MAX`.
-    SideWidth(u16),
     Vivid(bool),
 }
 
@@ -262,13 +253,6 @@ impl Settings {
             Setting::QuarantineNew(b) => self.quarantine_new = b,
             Setting::FirstConnections(b) => self.first_connections = b,
             Setting::Vivid(b) => self.vivid = b,
-            Setting::SideWidth(w) => {
-                self.side_width = if w == 0 {
-                    0
-                } else {
-                    w.clamp(SIDE_MIN, SIDE_MAX)
-                }
-            }
         }
         Ok(())
     }
@@ -277,9 +261,6 @@ impl Settings {
     /// allowed one.
     fn sanitise(mut self) -> Self {
         self.background_opacity = self.background_opacity.clamp(OPACITY_MIN, OPACITY_MAX);
-        if self.side_width != 0 {
-            self.side_width = self.side_width.clamp(SIDE_MIN, SIDE_MAX);
-        }
         if !REFRESH_CHOICES.contains(&self.refresh_secs) {
             self.refresh_secs = *REFRESH_CHOICES
                 .iter()

@@ -11,7 +11,7 @@
 //! to point at. What moves is light: along the threads and arcs that are
 //! in use, and around the places at their end (`Moving`).
 
-use super::canvas::{Out, Painter, Shape, pen};
+use super::canvas::{Out, Painter, Shape, pen, within};
 use super::inspector::Cmd;
 use super::{App, Target};
 use crate::land;
@@ -24,20 +24,30 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+mod flat;
+
 /// A sheet's depth, in the drawing's own units (about a pixel at 900 px),
 /// and how far one sheet stands above the next: as far as the height
 /// allows, between these two.
-const D: f64 = 280.0;
-const GAP_MIN: f64 = 140.0;
-const GAP_MAX: f64 = 250.0;
+const D: f64 = 340.0;
+const GAP_MIN: f64 = 175.0;
+const GAP_MAX: f64 = 270.0;
 /// Where the sheets are seen from: turned this far to the left and looking
 /// down this far (radians), and this many sheet widths away.
 const YAW: f64 = -0.25;
-const PITCH: f64 = 0.43;
+const PITCH: f64 = 0.50;
 const AWAY: f64 = 2.3;
 /// The narrowest and widest a sheet is drawn.
 const SHEET_MIN: f64 = 520.0;
-const SHEET_MAX: f64 = 980.0;
+const SHEET_MAX: f64 = 800.0;
+/// Where the room is low and wide the sheets may lie wider and closer
+/// together than that, to stay large enough to read: this wide and this
+/// close at most, fully so once the stage as it likes to stand would be
+/// drawn at `CRAMPED` pixels a unit, and not at all from `ROOMY` up.
+const SHEET_WIDE: f64 = 980.0;
+const GAP_LOW: f64 = 140.0;
+const ROOMY: f64 = 0.85;
+const CRAMPED: f64 = 0.6;
 /// How thick a sheet is.
 const THICK: f64 = 6.0;
 /// The quarantine's tray beside the files: from where, to where, how deep.
@@ -52,10 +62,12 @@ const NOTE: f64 = 0.66;
 const ROWS: usize = 9;
 const SHELF: usize = 3;
 const CELL: f64 = 16.0;
+/// How far one row of cells stands behind the next.
+const SHELF_ROW: f64 = D / ROWS as f64;
 /// How high a program stands that does nothing right now.
 const NUB: f64 = 4.0;
 /// Rows of file cells on the files sheet, and of dots on the land.
-const FILE_ROWS: usize = 26;
+const FILE_ROWS: usize = 32;
 const LAND_ROWS: usize = 28;
 /// The most threads and arcs that carry a moving light at once.
 const LIGHTS: usize = 40;
@@ -101,18 +113,28 @@ impl Geo {
     /// width and the gap between them are the ones that fill the room best.
     fn fit(w: f64, h: f64, left: f64, under: f64) -> Geo {
         let (rw, rh) = ((w - left - 10.0).max(80.0), (h - under - 8.0).max(60.0));
-        let mut best = (0.0, Geo::unit(SHEET_MIN, GAP_MIN), [0.0; 4]);
+        // The stage stands compact, as a stack rather than a strip, where
+        // the room lets it; a low room flattens it by degrees.
+        let b = Geo::unit(SHEET_MAX, GAP_MIN).bounds();
+        let liked = (rw / (b[2] - b[0])).min(rh / (b[3] - b[1]));
+        let flat = ((ROOMY - liked) / (ROOMY - CRAMPED)).clamp(0.0, 1.0);
+        let widest = SHEET_MAX + (SHEET_WIDE - SHEET_MAX) * flat;
+        let closest = GAP_MIN - (GAP_MIN - GAP_LOW) * flat;
+        let mut best = (0.0, Geo::unit(SHEET_MIN, closest), [0.0; 4]);
         for i in 0..=23 {
             for j in 0..=11 {
                 let mut g = Geo::unit(
-                    SHEET_MIN + (SHEET_MAX - SHEET_MIN) * i as f64 / 23.0,
-                    GAP_MIN + (GAP_MAX - GAP_MIN) * j as f64 / 11.0,
+                    SHEET_MIN + (widest - SHEET_MIN) * i as f64 / 23.0,
+                    closest + (GAP_MAX - closest) * j as f64 / 11.0,
                 );
                 let b = g.bounds();
                 let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
-                g.s = (rw / bw).min(rh / bh).max(0.3);
+                // What fits; never so small that nothing can be told apart,
+                // but a shape that does not fit gains nothing by that.
+                let s = (rw / bw).min(rh / bh);
+                g.s = s.max(0.3);
                 // The most room taken, and of two alike the larger drawing.
-                let score = bw * bh * g.s.powf(2.4);
+                let score = bw * bh * s.powf(2.4);
                 if score > best.0 {
                     best = (score, g, b);
                 }
@@ -499,8 +521,13 @@ fn strips(folders: &[Folder], cols: usize) -> Vec<usize> {
     v
 }
 
+/// After the folders' names: the way to add one.
+const ADD_FOLDER: &str = "+ add a folder";
+
 /// The most lines the folders' names take under the files.
 const LEGEND_ROWS: usize = 2;
+/// The room the names get at least, where the window has it.
+const LEGEND_ROOM: f64 = 600.0;
 
 /// Where things this wide stand, one after the other and on to the next
 /// line when `room` is up: the line and how far along it.
@@ -520,20 +547,23 @@ fn flow(wide: &[f64], room: f64, gap: f64) -> Vec<(usize, f64)> {
 
 /// The folders whose names fit under the files, in the order of their
 /// strips, and where each stands. When some are left out, one more place at
-/// the end, `more` wide, says how many. The smallest go first, one with a
-/// threat last: `keep` has whether there is one, and the number of files.
+/// the end, `more` wide, says how many; when none are, that place is `add`
+/// wide, for the way to add a folder (none when `add` is 0). The smallest
+/// go first, one with a threat last: `keep` has whether there is one, and
+/// the number of files.
 fn legend(
     wide: &[f64],
     keep: &[(bool, u64)],
-    more: f64,
+    (more, add): (f64, f64),
     room: f64,
     gap: f64,
 ) -> (Vec<usize>, Vec<(usize, f64)>) {
     let mut shown: Vec<usize> = (0..wide.len()).collect();
     loop {
         let mut w: Vec<f64> = shown.iter().map(|&i| wide[i]).collect();
-        if shown.len() < wide.len() {
-            w.push(more);
+        let tail = if shown.len() < wide.len() { more } else { add };
+        if tail > 0.0 {
+            w.push(tail);
         }
         let at = flow(&w, room, gap);
         if shown.len() <= 1 || at.last().is_none_or(|p| p.0 < LEGEND_ROWS) {
@@ -811,7 +841,9 @@ impl Strata {
 
 /// A caption beside a sheet: its name with the key that opens it as a
 /// list, and what there is on it. It starts below `after`, where the one
-/// above it ends. Returns the box it takes.
+/// above it ends. With `hold` it is that wide whatever its lines say, and a
+/// longer line is cut short: for lines that change all the time, which
+/// would move the caption with them. Returns the box it takes.
 #[allow(clippy::too_many_arguments)]
 fn caption(
     cr: &cairo::Context,
@@ -822,29 +854,42 @@ fn caption(
     title: &str,
     key: &str,
     notes: &[(String, Rgb)],
+    hold: Option<f64>,
+    bar: &[(Rgb, f64, f64)],
     t: &Tones,
     lit: bool,
 ) -> (f64, f64, f64, f64) {
     let pc = out.pc.clone();
+    // Beside the sheet, on the window's own ground.
+    out.bare = true;
     let name = pen::text(&pc, title, NAME, true);
     let (nw, nh) = pen::size(&name);
     let hint = pen::text(&pc, key, 0.72, false);
     let (kw, kh) = pen::size(&hint);
     let lines: Vec<_> = notes
         .iter()
-        .map(|(text, ink)| (pen::text(&pc, text, NOTE, false), *ink))
+        .map(|(text, ink)| {
+            let l = pen::text(&pc, text, NOTE, false);
+            if let Some(room) = hold {
+                pen::cap(&l, room);
+            }
+            (l, *ink)
+        })
         .collect();
     // Left of the sheet, its foot at the sheet's near corner. The edge leans
     // away to the left going up, so the top line has the least room.
-    let mut wide = nw + 17.0 + kw;
-    let mut tall = nh + 2.0;
+    let mut wide = (nw + 17.0 + kw).max(hold.unwrap_or(0.0));
+    // A running scan's bar: under the name, a part to a folder.
+    let bar_room = if bar.is_empty() { 0.0 } else { 11.0 };
+    let mut tall = nh + 2.0 + bar_room;
     for (l, _) in &lines {
         let (lw, lh) = pen::size(l);
         tall += lh + 1.0;
         wide = wide.max(lw);
     }
     let (near, far) = (g.p(0.0, 0.0, z), g.p(0.0, D, z));
-    let top = (near.1 - tall + 8.0).max(after);
+    // A scan's card has a frame, which keeps clear of the name above it.
+    let top = (near.1 - tall + 8.0).max(after + bar_room);
     let up = ((near.1 - top) / (near.1 - far.1)).clamp(0.0, 1.0);
     let right = near.0 + (far.0 - near.0) * up - 14.0;
     let x = (right - wide).max(4.0);
@@ -856,6 +901,34 @@ fn caption(
     }
     wide = wide.min(right - x).max(nw + 17.0 + kw);
     let mut y = top;
+    if !bar.is_empty() {
+        // The caption is the scan's card while it runs.
+        let f = (x - 9.0, top - 8.0, wide + 18.0, tall + 14.0);
+        cr.rectangle(
+            f.0.round() + 0.5,
+            f.1.round() + 0.5,
+            f.2.round(),
+            f.3.round(),
+        );
+        pen::set_a(cr, t.bg, 0.86);
+        let _ = cr.fill_preserve();
+        pen::set(cr, t.accent);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        let total: f64 = bar.iter().map(|b| b.1).sum::<f64>().max(1e-9);
+        let gaps = 2.0 * (bar.len() - 1) as f64;
+        let mut bx = x;
+        for (ink, share, done) in bar {
+            let bw = (wide - gaps) * share / total;
+            cr.rectangle(bx, top + nh + 3.0, bw, 5.0);
+            pen::set_a(cr, *ink, 0.3);
+            let _ = cr.fill();
+            cr.rectangle(bx, top + nh + 3.0, bw * done.clamp(0.0, 1.0), 5.0);
+            pen::set(cr, *ink);
+            let _ = cr.fill();
+            bx += bw + 2.0;
+        }
+    }
     out.text(&name, x, y, t.strong);
     let (bx, by, bw, bh) = (x + nw + 8.0, y + (nh - kh) / 2.0 - 1.0, kw + 9.0, kh + 2.0);
     cr.rectangle(bx.round() + 0.5, by.round() + 0.5, bw.round(), bh.round());
@@ -863,7 +936,7 @@ fn caption(
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     out.text(&hint, bx + 5.0, by + 1.0, t.muted);
-    y += nh + 2.0;
+    y += nh + 2.0 + bar_room;
     for (l, ink) in &lines {
         let (_, lh) = pen::size(l);
         out.text(l, x, y, *ink);
@@ -873,7 +946,24 @@ fn caption(
     if lit {
         pen::focus_rect(cr, b.0, b.1, b.2, b.3, t.accent);
     }
+    out.bare = false;
     b
+}
+
+/// The room kept beside the files for what a running scan says there: its
+/// step with how far it is, the folder it is in, the time left. Kept at all
+/// times, so a scan that starts or ends moves nothing either.
+const SCAN_ROOM: &str = "about 00 min left";
+
+/// The lines beside the files that may decide where the sheets start: those
+/// that stand still. What a running scan says changes all the time (folders
+/// are scanned by turns, and their names are as long as they like), so
+/// during one only the room kept for it counts.
+fn steady_lines(file_lines: &[String], scanning: bool) -> Vec<&str> {
+    let still = file_lines.iter().filter(|_| !scanning);
+    std::iter::once(SCAN_ROOM)
+        .chain(still.map(String::as_str))
+        .collect()
 }
 
 impl Painter for Strata {
@@ -882,6 +972,15 @@ impl Painter for Strata {
     }
 
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out) {
+        // A sheet laid flat is a plan of its own; nothing moves over it.
+        if let Some(sheet) = app.flat() {
+            self.moving.replace(Vec::new());
+            // A plan has its names on plain tiles and on the window's ground.
+            out.bare = true;
+            flat::draw(self, app, cr, w, h, out, &sheet);
+            out.bare = false;
+            return;
+        }
         let m = app.model.borrow();
         let t = app.tones.get();
         let pc = out.pc.clone();
@@ -912,14 +1011,40 @@ impl Painter for Strata {
         } else {
             t.bad_text
         };
-        let mut file_notes: Vec<(String, Rgb)> = crate::ui::text::files_lines(&m)
-            .into_iter()
+        let file_lines = crate::ui::text::files_lines(&m);
+        let mut file_notes: Vec<(String, Rgb)> = file_lines
+            .iter()
             .enumerate()
-            .map(|(i, x)| (x, if i == 0 { ink } else { t.muted }))
+            .map(|(i, x)| (x.clone(), if i == 0 { ink } else { t.muted }))
             .collect();
+        if scanning
+            && let (Some(done), Some(total)) =
+                (m.scan_progress.files_done, m.scan_progress.files_total)
+        {
+            use crate::ui::text::thousands;
+            file_notes.push((
+                format!("{} of {}", thousands(done), thousands(total)),
+                t.muted,
+            ));
+        }
         if let Some(left) = m.scan_progress.secs_left.filter(|_| scanning) {
             file_notes.push((crate::ui::text::time_left(left), t.muted));
         }
+        // A scan's bar in the folders' colours, each part as full as its
+        // folder is done.
+        let scan_bar: Vec<(Rgb, f64, f64)> = if scanning {
+            (m.folders.iter().enumerate())
+                .map(|(i, f)| {
+                    (
+                        app.folder_colour(i, 2),
+                        weight(f),
+                        m.scan_progress.folder_fraction(&f.path).unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // The programs whose file is in none of these folders (`/usr`,
         // `/opt`): a line of their own under the files, where their threads
         // start, and a click away from the list of them.
@@ -934,10 +1059,22 @@ impl Painter for Strata {
             })
             .count();
         let system_line = format!("{elsewhere} system");
-        if elsewhere > 0 {
-            file_notes.push((format!("{system_line}   "), t.muted));
+        let system_note = (elsewhere > 0).then(|| format!("{system_line}   "));
+        if let Some(note) = &system_note {
+            file_notes.push((note.clone(), t.muted));
         }
         let line = pen::size(&pen::text(&pc, "0", NOTE, false)).1;
+        // How much room the sheets' names get, which decides where the
+        // sheets start: from the lines that stand still only. A scan's own
+        // lines get the room kept for them and are cut short beyond it.
+        let widest = net_notes
+            .iter()
+            .chain(&program_notes)
+            .map(|(x, _)| x.as_str())
+            .chain(steady_lines(&file_lines, scanning))
+            .chain(system_note.as_deref())
+            .map(|x| pen::size(&pen::text(&pc, x, NOTE, false)).0)
+            .fold(line * 6.5, f64::max);
         // The folders' names under the files: a key to the colours of the
         // sheet's front edge, on lines of their own. How many lines that
         // takes is known before the sheets are placed, so nothing else can
@@ -956,14 +1093,7 @@ impl Painter for Strata {
         let (mark, name_gap, step) = ((line * 0.5).round(), line * 1.3, line * 1.25);
         let (g, (named, places)) = {
             // In steps, so a count that gains a digit does not move the
-            // sheets; and never more than a quarter of the drawing, which
-            // only a path being scanned would ask for.
-            let widest = net_notes
-                .iter()
-                .chain(&program_notes)
-                .chain(&file_notes)
-                .map(|(x, _)| pen::size(&pen::text(&pc, x, NOTE, false)).0)
-                .fold(line * 6.5, f64::max);
+            // sheets; and never more than a quarter of the drawing.
             let left = ((widest + 10.0) / 24.0).ceil() * 24.0;
             let fit = |rows: usize| {
                 let under = rows as f64 * step + 0.6 * line;
@@ -973,9 +1103,13 @@ impl Painter for Strata {
             // six digits, so that counting does not move the sheets.
             let count_room = pen::size(&pen::text(&pc, "000,000", NOTE, false)).0;
             let more = pen::size(&pen::text(&pc, "+00 more", NOTE, false)).0;
+            let add = pen::size(&pen::text(&pc, ADD_FOLDER, NOTE, false)).0;
             let keep: Vec<_> = m.folders.iter().map(|f| (has_threat(f), f.files)).collect();
             let lay = |g: &Geo, count_room: f64| {
-                let room = w - 10.0 - g.p(0.0, 0.0, 0.0).0;
+                // Under the sheets, about as wide as they stand: the names
+                // go on to a next line rather than far out past the drawing.
+                let x0 = g.p(0.0, 0.0, 0.0).0;
+                let room = (g.bounds()[2] + 24.0).max(x0 + LEGEND_ROOM).min(w - 10.0) - x0;
                 let wide: Vec<f64> = names
                     .iter()
                     .map(|(name, count)| {
@@ -984,13 +1118,20 @@ impl Painter for Strata {
                         mark + 13.0 + pen::size(name).0 + kw
                     })
                     .collect();
-                legend(&wide, &keep, more, room, name_gap)
+                legend(&wide, &keep, (more, add), room, name_gap)
             };
-            let g = fit(1);
-            let one = lay(&g, count_room).1.last().is_none_or(|p| p.0 == 0);
-            let g = if one { g } else { fit(LEGEND_ROWS) };
+            // As few lines kept free as the names need.
+            let mut g = fit(1);
+            for rows in 1..=LEGEND_ROWS {
+                g = fit(rows);
+                if lay(&g, count_room).1.last().is_none_or(|p| p.0 < rows) {
+                    break;
+                }
+            }
             (g, lay(&g, 0.0))
         };
+        let b = g.bounds();
+        out.body = Some((b[0], b[1], b[2] - b[0], b[3] - b[1]));
 
         // Thousands of small tiles: the quick way to smooth an edge takes half
         // the time and looks the same at this size.
@@ -1048,9 +1189,9 @@ impl Painter for Strata {
             let (c, r) = (at.0 as f64, at.1 as f64);
             (
                 c * cw + cw * 0.5 - 5.4,
-                r * 31.1 + 9.0,
+                r * SHELF_ROW + 9.0,
                 c * cw + cw * 0.5 + 5.4,
-                r * 31.1 + 22.0,
+                r * SHELF_ROW + 22.0,
             )
         };
         let colour = |x: &Group| -> Rgb {
@@ -1083,8 +1224,21 @@ impl Painter for Strata {
         };
         // The sheets' names, first: every other name keeps clear of them.
         let mut taken: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let b = caption(cr, out, &g, z2, 0.0, "Network", "1", &net_notes, &t, false);
-        out.link(Shape::Rect(b.0, b.1, b.2, b.3), Cmd::OpenPlaces);
+        let b = caption(
+            cr,
+            out,
+            &g,
+            z2,
+            0.0,
+            "Network",
+            "1",
+            &net_notes,
+            None,
+            &[],
+            &t,
+            matches!(sel, Some(Target::Network)),
+        );
+        out.hit(Target::Network, Shape::Rect(b.0, b.1, b.2, b.3));
         taken.push(b);
         let b = caption(
             cr,
@@ -1095,6 +1249,8 @@ impl Painter for Strata {
             "Programs",
             "2",
             &program_notes,
+            None,
+            &[],
             &t,
             matches!(sel, Some(Target::Programs)),
         );
@@ -1109,8 +1265,10 @@ impl Painter for Strata {
             "Files",
             "3",
             &file_notes,
+            scanning.then_some(widest),
+            &scan_bar,
             &t,
-            false,
+            matches!(sel, Some(Target::Files)),
         );
         // Where the threads of those programs start: a mark after the line.
         let mut system_at = None;
@@ -1122,14 +1280,17 @@ impl Painter for Strata {
             pen::set(cr, t.muted);
             let _ = cr.fill();
             system_at = Some(at);
-            out.link(Shape::Rect(b.0, b.1, b.2, ly - b.1), Cmd::OpenFolders);
+            out.hit(Target::Files, Shape::Rect(b.0, b.1, b.2, ly - b.1));
             out.hit(Target::Programs, Shape::Rect(b.0, ly, b.2, lh + 5.0));
         } else {
-            out.link(Shape::Rect(b.0, b.1, b.2, b.3), Cmd::OpenFolders);
+            out.hit(Target::Files, Shape::Rect(b.0, b.1, b.2, b.3));
         }
         taken.push(b);
 
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
+        // A threat's name stands by its cell: what waits is named where it is.
+        let mut threat_hits: Vec<(Target, Shape)> = Vec::new();
+        let waiting = super::attention::items(&m);
         let mut starts: Vec<usize> = Vec::new();
         // Where names stand under the sheet's front.
         let mut rows: Vec<(f64, f64, f64, f64)> = Vec::new();
@@ -1158,7 +1319,7 @@ impl Painter for Strata {
             // Tiles in three greys and here and there a gap: files, not a
             // grid. Always the same ones, so nothing flickers.
             for shade in 0..3u32 {
-                for c in done.clamp(c0, c1)..c1 {
+                for c in done.min(c1).max(c0)..c1 {
                     for r in 0..FILE_ROWS {
                         let k = grain(c, r);
                         if k % 3 == shade && !k.is_multiple_of(19) {
@@ -1171,7 +1332,7 @@ impl Painter for Strata {
                 let _ = cr.fill();
             }
             // What the scan has been over, brightest right behind it.
-            for c in c0..done.clamp(c0, c1) {
+            for c in c0..done.min(c1).max(c0) {
                 for r in (0..FILE_ROWS).filter(|&r| !grain(c, r).is_multiple_of(19)) {
                     let (x0, y0, x1, y1) = file_cell(c, r);
                     poly(cr, &g.corners(x0, y0, x1, y1, z0));
@@ -1238,6 +1399,31 @@ impl Painter for Strata {
                 poly(cr, &g.corners(ax - 0.6, ay - 0.8, bx + 0.6, by + 0.8, z0));
                 pen::set(cr, t.bad);
                 let _ = cr.fill();
+                if k == 0 {
+                    let mine: Vec<_> = (waiting.iter())
+                        .filter(|w| {
+                            matches!(w, super::attention::Item::Threat { path, .. }
+                                if folder_of(path, &m.folders) == Some(i))
+                        })
+                        .collect();
+                    if let Some(first) = mine.first() {
+                        let words = match mine.len() {
+                            1 => format!("■ {}", first.name()),
+                            n => format!("■ {} +{}", first.name(), n - 1),
+                        };
+                        let l = pen::text(&pc, &words, NOTE, true);
+                        pen::cap(&l, 230.0);
+                        let (lw, lh) = pen::size(&l);
+                        let b = (at.0 + 12.0, at.1 - lh - 12.0, lw, lh);
+                        taken.push(plated(b));
+                        out.plate(b);
+                        out.text(&l, b.0, b.1, t.bad_text);
+                        threat_hits.push((
+                            first.target(),
+                            Shape::Rect(b.0 - 4.0, b.1 - 2.0, b.2 + 8.0, b.3 + 4.0),
+                        ));
+                    }
+                }
             }
             c0 = c1;
         }
@@ -1248,7 +1434,8 @@ impl Painter for Strata {
             out.text(&l, mid.0 - lw / 2.0, mid.1 - lh / 2.0, t.muted);
         }
         // Their names, in the order of the strips, each behind a mark in the
-        // strip's colour.
+        // strip's colour. Under the sheet, on the window's own ground.
+        out.bare = true;
         let corner = g.p(0.0, 0.0, z0);
         let place = |(row, x): (usize, f64)| {
             let top = corner.1 + THICK * g.s + 0.5 * line;
@@ -1272,12 +1459,18 @@ impl Painter for Strata {
             rows.push(b);
         }
         // The ones left out: how many, and a click away from the list.
+        // With every folder named, the way to add one stands there.
         if let Some(&at) = places.get(named.len()) {
-            let l = format!("+{} more", m.folders.len() - named.len());
+            let left_out = m.folders.len() - named.len();
+            let (l, cmd) = if left_out > 0 {
+                (format!("+{left_out} more"), Cmd::Show(Target::Files))
+            } else {
+                (ADD_FOLDER.to_string(), Cmd::PickFolder)
+            };
             let l = pen::text(&pc, &l, NOTE, false);
             let ((lw, lh), (x, y)) = (pen::size(&l), place(at));
             out.text(&l, x, y, t.muted);
-            out.link(Shape::Rect(x - 4.0, y, lw + 8.0, lh), Cmd::OpenFolders);
+            out.link(Shape::Rect(x - 4.0, y, lw + 8.0, lh), cmd);
             rows.push((x, y, lw, lh));
         }
         // The scan: a line across the sheet where it is, and its light.
@@ -1351,9 +1544,10 @@ impl Painter for Strata {
         out.text(&held, lx, ly, if some { t.strong } else { t.muted });
         out.text(&n, lx + hw + 7.0, ly, t.muted);
         if some {
-            out.link(Shape::Quad(tray), Cmd::OpenQuarantine);
-            out.link(Shape::Rect(lx, ly, hw + 20.0, hh), Cmd::OpenQuarantine);
+            out.link(Shape::Quad(tray), Cmd::Show(Target::Files));
+            out.link(Shape::Rect(lx, ly, hw + 20.0, hh), Cmd::Show(Target::Files));
         }
+        out.bare = false;
 
         // ------------------------------------------------- files to programs
         // The file a program runs from, when it is in a scanned folder.
@@ -1618,10 +1812,21 @@ impl Painter for Strata {
 
         // Names over the programs worth one: what counts, what is picked,
         // what talks, what is busy. A name that would cover another is left.
+        // What is open to the network stands at the program that opened it:
+        // attention is on the stage, where the thing is.
+        let open_of = |name: &str| {
+            let name = name.to_string();
+            (m.open_ports.iter()).filter(move |p| !p.expected && p.program == name)
+        };
+        let mut tag_hits: Vec<(Target, Shape)> = Vec::new();
         let mut order: Vec<usize> = (0..groups.len())
             .filter(|&i| {
                 let x = &groups[i];
-                x.bad || x.conns > 0 || x.cpu >= 10.0 || sel_proc.is_some_and(|s| s.name == x.name)
+                x.bad
+                    || x.conns > 0
+                    || x.cpu >= 10.0
+                    || sel_proc.is_some_and(|s| s.name == x.name)
+                    || open_of(x.name).next().is_some()
             })
             .collect();
         order.sort_by_key(|&i| {
@@ -1629,6 +1834,7 @@ impl Painter for Strata {
             (
                 !sel_proc.is_some_and(|s| s.name == x.name),
                 !x.bad,
+                open_of(x.name).next().is_none(),
                 std::cmp::Reverse(x.conns),
             )
         });
@@ -1641,9 +1847,18 @@ impl Painter for Strata {
             let use_ = pen::text(&pc, &format!("{}%", x.cpu.round() as u32), NOTE, false);
             let (nw, nh) = pen::size(&name);
             let (uw, _) = pen::size(&use_);
-            let full = nw + 6.0 + uw;
+            let open: Vec<_> = open_of(x.name).collect();
+            let tag = open.first().map(|p| {
+                let words = match open.len() {
+                    1 => format!("▲ {}", p.port),
+                    n => format!("▲ {} +{}", p.port, n - 1),
+                };
+                pen::text(&pc, &words, NOTE, true)
+            });
+            let tw = tag.as_ref().map_or(0.0, |l| pen::size(l).0 + 8.0);
+            let full = nw + 6.0 + uw + tw;
             // Over its leader, or a little to either side when that is taken.
-            let forced = x.bad || sel_proc.is_some_and(|s| s.name == x.name);
+            let forced = x.bad || !open.is_empty() || sel_proc.is_some_and(|s| s.name == x.name);
             let y = head.1 - nh - 5.0;
             let spots = [
                 (head.0 - full / 2.0, y),
@@ -1656,7 +1871,7 @@ impl Painter for Strata {
             ];
             let free = spots
                 .iter()
-                .map(|at| (at.0.clamp(4.0, (w - full - 4.0).max(4.0)), at.1, full, nh))
+                .map(|at| (within(at.0, 4.0, w - full - 4.0), at.1, full, nh))
                 .find(|b| !taken.iter().any(|r| overlaps(*r, plated(*b))));
             let Some(b) = free.or(forced.then_some((head.0 + 12.0, head.1 + 2.0, full, nh))) else {
                 continue;
@@ -1678,6 +1893,12 @@ impl Painter for Strata {
                 fade,
             );
             out.text_a(&use_, b.0 + nw + 6.0, b.1, t.muted, fade);
+            if let (Some(tag), Some(p)) = (&tag, open.first()) {
+                let tx = b.0 + nw + 6.0 + uw + 8.0;
+                out.text_a(tag, tx, b.1, t.warn, 1.0);
+                let port = super::attention::canonical(&m, Target::Port(p.key.clone()));
+                tag_hits.push((port, Shape::Rect(tx - 4.0, b.1, tw, b.3)));
+            }
             prog_hits.insert(
                 0,
                 (
@@ -1881,7 +2102,7 @@ impl Painter for Strata {
             let Some(b) = free else { continue };
             named.push(plated(b));
             // A name that had to step away from its point is tied to it.
-            let near = (at.0.clamp(b.0, b.0 + b.2), at.1.clamp(b.1, b.1 + b.3));
+            let near = (within(at.0, b.0, b.0 + b.2), within(at.1, b.1, b.1 + b.3));
             if (near.0 - at.0).hypot(near.1 - at.1) > 12.0 {
                 cr.move_to(at.0, at.1);
                 cr.line_to(near.0, near.1);
@@ -1925,7 +2146,14 @@ impl Painter for Strata {
         self.moving.replace(moving);
 
         // What a click lands on, the nearest sheet first.
-        for (target, shape) in place_hits.into_iter().chain(prog_hits).chain(folder_hits) {
+        // A tag answers before the name it stands beside.
+        for (target, shape) in tag_hits
+            .into_iter()
+            .chain(threat_hits)
+            .chain(place_hits)
+            .chain(prog_hits)
+            .chain(folder_hits)
+        {
             out.hit(target, shape);
         }
     }
@@ -2053,6 +2281,24 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_does_not_move_the_sheets() {
+        let lines = |folder: &str| vec!["scanning · 87%".to_string(), folder.to_string()];
+        // Whatever folder the scan is in, the same lines decide the room.
+        assert_eq!(
+            steady_lines(&lines("~/Downloads"), true),
+            steady_lines(&lines("~/.local/share/applications"), true),
+        );
+        assert_eq!(steady_lines(&lines("~/Downloads"), true), [SCAN_ROOM]);
+        // Without a scan the lines stand still, and count; the scan's room
+        // is kept, so starting one moves nothing.
+        let still = vec!["11,641 files".to_string(), "clean".to_string()];
+        assert_eq!(
+            steady_lines(&still, false),
+            [SCAN_ROOM, "11,641 files", "clean"]
+        );
+    }
+
+    #[test]
     fn the_stage_stays_in_its_room() {
         for (w, h) in [
             (1309.0, 564.0),
@@ -2120,7 +2366,7 @@ mod tests {
             (false, 9),
         ];
         for room in [120.0, 300.0, 480.0, 700.0, 1100.0, 2000.0] {
-            let (shown, at) = legend(&wide, &keep, 70.0, room, 20.0);
+            let (shown, at) = legend(&wide, &keep, (70.0, 0.0), room, 20.0);
             assert!(shown.is_sorted());
             let left_out = shown.len() < wide.len();
             assert_eq!(at.len(), shown.len() + usize::from(left_out));
@@ -2134,10 +2380,10 @@ mod tests {
         }
         // All of them on one line when there is room, the smallest left out
         // first when there is not.
-        assert_eq!(legend(&wide, &keep, 70.0, 2000.0, 20.0).0.len(), 7);
-        let (shown, _) = legend(&wide, &keep, 70.0, 640.0, 20.0);
+        assert_eq!(legend(&wide, &keep, (70.0, 0.0), 2000.0, 20.0).0.len(), 7);
+        let (shown, _) = legend(&wide, &keep, (70.0, 0.0), 640.0, 20.0);
         assert!(!shown.contains(&6) && shown.contains(&5));
-        assert!(legend(&[], &[], 70.0, 500.0, 20.0).1.is_empty());
+        assert!(legend(&[], &[], (70.0, 0.0), 500.0, 20.0).1.is_empty());
     }
 
     #[test]

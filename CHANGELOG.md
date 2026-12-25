@@ -2,6 +2,30 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.4.0 (2026-12-25)
+
+### The window
+
+- The side panel is gone. The drawings have the whole window, and what there is to know or do about a thing stands at that thing: a click on a place, a program, a folder or a moment puts a card there, with a small drawing of it, what it has to do with and at most three things to do. The card stands on the bare ground beside the sheets where the window has it, and a click anywhere beside the card, or Esc, puts it away.
+- The menu behind **more** on a card stays open while the card's numbers change under it.
+- The three sheets stand as a compact stack, deeper and less wide, with the folders' names under them and not out to the window's edge. In a low, wide window they lie flatter, to stay large enough to read.
+- The timeline takes only the height of the ports that have a lane; the sheets get the rest.
+- A window lower than 840 pixels scrolls, as a narrow one does: the sheets get the height of the window and the timeline stands under them, where the two used to be pressed into each other.
+- The line under the stage says the rest in a sentence and a few facts, each copied with a click. `i` shows every fact.
+- What needs attention is named on the stage itself: an open port stands beside its program, a threat beside its file. **Review** walks through them one at a time, each where it is, and a decision can be taken back from the line.
+- A click on a sheet's name lays that sheet flat as a plan: every folder with its subfolders and the quarantine, every place with what is open to your network, every program that does something. Keys 1, 2 and 3 do the same; the same click stands it up again.
+- A sheet lying flat has **all sheets** in its corner: one click, or Esc, stands the three sheets up again, also from a place, program or folder picked on it.
+- In a window that is not wide, a sheet lying flat has its name over the plan and not in a column beside it, so the plan keeps the width. Words no longer run out of their box or over what stands beside them: the box beside the plan is as wide as its title, a long place name stays on the map, and what is set for a sheet is written out.
+- In a narrow window the line under the sheets is two lines, what it says and what there is to do, and the things to do on a card stand under each other when they do not fit whole side by side.
+- A question before a change and an agent's second opinion stand in a band over the timeline, in columns that go on on a next row where the window is not wide enough for them. The first things an answer names get a number, and the same number stands at that thing on the stage.
+- What Foil did is a lane of its own on the timeline: a mark for each scan, check and first connection, with a card that says what happened.
+- The settings hang where they belong: Foil's own at the gear, and from there those of the network, the files and the timeline, each at its part of the window.
+- A running scan turns the name of the files into its card: a bar with a part for each folder, how many files are done and how long it still takes.
+- In a light theme the window lets less of the desktop through, so the stage no longer turns grey over a dark wallpaper, and names beside the sheets no longer stand in a pale smear.
+- **add a folder** stands after the folders' names under the files, and each program's colour over the timeline. The small arrow beside **Scan now** holds **Scan everything again**.
+- While a scan runs, the sheets no longer shift with the name of the folder being scanned.
+- The list of running programs can no longer be sorted by memory, name or age; search (`/`) finds a program by name.
+
 ## 0.3.0 (2026-12-24)
 
 ### Files

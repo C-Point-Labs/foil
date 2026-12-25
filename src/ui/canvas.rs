@@ -16,7 +16,7 @@ use super::{App, Target};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{cairo, glib, graphene, pango};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::TAU;
 use std::rc::{Rc, Weak};
 
@@ -61,12 +61,20 @@ impl Shape {
 pub struct Out {
     pub pc: pango::Context,
     pub hits: Vec<(Target, Shape)>,
-    pub texts: Vec<(pango::Layout, f64, f64, crate::theme::Rgb, f64)>,
+    /// Each with whether it gets a halo (see `bare`).
+    pub texts: Vec<(pango::Layout, f64, f64, crate::theme::Rgb, f64, bool)>,
+    /// Text added while this is set stands on bare ground, with nothing
+    /// drawn under it: it gets no halo, which would show as a smear of its
+    /// own where the window lets the desktop through.
+    pub bare: bool,
     /// Plates under labels (x, y, width, height of the words): drawn over
     /// the drawing and under the text, so a label reads whatever it is on.
     pub plates: Vec<(f64, f64, f64, f64)>,
     /// Clickable words that are not things ("+3 more"), and what they do.
     pub links: Vec<(Shape, Cmd)>,
+    /// The box the drawing itself stands in, when it leaves bare ground
+    /// around it: a card stands on that ground rather than on the drawing.
+    pub body: Option<(f64, f64, f64, f64)>,
 }
 
 impl Out {
@@ -83,10 +91,10 @@ impl Out {
     }
     /// Text with its top-left at (x, y).
     pub fn text(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb) {
-        self.texts.push((l.clone(), x, y, c, 1.0));
+        self.texts.push((l.clone(), x, y, c, 1.0, !self.bare));
     }
     pub fn text_a(&mut self, l: &pango::Layout, x: f64, y: f64, c: crate::theme::Rgb, a: f64) {
-        self.texts.push((l.clone(), x, y, c, a));
+        self.texts.push((l.clone(), x, y, c, a, !self.bare));
     }
 }
 
@@ -146,6 +154,12 @@ mod imp {
         pub app: RefCell<Weak<App>>,
         pub hits: RefCell<Vec<(Target, Shape)>>,
         pub links: RefCell<Vec<(Shape, Cmd)>>,
+        /// The boxes of the labels last drawn: what a card should not cover.
+        pub plates: RefCell<Vec<(f64, f64, f64, f64)>>,
+        /// The box the drawing stands in, with bare ground around it.
+        pub body: Cell<Option<(f64, f64, f64, f64)>>,
+        /// Called after each drawing: the things have their places again.
+        pub drawn: RefCell<Option<Rc<dyn Fn()>>>,
         /// The height last asked for, to notice when the content needs another.
         pub asked: std::cell::Cell<(i32, i32)>,
         /// Fill the room the window gives, instead of asking for a height
@@ -268,8 +282,10 @@ mod imp {
                 pc: obj.pango_context(),
                 hits: Vec::new(),
                 texts: Vec::new(),
+                bare: false,
                 plates: Vec::new(),
                 links: Vec::new(),
+                body: None,
             };
             let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
             let mut img = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
@@ -310,14 +326,14 @@ mod imp {
                 snapshot.pop();
                 snapshot.append_border(&rr, &[1.0; 4], &[line; 4]);
             }
-            for (layout, x, y, c, a) in &out.texts {
+            for (layout, x, y, c, a, haloed) in &out.texts {
                 let (tw, th) = layout.pixel_size();
                 let x = x.min(w - tw as f64).max(0.0);
                 let y = y.min(h - th as f64).max(0.0);
                 // A halo in the window's own colour under every word, as on a
                 // printed map: a name over the dotted land, a thread or a
                 // block stays readable, whatever is drawn beneath it.
-                for (dx, dy) in HALO {
+                for (dx, dy) in HALO.iter().filter(|_| *haloed) {
                     snapshot.save();
                     snapshot.translate(&graphene::Point::new(
                         x.round() as f32 + dx,
@@ -333,8 +349,13 @@ mod imp {
                 snapshot.restore();
             }
             snapshot.pop();
+            *self.plates.borrow_mut() = out.plates.clone();
+            self.body.set(out.body);
             *self.hits.borrow_mut() = out.hits;
             *self.links.borrow_mut() = out.links;
+            if let Some(f) = self.drawn.borrow().clone() {
+                glib::idle_add_local_once(move || f());
+            }
             // Label sizes or counts changed what this view needs: measure again.
             let (fw, fh) = self.asked.get();
             if !self.fit.get() && fw > 0 && painter.height_for(fw) != fh {
@@ -486,10 +507,17 @@ impl Canvas {
             } else if let (Some(cmd), Some(app)) = (c.link_at(x, y), c.imp().app.borrow().upgrade())
             {
                 app.run(cmd);
-            } else if let Some(p) = c.imp().painter.borrow().as_ref()
-                && p.press(x, y)
+            } else if c
+                .imp()
+                .painter
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.press(x, y))
             {
                 c.redraw();
+            } else if let Some(app) = c.imp().app.borrow().upgrade() {
+                // Bare ground: the card that stood over it goes away.
+                app.click_away();
             }
         });
         c.add_controller(drag);
@@ -558,7 +586,43 @@ impl Canvas {
             .map(|(t, _)| t.clone())
     }
 
+    /// Call `f` after each drawing (not during it): the things are where
+    /// they are now.
+    pub fn on_drawn(&self, f: impl Fn() + 'static) {
+        self.imp().drawn.replace(Some(Rc::new(f)));
+    }
+
+    /// The boxes of the labels and the things with words, as last drawn.
+    /// The box the drawing stands in, when there is bare ground around it.
+    pub fn body(&self) -> Option<(f64, f64, f64, f64)> {
+        self.imp().body.get()
+    }
+
+    pub fn boxes(&self) -> Vec<(f64, f64, f64, f64)> {
+        let mut all = self.imp().plates.borrow().clone();
+        all.extend(
+            self.imp()
+                .hits
+                .borrow()
+                .iter()
+                .filter_map(|(_, s)| match *s {
+                    Shape::Rect(x, y, w, h) => Some((x, y, w, h)),
+                    _ => None,
+                }),
+        );
+        all
+    }
+
     /// What clickable words at (x, y) do.
+    /// The middle of the first link drawn that `is` holds for.
+    #[cfg(test)]
+    pub fn link_spot(&self, is: impl Fn(&Cmd) -> bool) -> Option<(f64, f64)> {
+        (self.imp().links.borrow().iter()).find_map(|(s, c)| match *s {
+            Shape::Rect(x, y, w, h) if is(c) => Some((x + w / 2.0, y + h / 2.0)),
+            _ => None,
+        })
+    }
+
     pub fn link_at(&self, x: f64, y: f64) -> Option<Cmd> {
         self.imp()
             .links
@@ -566,6 +630,44 @@ impl Canvas {
             .iter()
             .find(|(s, _)| s.contains(x, y))
             .map(|(_, c)| c.clone())
+    }
+
+    /// Everything drawn that answers to a click, in the order it answers.
+    pub fn things(&self) -> Vec<Target> {
+        let mut all: Vec<Target> = Vec::new();
+        for (t, _) in self.imp().hits.borrow().iter() {
+            if !all.contains(t) {
+                all.push(t.clone());
+            }
+        }
+        all
+    }
+
+    /// The box a thing is drawn in: around its hit region, and for a large
+    /// one (a folder's whole strip) around its middle.
+    pub fn box_of(&self, t: &Target) -> Option<(f64, f64, f64, f64)> {
+        let (cx, cy) = self.spot_of(t)?;
+        let hits = self.imp().hits.borrow();
+        let (_, s) = hits.iter().find(|(x, _)| x == t)?;
+        let (x, y, w, h) = match *s {
+            Shape::Rect(x, y, w, h) => (x, y, w, h),
+            Shape::Circle(x, y, r) => (x - r, y - r, 2.0 * r, 2.0 * r),
+            Shape::Sector(..) => (cx - 6.0, cy - 6.0, 12.0, 12.0),
+            Shape::Quad(q) => {
+                let (x0, x1) = q
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+                let (y0, y1) = q
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        };
+        Some(head_box(
+            (x, y, w, h),
+            (cx, cy),
+            matches!(*s, Shape::Rect(..)),
+        ))
     }
 
     /// Where a thing is drawn: the middle of its hit region.
@@ -615,6 +717,64 @@ impl Canvas {
 }
 
 /// Small drawing helpers shared by the painters.
+/// `v` kept between `lo` and `hi`, and at `lo` when they cross. `f64::clamp`
+/// panics when they cross, and two bounds worked out from the same box can
+/// cross by a rounding hair: a panic while drawing closes the window.
+pub fn within(v: f64, lo: f64, hi: f64) -> f64 {
+    v.min(hi).max(lo)
+}
+
+/// The box a card hangs on, for a thing drawn in `b` (x, y, width, height)
+/// with its middle at `mid`. A large flat box is known by its head, where
+/// its name stands; a large sheet seen at an angle by its middle.
+fn head_box(b: (f64, f64, f64, f64), mid: (f64, f64), flat: bool) -> (f64, f64, f64, f64) {
+    let (x, y, w, h) = b;
+    let (w2, h2) = (w.min(140.0), h.min(60.0));
+    if flat {
+        return (x, y, w2, h2);
+    }
+    (
+        within(mid.0, x + w2 / 2.0, x + w - w2 / 2.0) - w2 / 2.0,
+        within(mid.1, y + h2 / 2.0, y + h - h2 / 2.0) - h2 / 2.0,
+        w2,
+        h2,
+    )
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_that_cross_by_a_hair_do_not_stop_the_window() {
+        // A dot smaller than a card's head: both bounds are its middle,
+        // worked out two ways, and they differ in the last digit for some
+        // places on the map. This one closed the window.
+        assert_eq!(
+            within(5.0, 546.8788888854285, 546.8788888854284),
+            546.8788888854285
+        );
+        assert_eq!(within(0.0, 1.0, 3.0), 1.0);
+        assert_eq!(within(2.0, 1.0, 3.0), 2.0);
+        assert_eq!(within(9.0, 1.0, 3.0), 3.0);
+        for i in 0..20_000 {
+            let (x, y) = (
+                f64::from(i) * 0.137_913 + 0.31,
+                f64::from(i) * 0.071_3 + 11.7,
+            );
+            let r = 3.0 + f64::from(i % 97) * 0.173;
+            let b = head_box((x - r, y - r, 2.0 * r, 2.0 * r), (x, y), false);
+            assert!(
+                (b.0 - (x - r)).abs() < 1e-6 && (b.1 - (y - r)).abs() < 1e-6,
+                "{i}: {b:?}"
+            );
+        }
+        // A wide sheet seen at an angle: the head stays inside it.
+        let b = head_box((100.0, 50.0, 900.0, 300.0), (120.0, 60.0), false);
+        assert_eq!(b, (100.0, 50.0, 140.0, 60.0));
+    }
+}
+
 pub mod pen {
     use crate::theme::Rgb;
     use gtk::{cairo, pango};
@@ -678,6 +838,15 @@ pub mod pen {
         if size(l).0 > max {
             l.set_width((max.max(8.0) * pango::SCALE as f64) as i32);
             l.set_ellipsize(pango::EllipsizeMode::End);
+        }
+    }
+
+    /// Keep a layout within `max` by going on on the next line, for words
+    /// that say what something is and cannot be cut short.
+    pub fn wrap(l: &pango::Layout, max: f64) {
+        if size(l).0 > max {
+            l.set_width((max.max(8.0) * pango::SCALE as f64) as i32);
+            l.set_wrap(pango::WrapMode::WordChar);
         }
     }
 

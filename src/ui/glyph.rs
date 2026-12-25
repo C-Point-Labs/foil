@@ -393,12 +393,6 @@ pub fn image(g: Glyph) -> gtk::DrawingArea {
     a
 }
 
-/// Draw an `image` in a colour of its own instead of the text's.
-pub fn tint(a: &gtk::DrawingArea, rgb: (f64, f64, f64)) {
-    a.set_widget_name(&format!("tint:{:.4}:{:.4}:{:.4}", rgb.0, rgb.1, rgb.2));
-    a.queue_draw();
-}
-
 /// The colour `tint` gave this widget, if any.
 fn tint_of(a: &gtk::DrawingArea) -> Option<(f64, f64, f64)> {
     let name = a.widget_name();

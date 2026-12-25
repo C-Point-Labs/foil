@@ -2,7 +2,7 @@
 //! running), one lane per open port, scans, signature updates and "now".
 
 use super::attention::port_groups;
-use super::canvas::{Out, Painter, Shape, pen};
+use super::canvas::{Out, Painter, Shape, pen, within};
 use super::text::clock;
 use super::{App, Target};
 use gtk::cairo;
@@ -66,12 +66,27 @@ thread_local! {
     static LINE: Cell<f64> = const { Cell::new(15.0) };
 }
 
-/// Lanes the fixed timeline track has room for at full spacing.
+/// How far the lane of what Foil did stands above the scans.
+const FOIL: f64 = 18.0;
+
+/// The most lanes the fixed timeline track gives full spacing: more than
+/// these squeeze into the same room. Fewer take only their own, and the
+/// stage above gets the rest.
 const FIT_LANES: usize = 5;
 
 thread_local! {
     /// The height the timeline was last drawn at (rows squeeze to fit it).
     static DRAWN_H: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+}
+
+/// How many ports have a lane now. Asked while the window is measured,
+/// which is never the moment to insist on numbers that are being written:
+/// then it is as many as a window that fits shows at most.
+fn lanes_now() -> usize {
+    super::SELF
+        .with(|s| s.borrow().upgrade())
+        .and_then(|a| a.model.try_borrow().ok().map(|m| port_groups(&m).len()))
+        .unwrap_or(FIT_LANES)
 }
 
 fn rows(n_lanes: usize) -> (f64, f64, f64, f64, f64) {
@@ -85,19 +100,21 @@ fn rows_in(n_lanes: usize, h: f64) -> (f64, f64, f64, f64, f64) {
     let lh = LINE.with(|l| l.get());
     let full = lh.max(15.0);
     // base + 22 + (n-1)*row + 20 + 20 + 18 + lh + 4 <= h
-    let fixed = lh + 4.0 + BARS + 22.0 + 40.0 + 18.0 + lh + 4.0;
+    let fixed = lh + 4.0 + BARS + 22.0 + 40.0 + FOIL + 18.0 + lh + 4.0;
     let row = if n_lanes > 1 {
-        ((h - fixed) / (n_lanes - 1) as f64).clamp(8.0, full)
+        within((h - fixed) / (n_lanes - 1) as f64, 8.0, full)
     } else {
         full
     };
     let base = lh + 4.0 + BARS;
     let lanes = base + 22.0;
-    let scans = if n_lanes == 0 {
-        base + 22.0
-    } else {
-        lanes + (n_lanes - 1) as f64 * row + 20.0
-    };
+    // Foil's own lane stands over the scans', `FOIL` above it.
+    let scans = FOIL
+        + if n_lanes == 0 {
+            base + 22.0
+        } else {
+            lanes + (n_lanes - 1) as f64 * row + 20.0
+        };
     let sigs = scans + 20.0;
     (base, lanes, scans, sigs, row)
 }
@@ -114,22 +131,23 @@ pub fn lane_span(app: &App, t: &Target) -> Option<(f64, f64)> {
 
 impl Painter for Timeline {
     fn height_for(&self, _width: i32) -> i32 {
-        let n = super::SELF
-            .with(|s| s.borrow().upgrade())
-            .map_or(0, |a| port_groups(&a.model.borrow()).len());
+        let n = lanes_now();
         let (_, _, _, sigs, _) = rows_in(n, f64::INFINITY);
         let lh = LINE.with(|l| l.get());
         (sigs + 18.0 + lh + 4.0).ceil() as i32
     }
 
     fn fit_height(&self) -> Option<i32> {
-        let (_, _, _, sigs, _) = rows_in(FIT_LANES, f64::INFINITY);
+        let n = lanes_now();
+        let (_, _, _, sigs, _) = rows_in(n.min(FIT_LANES), f64::INFINITY);
         let lh = LINE.with(|l| l.get());
         Some((sigs + 18.0 + lh + 4.0).ceil() as i32)
     }
 
     fn draw(&self, app: &App, cr: &cairo::Context, w: f64, h: f64, out: &mut Out) {
         DRAWN_H.with(|d| d.set(h));
+        // The timeline's words stand on its own ground, beside its marks.
+        out.bare = true;
         let m = app.model.borrow();
         let t = app.tones.get();
         let tl = &m.timeline;
@@ -145,12 +163,13 @@ impl Painter for Timeline {
             .map(|g| small(&format!("{} {}", g.port, g.program)))
             .collect();
         let fixed = [small("connections"), small("scans"), small("signatures")];
+        let foil_label = small("foil");
         let widest = lane_labels
             .iter()
             .chain(fixed.iter())
             .map(|l| pen::size(l).0)
             .fold(0.0, f64::max);
-        let lc = widest.clamp(60.0, (w * 0.35).max(60.0));
+        let lc = within(widest, 60.0, w * 0.35);
         let x0 = lc + 12.0;
         let x1 = w - 20.0;
         let pw = (x1 - x0).max(10.0);
@@ -274,7 +293,7 @@ impl Painter for Timeline {
             let ink = if app.is_sel(&tg) { t.strong } else { t.fg };
             out.text(
                 &l,
-                (x - lw / 2.0).clamp(0.0, w - lw),
+                within(x - lw / 2.0, 0.0, w - lw),
                 base - BARS - lh - 2.0,
                 ink,
             );
@@ -414,6 +433,71 @@ impl Painter for Timeline {
             );
             if app.is_focus(&tg) {
                 pen::focus_rect(cr, x - 9.0, scans_y - 9.0, 18.0, 18.0, t.accent);
+            }
+        }
+
+        // What Foil did: a mark each, the record read along the day. Marks
+        // that would touch are one, the gravest of them in front.
+        let foil_y = scans_y - FOIL;
+        let all = Target::Activity;
+        right_at(
+            &foil_label,
+            foil_y,
+            out,
+            if app.is_hover(&all) || app.is_sel(&all) {
+                t.strong
+            } else {
+                t.muted
+            },
+        );
+        out.hit(all, Shape::Rect(0.0, foil_y - 8.0, lc + 4.0, 16.0));
+        pen::set(cr, t.hair);
+        cr.set_line_width(1.0);
+        cr.move_to(x0, foil_y.round() + 0.5);
+        cr.line_to(x1, foil_y.round() + 0.5);
+        let _ = cr.stroke();
+        let grave = |l: crate::status::Level| match l {
+            crate::status::Level::Bad => 2,
+            crate::status::Level::Warn => 1,
+            crate::status::Level::Ok => 0,
+        };
+        let mut marks: Vec<(f64, Vec<&crate::model::Did>)> = Vec::new();
+        let mut did: Vec<_> = (m.activity.iter())
+            .filter(|d| d.time <= m.now && (m.now - d.time) as f64 <= DAY)
+            .collect();
+        did.sort_by_key(|d| d.time);
+        for d in did {
+            let x = at((m.now - d.time) as f64);
+            match marks.last_mut() {
+                Some((gx, members)) if (x - *gx).abs() < 9.0 => members.push(d),
+                _ => marks.push((x, vec![d])),
+            }
+        }
+        for (x, members) in &marks {
+            let picked = members
+                .iter()
+                .find(|d| app.is_sel(&Target::Did(d.time)))
+                .or_else(|| members.iter().max_by_key(|d| (grave(d.level), d.time)));
+            let Some(d) = picked else { continue };
+            let tg = Target::Did(d.time);
+            let lit = app.is_sel(&tg) || app.is_hover(&tg);
+            let ink = match d.level {
+                crate::status::Level::Bad => t.bad,
+                crate::status::Level::Warn => t.warn,
+                crate::status::Level::Ok if lit => t.strong,
+                crate::status::Level::Ok => t.fg,
+            };
+            let r = if lit { 3.5 } else { 2.5 };
+            cr.rectangle(x - r, foil_y - r, 2.0 * r, 2.0 * r);
+            pen::set(cr, ink);
+            let _ = cr.fill();
+            if members.len() > 1 {
+                let n = small(&format!("{}", members.len()));
+                out.text(&n, x + 6.0, foil_y - pen::size(&n).1 - 1.0, t.muted);
+            }
+            out.hit(tg.clone(), Shape::Rect(x - 8.0, foil_y - 8.0, 16.0, 16.0));
+            if app.is_focus(&tg) || app.is_sel(&tg) {
+                pen::focus_rect(cr, x - 7.0, foil_y - 7.0, 14.0, 14.0, t.accent);
             }
         }
 

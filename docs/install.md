@@ -51,7 +51,7 @@ It counts for that one time. A plain `foil --update` afterwards leaves the devel
 
 ## Updating
 
-From the window: the gear, then **Check for updates** at the foot of the panel. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when Foil's helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
+From the window: the gear, then **Check for updates** at the foot of the card. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when Foil's helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
 
 ```sh
 foil --update
@@ -66,7 +66,7 @@ The installed Foil carries the install script, so this needs nothing but Foil it
 
 ## Removing
 
-From the window: the gear, then **Remove…** at the foot of the panel. The page says everything that goes, then opens a terminal with the command below; the window closes.
+From the window: the gear, then **Remove…** at the foot of the card. The page says everything that goes, then opens a terminal with the command below; the window closes.
 
 ```sh
 foil --uninstall
@@ -102,7 +102,7 @@ Installing also puts Foil where you will meet it, without a password and all ins
 
 The one thing installing asks your password for is Foil's helper, the small program that changes the firewall and sets up the software Foil stands on (see [Security model](security.md)). Decline it and nothing is broken: Foil sets the helper up from its window the first time it needs it. `bin/install --remove-helper` takes it away again, together with every block Foil added.
 
-To see where connections go on the map, Foil needs the free city database (about 125 MB; DB-IP publishes a new one every month). Foil downloads it over https and compares it with the SHA-1 checksum on DB-IP's download page. When that page cannot be read, Foil gets the file from DB-IP's usual address and only checks that it is a city database it can read. A file that fails its check is thrown away. Installing downloads it when it is not there yet; `--no-map` leaves it out. Without it the overview shows **Places not on the map** under a quiet **Set up** heading, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
+To see where connections go on the map, Foil needs the free city database (about 125 MB; DB-IP publishes a new one every month). Foil downloads it over https and compares it with the SHA-1 checksum on DB-IP's download page. When that page cannot be read, Foil gets the file from DB-IP's usual address and only checks that it is a city database it can read. A file that fails its check is thrown away. Installing downloads it when it is not there yet; `--no-map` leaves it out. Without it Foil's own card (a click on its logo) lists **Places not on the map** under **Set up**, with **Download**: Foil downloads it as you, without a password, into `~/.local/share/foil/`, shows how far it got in the row, and the download can be stopped. When it is more than 45 days old the row offers **Update**. From a terminal it is:
 
 ```sh
 bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/foil/
@@ -110,11 +110,11 @@ bin/install --no-build --geoip   # downloads DB-IP City Lite to ~/.local/share/f
 
 Without it Foil works the same, but lists every connection under "Unknown location".
 
-The virus scanner is set up from the window too, each from its own row on the overview, through the helper:
+The virus scanner is set up from the window too, each from its own row, through the helper. **Review**, at the top of the window, walks to every row that needs you:
 
 - **No virus scanner**, or **No virus signatures**: **Install…** (or **Download…**) installs ClamAV, downloads its virus signatures and starts its fast scanner.
 - **Old virus signatures** (more than 3 days): **Update…**.
-- **Fast scanner not running** (under **Set up**: scans work without it, only slower): **Start…**.
+- **Fast scanner not running** (under **Set up** on Foil's own card: scans work without it, only slower): **Start…**.
 - **No firewall**: **Install…** installs ufw, Omarchy's firewall, and turns it on. **Firewall off**: **Turn on…**.
 
 Each first shows the exact steps it will take, then asks for your password once; the row says which step is under way while it runs (installing, downloading signatures, starting the scanner), and says why in plain words when one fails.

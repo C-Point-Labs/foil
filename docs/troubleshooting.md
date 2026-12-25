@@ -48,7 +48,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Without ClamAV Foil scans no files. The network and the running programs work as always.
 
-- On Omarchy or Arch, choose **Install…** on the row **No virus scanner** in Foil's overview. Foil shows the steps, asks for your password, installs ClamAV, downloads its virus signatures and starts it.
+- On Omarchy or Arch, choose **Review** at the top of the window; it walks to the row **No virus scanner**, which has **Install…**. Foil shows the steps, asks for your password, installs ClamAV, downloads its virus signatures and starts it.
 - When the row says that the computer has to be updated first, choose **Update…**, let Omarchy's update finish, and choose **Install…** again.
 - Right after installing, the scanner needs a moment to start. The background watch gives it three minutes.
 - On other systems, install ClamAV with your own package manager. [Installing](install.md) says more.

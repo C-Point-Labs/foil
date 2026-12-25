@@ -419,6 +419,18 @@ pub fn scan_button(m: &Model) -> String {
     }
 }
 
+/// `name` stands in `text` as a word of its own: not inside a longer word
+/// or number. Both in lower case.
+pub fn has_word(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(name).any(|(i, _)| {
+        edge(text[..i].chars().next_back()) && edge(text[i + name.len()..].chars().next())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

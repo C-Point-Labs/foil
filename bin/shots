@@ -8,7 +8,7 @@
 # States: overview, selected, review, opinion (a second opinion streaming
 # in; "claude" is the old name), scan (scan-folder: one folder picked during it), threat, settings (the settings sheet
 # open), protect / confirm / changes (a port's protective rows, the page
-# that asks before a block, the overview listing what Foil changed; not
+# that asks before a block, the network's page listing what Foil changed; not
 # in the default set), what Foil sets up from its window (not in the
 # default set either): scanner-missing, signatures-old, firewall-missing,
 # no-map (no city database), map (its download a third through),
@@ -21,12 +21,14 @@
 # switches for the background watch; not in the default set), scanner (the
 # sheet at the virus scanner; not in the default set), opacity (the sheet open at 85 % over a busy
 # backdrop), translucent (the window at 80 % over that backdrop),
-# quarantine (the overview's Quarantine list open), quarantined (one file in
+# rest (nothing needs attention), network / files (a sheet laid flat as a
+# plan), foil (Foil's own card, at the logo),
+# quarantine (the files laid flat, with what is in quarantine), quarantined (one file in
 # quarantine), restore (the page that asks before putting one back), first
 # (the very first window: no scan, no history, no city database), warnings
-# (a last scan that skipped files and could not read two: the Folders list
-# open), unreadable (a folder page naming a file that could not be read),
-# search (the side panel's search with results), about (the About dialog),
+# (a last scan that skipped files and could not read two: that scan's
+# page), unreadable (a folder page naming a file that could not be read),
+# search (the search field on the line, with results), about (the About dialog),
 # activity (the page that lists what Foil did), coverage (the page that says
 # what Foil checks and what it does not), process / process-list /
 # process-page (a suspicious program: the overview, the Running programs page, its
@@ -67,7 +69,7 @@ out=${1:?usage: bin/shots OUTDIR [--live] [--widths "800 1100"]}
 shift
 live=0
 widths="800 1100 1250 1440 1760 2000"
-states="overview selected review opinion scan threat settings agents opacity translucent quarantine quarantined restore first warnings unreadable search about activity coverage"
+states="overview rest network files foil selected review opinion scan threat settings agents opacity translucent quarantine quarantined restore first warnings unreadable search about activity coverage"
 extra_at=1440
 extra="highlight agent-off agent-terminal f-page-1 f-page-2 f-page-3 f-sheet-0 f-sheet-2 f-sheet-4 f-sheet-6 f-sheet-9 f-sheet-13 alt"
 theme=""
@@ -159,11 +161,15 @@ steps_for() {
     # A folder picked during that scan: its own progress.
     scan-folder) echo "$settle;folder:/home/demo/Documents;wait:900;window:$png;quit" ;;
     settings) echo "$settle;prefs;wait:600;window:$png;quit" ;;
-    quarantine) echo "$settle;quarantine-fold;wait:900;window:$png;quit" ;;
+    quarantine|files) echo "$settle;files;wait:900;window:$png;quit" ;;
+    network) echo "$settle;network;wait:900;window:$png;quit" ;;
+    foil) echo "$settle;foil;wait:900;window:$png;quit" ;;
+    # Every port expected and the review of the rest done: nothing left.
+    rest) echo "$settle;calm;wait:900;window:$png;quit" ;;
     quarantined) echo "$settle;quarantine:0;wait:900;window:$png;quit" ;;
     restore) echo "$settle;quarantine:0;wait:500;p;wait:900;window:$png;quit" ;;
     first) echo "$settle;window:$png;quit" ;;
-    warnings) echo "$settle;folders-fold;wait:900;window:$png;quit" ;;
+    warnings) echo "$settle;last-scan;wait:900;window:$png;quit" ;;
     unreadable) echo "$settle;folder:/home/demo/Downloads;wait:900;window:$png;quit" ;;
     search) echo "$settle;search:fire;wait:900;window:$png;quit" ;;
     about) echo "$settle;about;wait:1200;window:$png;quit" ;;
@@ -173,7 +179,7 @@ steps_for() {
     # before a block, and the overview after a port and a place were blocked.
     protect) echo "$settle;port:tcp/5432/postgres;wait:900;window:$png;quit" ;;
     confirm) echo "$settle;port:tcp/5432/postgres;wait:500;c;wait:900;window:$png;quit" ;;
-    changes) echo "$settle;port:tcp/5432/postgres;wait:500;c;wait:600;y;wait:900;place:São Paulo, BR;wait:500;b;wait:600;y;wait:900;verdict;wait:900;window:$png;quit" ;;
+    changes) echo "$settle;port:tcp/5432/postgres;wait:500;c;wait:600;y;wait:900;place:São Paulo, BR;wait:500;b;wait:600;y;wait:900;network;wait:900;window:$png;quit" ;;
     alt) echo "$settle;alt;wait:600;window:$png;quit" ;;
     # The busiest program picked in the legend.
     highlight) echo "$settle;hl:${HL_PROGRAM:-firefox};wait:600;window:$png;quit" ;;

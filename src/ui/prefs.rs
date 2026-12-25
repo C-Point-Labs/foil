@@ -1,5 +1,6 @@
-//! Settings: a centred sheet over the dimmed window, in Foil's own hairline
-//! style. Every change is in force at once; there is no Save button.
+//! Settings: a panel in the place of the side panel, in Foil's own hairline
+//! style, with the stage in view beside it. Every change is in force at
+//! once; there is no Save button.
 
 use super::{App, Tone, inspector};
 use crate::model::{Action, AgentChoice, AgentInfo, Language, Model, Motion, Setting, Settings};
@@ -19,9 +20,31 @@ struct Seg {
 
 impl Seg {
     fn new(name: &str, choices: &[&str], on_pick: impl Fn(usize) + 'static) -> Seg {
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        root.add_css_class("foil-seg");
+        Seg::rows(name, choices, choices.len(), on_pick)
+    }
+
+    /// The same, at most `per_row` choices to a line: for more choices than
+    /// the panel is wide.
+    fn rows(
+        name: &str,
+        choices: &[&str],
+        per_row: usize,
+        on_pick: impl Fn(usize) + 'static,
+    ) -> Seg {
+        let one = per_row >= choices.len();
+        let root = gtk::Box::new(
+            if one {
+                gtk::Orientation::Horizontal
+            } else {
+                gtk::Orientation::Vertical
+            },
+            if one { 0 } else { 4 },
+        );
+        if one {
+            root.add_css_class("foil-seg");
+        }
         root.set_halign(gtk::Align::Start);
+        let mut line = root.clone();
         root.update_property(&[gtk::accessible::Property::Label(name)]);
         let on_pick = Rc::new(on_pick);
         let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
@@ -42,7 +65,12 @@ impl Seg {
                     pick(i);
                 }
             });
-            root.append(&b);
+            if !one && i % per_row == 0 {
+                line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                line.add_css_class("foil-seg");
+                root.append(&line);
+            }
+            line.append(&b);
             buttons.push(b);
         }
         let seg = Seg { root, buttons };
@@ -74,9 +102,38 @@ impl Seg {
     }
 }
 
+/// Whose settings: each sheet of the stage has its own, the timeline has
+/// its own, and Foil itself has the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Network,
+    Files,
+    History,
+    Foil,
+}
+
+impl Part {
+    fn title(self) -> &'static str {
+        match self {
+            Part::Network => "Network",
+            Part::Files => "Files",
+            Part::History => "Last 24 hours",
+            Part::Foil => "Foil",
+        }
+    }
+}
+
 pub struct Prefs {
-    /// The dimmed layer over the window; the sheet sits in its middle.
-    pub root: gtk::Box,
+    /// What the card of settings holds: it hangs on what it is about.
+    pub root: gtk::ScrolledWindow,
+    /// This Foil and what to do about it (update, About, Remove): under
+    /// Foil's own settings.
+    pub foot: gtk::Box,
+    title: gtk::Label,
+    /// The way to the other parts' settings, under the title.
+    tabs: Vec<(gtk::ToggleButton, Part)>,
+    /// Each group of settings, and whose it is.
+    sections: Vec<(gtk::Box, Part)>,
     /// Why a change was refused, under the sheet's title.
     said: gtk::Label,
     scroll: gtk::ScrolledWindow,
@@ -97,6 +154,9 @@ pub struct Prefs {
     quarantine_new: gtk::Switch,
     first_connections: gtk::Switch,
     agents: gtk::ListBox,
+    /// The one row that names the agent in force and opens the list.
+    agent_now: gtk::Label,
+    agent_fold: gtk::Button,
     /// The choice each row of `agents` stands for, in order.
     agent_rows: RefCell<Vec<AgentChoice>>,
     /// What the list was last built from, to rebuild only on change.
@@ -397,21 +457,23 @@ impl Prefs {
         };
         let send = Rc::new(send);
 
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // One width whatever it holds: the content never sets it.
+        let root = gtk::ScrolledWindow::new();
+        root.add_css_class("foil-prefs");
+        root.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        root.set_propagate_natural_width(false);
+        root.set_propagate_natural_height(true);
+        root.set_size_request(372, -1);
         root.set_visible(false);
-        root.set_hexpand(true);
-        root.set_vexpand(true);
 
         let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // A panel down the window's right side, not a dialog over its
         // middle: the stage stays in view, so opacity and motion show what
         // they do as they change.
         sheet.add_css_class("foil-sheet");
-        sheet.add_css_class("foil-side");
         sheet.set_halign(gtk::Align::Fill);
         sheet.set_valign(gtk::Align::Fill);
         sheet.set_hexpand(true);
-        sheet.set_vexpand(true);
         sheet.set_accessible_role(gtk::AccessibleRole::Dialog);
         sheet.update_property(&[gtk::accessible::Property::Label("Settings")]);
 
@@ -425,6 +487,37 @@ impl Prefs {
         close.set_valign(gtk::Align::Center);
         head.append(&close);
         sheet.append(&head);
+        // Every part's settings are one press away from any other's.
+        let tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tab_row.add_css_class("foil-seg");
+        tab_row.add_css_class("small");
+        tab_row.add_css_class("foil-prefs-tabs");
+        let mut tabs = Vec::new();
+        for (part, name) in [
+            (Part::Foil, "Foil"),
+            (Part::Network, "Network"),
+            (Part::Files, "Files"),
+            (Part::History, "Timeline"),
+        ] {
+            let b = gtk::ToggleButton::with_label(name);
+            b.set_hexpand(true);
+            let weak = Rc::downgrade(app);
+            let syncing = syncing.clone();
+            b.connect_toggled(move |b| {
+                if syncing.get() || !b.is_active() {
+                    return;
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.open_prefs(part);
+                }
+            });
+            tab_row.append(&b);
+            tabs.push((b, part));
+        }
+        for (b, _) in tabs.iter().skip(1) {
+            b.set_group(Some(&tabs[0].0));
+        }
+        sheet.append(&tab_row);
         // A refused setting says why here, where the eye is.
         let said = text("", &["foil-notice", "warn", "foil-sheet-said"]);
         said.set_visible(false);
@@ -432,10 +525,12 @@ impl Prefs {
         said.set_can_focus(false);
         sheet.append(&said);
 
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.add_css_class("foil-sheet-body");
+        let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        all.add_css_class("foil-sheet-body");
 
         // Appearance.
+        let sec_appearance = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_appearance;
         body.append(&section("Appearance"));
         let opacity = gtk::Scale::with_range(
             gtk::Orientation::Horizontal,
@@ -471,7 +566,7 @@ impl Prefs {
                 send(Setting::BackgroundOpacity(p));
             });
         }
-        slider.set_size_request(250, -1);
+        slider.set_size_request(200, -1);
         body.append(&setting(
             "Opacity",
             "How much of the desktop shows through the window: at 100% nothing, lower and the window turns to glass over it, with your desktop's blur.",
@@ -505,6 +600,8 @@ impl Prefs {
         ));
 
         // Network.
+        let sec_network = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_network;
         body.append(&section("Network"));
         let refresh = {
             let send = send.clone();
@@ -534,6 +631,8 @@ impl Prefs {
         ));
 
         // History.
+        let sec_history = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_history;
         body.append(&section("History"));
         let keep_history = gtk::Switch::new();
         keep_history.update_property(&[gtk::accessible::Property::Label("Keep history")]);
@@ -557,6 +656,8 @@ impl Prefs {
         ));
 
         // Second opinion.
+        let sec_opinion = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_opinion;
         body.append(&section("Second opinion"));
         let promise = text(
             "Foil only sends the facts you see, never file contents.",
@@ -581,12 +682,45 @@ impl Prefs {
                 }
             });
         }
-        body.append(&setting(
-            "Agent",
-            "Who gives the second opinion.",
-            &agents,
-            false,
-        ));
+        // One row that names the agent in force; the list of all of them
+        // opens under it.
+        agents.set_visible(false);
+        let agent_now = text("Auto", &["foil-muted"]);
+        agent_now.set_wrap(false);
+        agent_now.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        agent_now.set_xalign(1.0);
+        let agent_fold = gtk::Button::new();
+        agent_fold.add_css_class("foil-row");
+        agent_fold.add_css_class("foil-act");
+        agent_fold.set_focus_on_click(false);
+        agent_fold.set_cursor_from_name(Some("pointer"));
+        agent_fold.set_tooltip_text(Some("Who gives the second opinion. Click to choose."));
+        agent_fold.update_property(&[gtk::accessible::Property::Label("Agent")]);
+        {
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            let name = text("Agent", &[]);
+            name.set_hexpand(true);
+            inner.append(&name);
+            inner.append(&agent_now);
+            let chevron = gtk::Label::new(Some("▾"));
+            chevron.add_css_class("foil-muted");
+            inner.append(&chevron);
+            agent_fold.set_child(Some(&inner));
+            let list = agents.clone();
+            agent_fold.connect_clicked(move |_| {
+                let open = !list.is_visible();
+                list.set_visible(open);
+                chevron.set_label(if open { "▴" } else { "▾" });
+                if open && let Some(r) = list.selected_row() {
+                    r.grab_focus();
+                }
+            });
+        }
+        let agent_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        agent_box.add_css_class("foil-set");
+        agent_box.append(&agent_fold);
+        agent_box.append(&agents);
+        body.append(&agent_box);
         let endpoint_url = {
             let send = send.clone();
             field("http://localhost:11434/v1", move |t| {
@@ -620,7 +754,7 @@ impl Prefs {
                 .iter()
                 .map(|l| l.name().unwrap_or("Auto"))
                 .collect();
-            Seg::new("Answer language", &names, move |i| {
+            Seg::rows("Answer language", &names, 3, move |i| {
                 send(Setting::AnswerLanguage(Language::ALL[i]))
             })
         };
@@ -632,6 +766,8 @@ impl Prefs {
         ));
 
         // What Foil does and says by itself.
+        let sec_watching = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_watching;
         body.append(&section("Watch and alerts"));
         let notifications = gtk::Switch::new();
         notifications.update_property(&[gtk::accessible::Property::Label("Notifications")]);
@@ -694,6 +830,8 @@ impl Prefs {
 
         // The virus scanner. What stands beside each name is read when
         // the sheet opens (`show_scanner`).
+        let sec_scanner = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_scanner;
         body.append(&section("Virus scanner"));
         let first = crate::clam::demo().lines(&super::text::ago);
         let clam_values: [gtk::Label; 4] = std::array::from_fn(|_| {
@@ -743,6 +881,8 @@ impl Prefs {
         ));
 
         // Scan.
+        let sec_reset = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let body = &sec_reset;
         body.append(&section("Reset"));
         body.append(&action_row(
             Rc::downgrade(app),
@@ -792,8 +932,24 @@ impl Prefs {
 
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        scroll.set_vexpand(true);
-        scroll.set_child(Some(&body));
+        scroll.set_propagate_natural_height(true);
+        scroll.set_max_content_height(520);
+        // Each group with what it is about: the network's with the network
+        // sheet, the scanner's and the watch's with the files, the record's
+        // with the timeline, and how the window looks with Foil itself.
+        let sections = vec![
+            (sec_watching.clone(), Part::Files),
+            (sec_scanner.clone(), Part::Files),
+            (sec_network.clone(), Part::Network),
+            (sec_history.clone(), Part::History),
+            (sec_appearance.clone(), Part::Foil),
+            (sec_opinion.clone(), Part::Foil),
+            (sec_reset.clone(), Part::Foil),
+        ];
+        for (sec, _) in &sections {
+            all.append(sec);
+        }
+        scroll.set_child(Some(&all));
         scroll.add_css_class("foil-page");
         sheet.append(&scroll);
         // Foil itself, always in view under the settings: which one this
@@ -857,20 +1013,16 @@ impl Prefs {
             type Shared<T> = std::sync::Arc<std::sync::Mutex<(&'static str, Option<T>)>>;
             let state = update_state.clone();
             let weak = Rc::downgrade(app);
-            let (status, said, bar) = (status.clone(), said.clone(), bar.clone());
+            let (status, bar) = (status.clone(), bar.clone());
             update.connect_clicked(move |btn| {
                 let Some(app) = weak.upgrade() else { return };
-                said.set_visible(false);
                 let stage = state.borrow().clone();
                 match stage {
                     Stage::Busy | Stage::Newest => {}
                     // A newer Foil is in place: open it and end this one.
                     Stage::Ready(exe) => match crate::update::open_after_this_one(&exe) {
                         Ok(()) => app.end_for_restart(),
-                        Err(e) => {
-                            said.set_label(&e);
-                            said.set_visible(true);
-                        }
+                        Err(e) => app.tell(e, Tone::Warn, None),
                     },
                     Stage::Unknown => {
                         if app.demo {
@@ -888,8 +1040,8 @@ impl Prefs {
                                 shared.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(r);
                             });
                         }
-                        let (btn, status, said, state) =
-                            (btn.clone(), status.clone(), said.clone(), state.clone());
+                        let (btn, status, state, weak) =
+                            (btn.clone(), status.clone(), state.clone(), weak.clone());
                         glib::timeout_add_local(Duration::from_millis(150), move || {
                             let done = shared.lock().unwrap_or_else(|e| e.into_inner()).1.take();
                             let Some(done) = done else {
@@ -914,8 +1066,9 @@ impl Prefs {
                                 Err(e) => {
                                     state.replace(Stage::Unknown);
                                     status.set_label("Could not check");
-                                    said.set_label(&e);
-                                    said.set_visible(true);
+                                    if let Some(app) = weak.upgrade() {
+                                        app.tell(e, Tone::Warn, None);
+                                    }
                                 }
                             }
                             glib::ControlFlow::Break
@@ -938,10 +1091,9 @@ impl Prefs {
                             });
                         }
                         let began = std::time::Instant::now();
-                        let (btn, status, said, state, weak, bar) = (
+                        let (btn, status, state, weak, bar) = (
                             btn.clone(),
                             status.clone(),
-                            said.clone(),
                             state.clone(),
                             weak.clone(),
                             bar.clone(),
@@ -983,7 +1135,7 @@ impl Prefs {
                                     ));
                                     if let Some(app) = weak.upgrade() {
                                         app.tell(
-                                            "A newer Foil is in place. Restart Foil, under Settings, to use it.",
+                                            "A newer Foil is in place. Restart Foil, here, to use it.",
                                             Tone::Plain,
                                             None,
                                         );
@@ -993,10 +1145,15 @@ impl Prefs {
                                     state.replace(Stage::Available);
                                     status.set_label("The update did not work");
                                     btn.set_label("Try again");
-                                    said.set_label(&format!(
-                                        "The update did not work; the Foil you have is untouched. {e}"
-                                    ));
-                                    said.set_visible(true);
+                                    if let Some(app) = weak.upgrade() {
+                                        app.tell(
+                                            format!(
+                                                "The update did not work; the Foil you have is untouched. {e}"
+                                            ),
+                                            Tone::Warn,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                             glib::ControlFlow::Break
@@ -1012,30 +1169,7 @@ impl Prefs {
         foot.append(&second);
         foot.append(&bar);
         sheet.append(&foot);
-        // As wide as the side panel it takes the place of, and narrower with
-        // the window.
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(480);
-        clamp.set_tightening_threshold(360);
-        clamp.set_child(Some(&sheet));
-        clamp.set_halign(gtk::Align::End);
-        clamp.set_valign(gtk::Align::Fill);
-        clamp.set_vexpand(true);
-        root.append(&clamp);
-
-        // A click on the dimmed window, outside the sheet, closes it.
-        let outside = gtk::GestureClick::new();
-        let weak = Rc::downgrade(app);
-        let (r, sh) = (root.clone(), sheet.clone());
-        outside.connect_released(move |_, _, x, y| {
-            let inside = sh
-                .compute_bounds(&r)
-                .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
-            if !inside && let Some(app) = weak.upgrade() {
-                app.close_prefs();
-            }
-        });
-        root.add_controller(outside);
+        root.set_child(Some(&sheet));
         let weak = Rc::downgrade(app);
         close.connect_clicked(move |_| {
             if let Some(app) = weak.upgrade() {
@@ -1045,6 +1179,10 @@ impl Prefs {
 
         Prefs {
             root,
+            foot,
+            title,
+            tabs,
+            sections,
             said,
             scroll,
             update,
@@ -1063,6 +1201,8 @@ impl Prefs {
             quarantine_new,
             first_connections,
             agents,
+            agent_now,
+            agent_fold,
             agent_rows: RefCell::new(Vec::new()),
             agents_shown: RefCell::new(Vec::new()),
             endpoint_url,
@@ -1197,6 +1337,20 @@ impl Prefs {
         {
             self.agents.select_row(Some(&r));
         }
+        // The closed row names the choice in force.
+        let auto = agents.iter().find(|a| a.in_use).map(|a| a.name.as_str());
+        let now = match (choice, auto) {
+            (AgentChoice::Auto, Some(n)) => format!("Auto · {n}"),
+            (AgentChoice::Auto, None) => "Auto".to_string(),
+            (AgentChoice::Off, _) => "Off".to_string(),
+            (AgentChoice::Use(id), _) => agents
+                .iter()
+                .find(|a| a.id == id)
+                .map_or_else(|| "Auto".to_string(), |a| a.name.clone()),
+        };
+        if self.agent_now.label() != now {
+            self.agent_now.set_label(&now);
+        }
     }
 
     /// The foot as it stands partway through an update, for a still.
@@ -1209,23 +1363,39 @@ impl Prefs {
         self.update_bar.set_visible(true);
     }
 
-    pub fn open(&self) {
-        // "Up to date" was true when it was asked: a later look at the
-        // settings may ask again.
+    /// "Up to date" was true when it was asked: a later look at Foil's
+    /// page may ask again.
+    pub fn look_again(&self) {
         if *self.update_state.borrow() == Stage::Newest {
             self.update_state.replace(Stage::Unknown);
             self.update.set_visible(true);
             self.update.set_label(CHECK);
             self.update_status.set_label(&crate::update::build_line());
         }
+    }
+
+    /// Show the settings of `part`, and only those.
+    pub fn open(&self, part: Part) {
         self.read_scanner();
+        self.title.set_label(part.title());
+        self.syncing.set(true);
+        for (b, whose) in &self.tabs {
+            b.set_active(*whose == part);
+        }
+        self.syncing.set(false);
+        for (sec, whose) in &self.sections {
+            sec.set_visible(*whose == part);
+        }
+        self.foot.set_visible(part == Part::Foil);
         self.root.set_visible(true);
         self.scroll.vadjustment().set_value(0.0);
-        self.opacity.grab_focus();
     }
 
     /// Bring the agent list into view, focused on the choice in force.
     pub fn show_agents(&self) {
+        if !self.agents.is_visible() {
+            self.agent_fold.emit_clicked();
+        }
         if let Some(r) = self.agents.selected_row() {
             r.grab_focus();
         }
@@ -1322,7 +1492,6 @@ fn every(s: &Settings) -> Vec<Setting> {
         Setting::Watch(s.watch),
         Setting::QuarantineNew(s.quarantine_new),
         Setting::FirstConnections(s.first_connections),
-        Setting::SideWidth(s.side_width),
         Setting::Vivid(s.vivid),
     ]
 }
