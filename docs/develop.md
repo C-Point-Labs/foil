@@ -59,7 +59,7 @@ Overrides for testing:
 | `src/firewall.rs` | Reading ufw; Foil's own rules; the helper's digest |
 | `src/unit.rs` | The systemd service a program runs in |
 | `src/protect.rs` | Blocking, closing, pausing and stopping: what each does, then doing it |
-| `src/uninstall.rs` | The package a program came from, and the terminal that removes it |
+| `src/uninstall.rs` | The package a program came from, and the terminal that removes it; Foil removing itself, step by step, for the window |
 | `src/geo.rs` | Offline GeoIP places, home from the time zone; the city database download |
 | `src/expected.rs` | Ports marked as expected, hints for well-known programs |
 | `src/history.rs` | The last 24 hours |
@@ -91,6 +91,9 @@ Overrides for testing:
 | `src/ui/timeline.rs` | The last 24 hours |
 | `src/ui/canvas.rs`, `fit.rs`, `glyph.rs` | Drawing (kept as a texture until something changes; what moves is laid over it), sizes, Foil's icons |
 | `src/ui/prefs.rs` | The settings sheet |
+| `src/ui/foot.rs` | The foot of Foil's own settings: updating, and the way to About and to removing it |
+| `src/ui/remove.rs` | The dialog that removes Foil |
+| `src/ui/steps.rs` | Parts of one thing as icons on a line, for both of those |
 | `src/ui/search.rs` | Search: what matches |
 | `src/ui/notify.rs` | Desktop notifications: what to say and when |
 | `src/ui/answer.rs` | An agent's answer as blocks, safe commands only |

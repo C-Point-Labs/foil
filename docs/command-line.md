@@ -21,7 +21,7 @@ foil --firewall          # what the firewall does with each open port, and what 
 foil --block [--keep] ADDRESS|PORT/PROTO...   # block an address or close a port; shows the rule, then asks for your password
 foil --unblock ADDRESS|PORT/PROTO... | --all  # remove blocks Foil added
 foil --update [--force]  # get the newest Foil from GitHub, build and install it; nothing is built when this one is the newest
-foil --uninstall [--purge | --keep-data]   # remove Foil, its place in the desktop and its helper; asks about what Foil kept
+foil --uninstall [--purge | --keep-data | --delete=WHAT,…]   # remove Foil, its place in the desktop and its helper; asks about what Foil kept
 foil --version           # which Foil this is: its version number and its commit, as in foil 0.1.0 (2b7f918e7252)
 foil -h, --help          # every option
 ```

@@ -59,46 +59,39 @@ pub fn version() -> String {
     }
 }
 
-/// What the foot says when this Foil is the newest.
-pub fn newest_line() -> String {
-    "Up to date".into()
-}
-
 /// This Foil's name in the foot of Settings: "Foil 0.1.0".
 pub fn name_line() -> String {
     format!("Foil {NUMBER}")
 }
 
-/// Under the name, until something was asked: "build 8ff9f79 · 24 Dec 15:41".
+/// Under the name, until something was asked: when this Foil was made,
+/// "24 Dec 15:41". Its commit is in the name's tooltip and in About.
 pub fn build_line() -> String {
     let Some(c) = commit() else {
         return "built by hand".into();
     };
-    let build = format!("build {}", &c[..c.len().min(7)]);
-    match built()
+    built()
         .map(|t| date(t, crate::scan::now()))
         .filter(|d| !d.is_empty())
-    {
-        Some(when) => format!("{build} · {when}"),
-        None => build,
-    }
+        .unwrap_or_else(|| format!("build {}", &c[..c.len().min(7)]))
 }
 
-/// How far an update is, 0 to 1, for the bar: each step has its share of
-/// the whole, and within a step the bar moves on with the time, slower and
-/// slower, so it never stands still and never claims the step is done.
-pub fn progress(step: &str, secs_in_step: f64) -> f64 {
-    // (where the step starts, where it ends, seconds it usually takes)
-    let (from, to, usual) = match step {
-        "Looking for a newer Foil" => (0.0, 0.04, 2.0),
-        "Getting the newest" => (0.04, 0.12, 4.0),
-        "Building the helper" => (0.12, 0.22, 8.0),
-        "Building Foil" => (0.22, 0.9, 45.0),
-        "Installing" => (0.9, 0.97, 4.0),
-        "Getting the city database" => (0.97, 1.0, 6.0),
-        _ => (0.0, 0.04, 2.0),
+/// How far an update is: which of the window's three parts it is in (get,
+/// build, install), and how far in that part, 0 to 1. Each step has its
+/// share of its part, and within a step it moves on with the time, slower
+/// and slower, so it never stands still and never claims the step is done.
+pub fn progress(step: &str, secs_in_step: f64) -> (usize, f64) {
+    // (the part, where the step starts and ends in it, its usual seconds)
+    let (part, from, to, usual) = match step {
+        "Getting the newest" => (0, 0.3, 1.0, 4.0),
+        "Building the helper" => (1, 0.0, 0.15, 8.0),
+        "Building Foil" => (1, 0.15, 1.0, 45.0),
+        "Installing" => (2, 0.0, 0.7, 4.0),
+        "Getting the city database" => (2, 0.7, 1.0, 6.0),
+        _ => (0, 0.0, 0.3, 2.0),
     };
-    from + (to - from) * (1.0 - (-secs_in_step.max(0.0) / usual).exp())
+    let within = 1.0 - (-secs_in_step.max(0.0) / usual).exp();
+    (part, from + (to - from) * within)
 }
 
 /// A version number as releases carry it: 0.2.0, or 0.2.0-rc.1 for a trial.
@@ -471,11 +464,11 @@ mod tests {
             "Installing",
             "Getting the city database",
         ];
-        let mut last = 0.0;
+        let mut last = (0, 0.0);
         for s in steps {
             for t in [0.0, 1.0, 30.0, 600.0] {
                 let p = progress(s, t);
-                assert!(p >= last && p <= 1.0, "{s} at {t}: {p} after {last}");
+                assert!(p >= last && p.1 <= 1.0, "{s} at {t}: {p:?} after {last:?}");
                 last = p;
             }
         }

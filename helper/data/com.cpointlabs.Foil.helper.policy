@@ -2,8 +2,8 @@
 <!DOCTYPE policyconfig PUBLIC
   "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
   "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
-<!-- One action per request of foil-helper (firewall changes and setting up
-     the virus scanner and the firewall), so the password prompt names what
+<!-- One action per request of foil-helper (firewall changes, setting up
+     the virus scanner and the firewall, and taking the helper away), so the password prompt names what
      is about to change. The password is asked every time (auth_admin, never
      kept), only at this computer's own screen. -->
 <policyconfig>
@@ -63,5 +63,12 @@
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">install-firewall</annotate>
+  </action>
+  <action id="com.cpointlabs.Foil.uninstall">
+    <description>Remove Foil's firewall helper</description>
+    <message>Foil is being removed: this takes away its firewall helper and every block it added</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/lib/foil/foil-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">uninstall</annotate>
   </action>
 </policyconfig>

@@ -157,6 +157,7 @@ impl History {
         f: impl FnOnce(&mut History) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
         let path = self.path.clone();
+        crate::expected::open_to_write()?;
         create_dir(&path)?;
         crate::expected::with_lock(&path, || {
             if Stamp::of(&path) != self.seen && self.read() {

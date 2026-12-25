@@ -274,6 +274,14 @@ fn verb(app: &App, a: &Act, first: bool) -> gtk::Button {
     b
 }
 
+/// The check in front of good news.
+fn check() -> gtk::DrawingArea {
+    let i = super::glyph::image(super::Glyph::Expected);
+    i.add_css_class("foil-mark");
+    i.add_css_class("ok");
+    i
+}
+
 /// A quiet button of the deck's own (unfold, more, back).
 fn quiet(text: &str, key: Option<&str>, tip: &str) -> gtk::Button {
     let b = gtk::Button::new();
@@ -938,9 +946,31 @@ impl Deck {
         row.add_css_class("foil-card-said");
         row.add_css_class(n.tone.class());
         let t = para(&n.text, &["foil-notice", n.tone.class()]);
-        t.set_hexpand(true);
         selectable(&t);
-        row.append(&t);
+        if n.more.good {
+            let ok = check();
+            ok.set_valign(gtk::Align::Start);
+            row.append(&ok);
+        }
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        words.set_hexpand(true);
+        words.append(&t);
+        if let Some(line) = n.more.line() {
+            words.append(&para(&line, &["foil-muted", "foil-small"]));
+        }
+        row.append(&words);
+        if let Some(t) = &n.more.page {
+            let d = quiet("Details", None, "All about this scan");
+            d.set_valign(gtk::Align::Start);
+            let weak = app.self_weak();
+            let t = t.clone();
+            d.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.run(Cmd::Show(t.clone()));
+                }
+            });
+            row.append(&d);
+        }
         if let Some(cmd) = &n.undo {
             let u = quiet("Undo", Some("u"), "Take it back (u)");
             u.set_valign(gtk::Align::Start);
@@ -1647,7 +1677,40 @@ impl Deck {
             };
             let said = if s.stacked { &self.told } else { &self.said };
             selectable(&t);
-            said.append(&t);
+            match (s.stacked, n.more.good) {
+                (true, true) => {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    row.append(&check());
+                    t.set_hexpand(true);
+                    row.append(&t);
+                    said.append(&row);
+                }
+                (_, good) => {
+                    if good {
+                        said.append(&check());
+                    }
+                    said.append(&t);
+                }
+            }
+            // In a word or two each; on a narrow line as one that wraps.
+            if s.stacked {
+                if let Some(line) = n.more.line() {
+                    said.append(&para(&line, &["foil-muted", "foil-small"]));
+                }
+            } else {
+                for (words, whole) in &n.more.beside {
+                    let b = label(words, &["foil-chip", "foil-muted", "foil-tnum"]);
+                    b.set_valign(gtk::Align::Center);
+                    b.set_tooltip_text(Some(whole));
+                    b.update_property(&[gtk::accessible::Property::Description(whole)]);
+                    said.append(&b);
+                }
+            }
+            if let Some(t) = &n.more.page {
+                let d = quiet("Details", None, "All about this scan");
+                run(&d, Cmd::Show(t.clone()));
+                self.tail.append(&d);
+            }
             if let Some(cmd) = &n.undo {
                 let u = quiet("Undo", Some("u"), "Take it back (u)");
                 run(&u, cmd.clone());
@@ -2104,6 +2167,7 @@ mod tests {
             tone: Tone::Plain,
             undo: None,
             nth: 1,
+            more: Default::default(),
         };
         let mut s = Scene {
             notice: Some(notice.clone()),

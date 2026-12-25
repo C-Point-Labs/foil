@@ -88,10 +88,11 @@ Usage:
   foil --update [--force]
                        Get the newest Foil from GitHub, build and install it;
                        nothing is built when this one is the newest
-  foil --uninstall [--purge | --keep-data]
+  foil --uninstall [--purge | --keep-data | --delete=WHAT,…]
                        Remove Foil, its place in the desktop and its firewall
                        helper. Asks about your settings, history and quarantine;
-                       --purge deletes them, --keep-data keeps them
+                       --purge deletes them, --keep-data keeps them, --delete
+                       deletes what it names: settings, history, quarantine, map
   foil --version
 
 Exit codes: 0 for a good answer, 1 for a bad one (as above), 2 when it could not
@@ -111,10 +112,24 @@ fn misuse(args: &[String], there: &dyn Fn(&str) -> bool) -> Option<String> {
         "--status" => &["--json"],
         "--processes" => &["--all", "--json"],
         "--update" => &["--force"],
-        "--uninstall" if rest.len() > 1 => {
-            return Some("--uninstall takes --purge or --keep-data, one of them".into());
+        // `--window` is how Foil's window runs it (`uninstall::remove`).
+        "--uninstall" => {
+            let what: Vec<&String> = rest.iter().filter(|a| *a != "--window").collect();
+            let known = |a: &str| {
+                matches!(a, "--purge" | "--keep-data")
+                    || a.strip_prefix("--delete=")
+                        .is_some_and(|names| names.split(',').all(uninstall::known))
+            };
+            return if let Some(odd) = what.iter().find(|a| !known(a)) {
+                Some(format!(
+                    "--uninstall takes --purge, --keep-data or --delete=settings,history,quarantine,map, not {odd}"
+                ))
+            } else if what.len() > 1 {
+                Some("--uninstall takes --purge, --keep-data or --delete=…, one of them".into())
+            } else {
+                None
+            };
         }
-        "--uninstall" => &["--purge", "--keep-data"],
         "--self-check" | "--geoip" | "--version" | "--update-check" | "--update-steps" | "-h"
         | "--help" => &[],
         "--activity" | "--watch" => {
@@ -586,6 +601,9 @@ mod tests {
             "--uninstall --bogus",
             "--uninstall --no-build",
             "--uninstall --purge --keep-data",
+            "--uninstall --delete=",
+            "--uninstall --delete=map,home",
+            "--uninstall --delete=map --purge",
         ] {
             assert!(wrong(line), "{line}");
         }
@@ -606,6 +624,8 @@ mod tests {
             "--uninstall",
             "--uninstall --purge",
             "--uninstall --keep-data",
+            "--uninstall --delete=map",
+            "--uninstall --window --delete=settings,history,quarantine,map",
         ] {
             assert!(!wrong(line), "{line}");
         }

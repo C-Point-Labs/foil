@@ -26,8 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/C-Point-Labs/foil/main/bin/get | ba
 That is all. It builds Foil from source (a few minutes the first time, and it shows what it is doing). Then Foil is in the app launcher (Super+Space), its mark is in the bar and the background watch runs.
 
 - **Password**: asked for the packages that building needs, when some are missing, and for Foil's helper: the small program that changes the firewall and installs the virus scanner and the firewall when you ask for them. Decline the helper and Foil asks again the first time it needs it.
-- **Update**: in Foil, the gear, then **Check for updates**. Foil builds the new version in the background and restarts itself. Or `foil --update`.
-- **Remove**: in Foil, the gear, then **Remove…**. It says everything that goes and asks what to keep. Or `foil --uninstall`.
+- **Update**: in Foil, the gear, then **Check for updates**. Foil builds the new version in the background and shows how far it is; one click restarts it. Or `foil --update`.
+- **Remove**: in Foil, the gear, then **Remove…**. One dialog shows what goes and lets you choose what to keep. Or `foil --uninstall`.
 
 Foil is made for Omarchy (Arch Linux with Hyprland). It does not run on macOS or Windows; on other Linux systems it runs partly, and by hand: [where Foil runs](docs/omarchy.md). Prefer to read first? [The script](bin/get) is short, and [installing by hand](docs/install.md) is two commands.
 

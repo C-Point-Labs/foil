@@ -361,6 +361,11 @@ pub struct ChosenScan {
     pub text: String,
     /// The threats it found.
     pub found: usize,
+    /// Whether it looked at anything at all: not when every file was too
+    /// large or unreadable.
+    pub looked: bool,
+    /// What it left out (`Warnings::short`).
+    pub beside: Vec<(String, String)>,
 }
 
 /// One thing Foil did (`activity`), for the window.
@@ -511,8 +516,6 @@ pub enum Action {
         identity: String,
         expected: bool,
     },
-    /// Open a terminal with this Foil updating or removing itself.
-    Own(crate::uninstall::Own),
     /// Open a terminal with the package manager's own command to remove
     /// this package (`uninstall`).
     Uninstall {

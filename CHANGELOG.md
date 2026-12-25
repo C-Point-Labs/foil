@@ -2,6 +2,19 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## Unreleased
+
+### Updating and removing Foil
+
+- **Remove…** is one small dialog instead of a page of text and a terminal. Icons show what goes, a switch beside your settings, history, quarantine and city map says whether each stays, and the same icons show how far it is. The password is asked in the desktop's own prompt. It ends with **Foil is gone**, and names what is still installed with the command that removes it.
+- **Check for updates** shows an update as icons on a line: get, build, install, restart. When something goes wrong it says why right there, with **Try again**.
+- The foot of the settings no longer cuts off its own date, and every button there has an icon.
+- `foil --uninstall --delete=history,map` deletes only what it names and keeps the rest.
+
+### The window
+
+- The end of a scan is a few words instead of a paragraph that did not fit: **Nothing found in 26,180 files**, with **26,137 unchanged**, **38 too large** and **1 unreadable** beside it. What each means is a hover away, and **Details** opens the scan.
+
 ## 0.4.1 (2026-12-25)
 
 ### Files

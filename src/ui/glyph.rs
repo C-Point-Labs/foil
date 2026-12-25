@@ -38,10 +38,24 @@ pub enum Glyph {
     NotCounted,
     /// What an agent wrote, apart from what Foil itself says.
     Spark,
+    // Updating and removing Foil.
+    Info,
+    Update,
+    Download,
+    Build,
+    Install,
+    Trash,
+    Shield,
+    Watch,
+    /// Foil itself: its three sheets.
+    Sheets,
+    History,
+    Quarantine,
+    Lock,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub const ALL: [Glyph; 21] = [
+pub const ALL: [Glyph; 33] = [
     Glyph::Port,
     Glyph::Place,
     Glyph::Folder,
@@ -63,6 +77,18 @@ pub const ALL: [Glyph; 21] = [
     Glyph::Removed,
     Glyph::NotCounted,
     Glyph::Spark,
+    Glyph::Info,
+    Glyph::Update,
+    Glyph::Download,
+    Glyph::Build,
+    Glyph::Install,
+    Glyph::Trash,
+    Glyph::Shield,
+    Glyph::Watch,
+    Glyph::Sheets,
+    Glyph::History,
+    Glyph::Quarantine,
+    Glyph::Lock,
 ];
 
 impl Glyph {
@@ -90,6 +116,18 @@ impl Glyph {
             Glyph::Removed => "Removed",
             Glyph::NotCounted => "Not counted",
             Glyph::Spark => "From an agent",
+            Glyph::Info => "About",
+            Glyph::Update => "Update",
+            Glyph::Download => "Download",
+            Glyph::Build => "Build",
+            Glyph::Install => "Install",
+            Glyph::Trash => "Delete",
+            Glyph::Shield => "Firewall",
+            Glyph::Watch => "Background watch",
+            Glyph::Sheets => "Foil",
+            Glyph::History => "History",
+            Glyph::Quarantine => "Quarantine",
+            Glyph::Lock => "Password",
         }
     }
 }
@@ -366,6 +404,131 @@ pub fn draw_device(cr: &cairo::Context, g: Glyph, x: f64, y: f64, scale: f64) {
             );
             p.line((13.0, 1.5), (13.0, 4.5));
             p.line((11.5, 3.0), (14.5, 3.0));
+        }
+        Glyph::Info => {
+            p.circle(8.0, 8.0, 6.5);
+            p.line((8.0, 7.5), (8.0, 11.5));
+            p.dot(8.0, 4.8);
+        }
+        Glyph::Update => {
+            // Round again: most of a circle, with an arrow at its end.
+            cr.new_sub_path();
+            cr.arc(p.fx(8.0), p.fy(8.0), 5.5 * p.u, -0.15 * PI, 1.55 * PI);
+            p.stroke();
+            p.poly(&[(13.5, 1.8), (13.2, 5.5), (9.6, 5.2)], false);
+        }
+        Glyph::Download => {
+            p.line((8.0, 2.0), (8.0, 10.0));
+            p.poly(&[(4.5, 6.8), (8.0, 10.3), (11.5, 6.8)], false);
+            p.line((3.0, 14.0), (13.0, 14.0));
+        }
+        Glyph::Build => {
+            // A hammer: its head, and the handle under it.
+            p.poly(
+                &[
+                    (3.0, 5.6),
+                    (7.6, 1.6),
+                    (11.6, 5.4),
+                    (9.6, 7.4),
+                    (7.2, 5.6),
+                    (5.0, 7.6),
+                ],
+                true,
+            );
+            p.line((8.6, 6.8), (14.0, 13.6));
+        }
+        Glyph::Install => {
+            // Into its box.
+            p.line((8.0, 1.5), (8.0, 9.0));
+            p.poly(&[(5.0, 6.2), (8.0, 9.2), (11.0, 6.2)], false);
+            p.poly(
+                &[
+                    (5.0, 4.0),
+                    (2.0, 4.0),
+                    (2.0, 14.0),
+                    (14.0, 14.0),
+                    (14.0, 4.0),
+                    (11.0, 4.0),
+                ],
+                false,
+            );
+        }
+        Glyph::Trash => {
+            p.line((2.0, 4.0), (14.0, 4.0));
+            p.poly(&[(6.0, 4.0), (6.0, 2.0), (10.0, 2.0), (10.0, 4.0)], false);
+            p.poly(&[(3.6, 4.0), (4.4, 14.0), (11.6, 14.0), (12.4, 4.0)], false);
+            p.line((8.0, 7.0), (8.0, 11.0));
+        }
+        Glyph::Shield => {
+            cr.move_to(p.fx(8.0), p.fy(1.5));
+            cr.line_to(p.fx(13.5), p.fy(3.6));
+            cr.line_to(p.fx(13.5), p.fy(7.5));
+            cr.curve_to(
+                p.fx(13.5),
+                p.fy(11.0),
+                p.fx(11.0),
+                p.fy(13.4),
+                p.fx(8.0),
+                p.fy(14.5),
+            );
+            cr.curve_to(
+                p.fx(5.0),
+                p.fy(13.4),
+                p.fx(2.5),
+                p.fy(11.0),
+                p.fx(2.5),
+                p.fy(7.5),
+            );
+            cr.line_to(p.fx(2.5), p.fy(3.6));
+            cr.close_path();
+            p.stroke();
+        }
+        Glyph::Watch => {
+            // An eye.
+            cr.move_to(p.fx(1.2), p.fy(8.0));
+            cr.curve_to(
+                p.fx(4.5),
+                p.fy(2.6),
+                p.fx(11.5),
+                p.fy(2.6),
+                p.fx(14.8),
+                p.fy(8.0),
+            );
+            cr.curve_to(
+                p.fx(11.5),
+                p.fy(13.4),
+                p.fx(4.5),
+                p.fy(13.4),
+                p.fx(1.2),
+                p.fy(8.0),
+            );
+            cr.close_path();
+            p.stroke();
+            p.circle(8.0, 8.0, 2.0);
+        }
+        Glyph::Sheets => {
+            p.poly(&[(8.0, 1.6), (14.5, 5.0), (8.0, 8.4), (1.5, 5.0)], true);
+            p.poly(&[(1.5, 8.2), (8.0, 11.6), (14.5, 8.2)], false);
+            p.poly(&[(1.5, 11.2), (8.0, 14.6), (14.5, 11.2)], false);
+        }
+        Glyph::History => {
+            p.circle(8.0, 8.0, 6.5);
+            p.poly(&[(8.0, 4.0), (8.0, 8.0), (11.0, 8.0)], false);
+        }
+        Glyph::Quarantine => {
+            // A box with its lid on.
+            p.rect(1.0, 3.0, 15.0, 6.0);
+            p.poly(&[(2.0, 6.0), (2.0, 14.0), (14.0, 14.0), (14.0, 6.0)], false);
+            p.line((6.0, 9.0), (10.0, 9.0));
+        }
+        Glyph::Lock => {
+            p.rect(3.0, 7.0, 13.0, 14.0);
+            cr.new_sub_path();
+            cr.arc(p.fx(8.0), p.fy(5.0), 3.0 * p.u, PI, 2.0 * PI);
+            cr.line_to(p.fx(11.0), p.fy(7.0));
+            cr.move_to(p.fx(5.0), p.fy(5.0));
+            cr.line_to(p.fx(5.0), p.fy(7.0));
+            p.stroke();
         }
     }
 }

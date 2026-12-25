@@ -51,7 +51,7 @@ It counts for that one time. A plain `foil --update` afterwards leaves the devel
 
 ## Updating
 
-From the window: the gear, then **Check for updates** at the foot of the card. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date** and there is no button. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and says each step there (getting the newest, building, installing), and the button then becomes **Restart Foil**, which opens the new Foil in place of this one. Nothing in it asks for a password: when Foil's helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
+From the window: the gear, then **Check for updates** at the foot of the card. Foil asks GitHub which Foil is the newest (one anonymous question, only on that click). When this one is the newest it says **Up to date**. When a newer one is out the button becomes **Update**: Foil runs the command below in the background and shows its parts there as icons on a line (get, build, install), and the button then becomes **Restart**, which opens the new Foil in place of this one. When it does not work it says why at that same place, and the Foil you have is untouched. Nothing in it asks for a password: when Foil's helper changed, Foil sets the new one up from its window the first time it is needed. From a terminal:
 
 ```sh
 foil --update
@@ -66,7 +66,7 @@ The installed Foil carries the install script, so this needs nothing but Foil it
 
 ## Removing
 
-From the window: the gear, then **Remove…** at the foot of the card. The page says everything that goes, then opens a terminal with the command below; the window closes.
+From the window: the gear, then **Remove…** at the foot of the card. A dialog shows what goes, with a switch beside each thing Foil kept: on, it stays; off, it is deleted. **Remove** does it there and then. Your password is asked in the desktop's own prompt, and only when Foil's firewall helper is installed. The dialog ends with **Foil is gone** and names what is still installed, with the command that removes it. When the desktop cannot ask for a password, the dialog offers a terminal instead. From a terminal:
 
 ```sh
 foil --uninstall
@@ -77,7 +77,7 @@ This too needs nothing but Foil itself: no source folder, no download. In this o
 1. Foil's helper, with every block Foil added. This is the one step that asks for your password. When it is declined or fails, nothing else is removed, so Foil is still there to try again with.
 2. Foil's place in the desktop: the file manager's menu entry, the mark in the bar, the background watch.
 3. Foil itself, its launcher entry, icon and status file.
-4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking.
+4. What Foil kept, each asked about and kept by default: your settings, the history and last scan, the quarantine, the city database. `--purge` deletes them all without asking; `--keep-data` keeps them without asking. `--delete=history,map` deletes only what it names (`settings`, `history`, `quarantine`, `map`) and keeps the rest.
 5. The source in `~/.local/src/foil`, unless it may hold work of your own (changes, commits or stashes).
 
 It ends with **Foil is removed.**, or says what is still there. When Foil itself is already gone but something of it is left, the install line with `--uninstall` fetches the same script and finishes the job.

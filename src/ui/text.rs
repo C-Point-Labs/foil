@@ -308,23 +308,31 @@ pub fn quote(s: &str) -> String {
     format!("{head}…{tail}")
 }
 
-/// One line for the end of a scan: what it looked at and what it found.
+/// A few words for the end of a scan: what it found, in how many files.
+/// What it left out stands beside it (`Warnings::short`).
 pub fn scan_summary(m: &Model) -> String {
     let files = files(total_files(m));
-    let head = match super::strata::open_threats(m).len() {
-        0 => format!("Scan finished: {files}, nothing found."),
-        n => format!(
-            "Scan finished: {} found in {files}.",
-            plural(n, "threat", "threats")
-        ),
-    };
-    // What it left out or could not read, in the scanner's own words.
-    let mut out = head;
-    for w in m.scan_warnings.sentences() {
-        out.push(' ');
-        out.push_str(&w);
+    match super::strata::open_threats(m).len() {
+        0 => format!("Nothing found in {files}"),
+        n => format!("{} found in {files}", plural(n, "threat", "threats")),
     }
-    out
+}
+
+/// What stands beside it: what the scan left out, and the scan's own page
+/// (only when the timeline has it: not while no history is kept).
+pub fn scan_more(m: &Model) -> super::inspector::More {
+    let ended = match m.scan {
+        ScanState::Done { age_secs, .. } => Some(age_secs),
+        _ => None,
+    };
+    let page = (m.timeline.scans.last())
+        .filter(|s| ended.is_some_and(|e| s.ago_secs.abs_diff(e) <= 2))
+        .map(|s| super::Target::Scan(super::timeline::scan_time(m.now, s)));
+    super::inspector::More {
+        good: super::strata::open_threats(m).is_empty() && total_files(m) > 0,
+        beside: m.scan_warnings.short(),
+        page,
+    }
 }
 
 /// What a scan of chosen folders says the moment it is asked for:
@@ -511,22 +519,23 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_scan_says_what_it_left_out() {
+    fn the_end_of_a_scan_says_what_it_left_out_in_a_few_words() {
         let mut m = crate::model::demo();
-        assert_eq!(
-            scan_summary(&m),
-            "Scan finished: 11,641 files, nothing found."
-        );
         m.scan_warnings = crate::scan::Warnings {
             unchanged: 8_210,
-            unreadable: vec!["/home/demo/Downloads/a.part".into()],
+            too_large: 38,
+            unreadable: vec!["/usr/bin/cupsd".into()],
             unreadable_count: 1,
             ..Default::default()
         };
-        assert_eq!(
-            scan_summary(&m),
-            "Scan finished: 11,641 files, nothing found. 8,210 files unchanged since they were last found clean, so not scanned again. 1 file could not be read: /home/demo/Downloads/a.part. It may have been removed during the scan, still be downloading, or belong to another user."
-        );
+        assert_eq!(scan_summary(&m), "Nothing found in 11,641 files");
+        let short = m.scan_warnings.short();
+        let words: Vec<&str> = short.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(words, ["8,210 unchanged", "38 too large", "1 unreadable"]);
+        // The whole story of each is a hover away.
+        assert!(short[0].1.contains("so not scanned again"));
+        assert!(short[2].1.contains("/usr/bin/cupsd"));
+        assert!(crate::scan::Warnings::default().short().is_empty());
     }
 
     #[test]
@@ -594,11 +603,11 @@ mod tests {
     fn the_end_of_a_scan_says_what_it_found() {
         assert_eq!(
             scan_summary(&crate::model::demo()),
-            "Scan finished: 11,641 files, nothing found."
+            "Nothing found in 11,641 files"
         );
         assert_eq!(
             scan_summary(&super::super::demo::model("threats")),
-            "Scan finished: 3 threats found in 11,641 files."
+            "3 threats found in 11,641 files"
         );
     }
 

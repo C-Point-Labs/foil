@@ -812,14 +812,37 @@ button.foil-pick.off { opacity: 0.55; }
   letter-spacing: 0.1em; text-transform: uppercase; color: @foil_muted;
 }
 .foil-sheet-foot {
-  padding: 10px 24px; border-top: 1px solid @foil_hair;
+  padding: 14px 24px 8px 24px; border-top: 1px solid @foil_hair;
   background-color: alpha(@foil_fg, 0.03);
 }
-.foil-sheet-foot button.foil-b.quiet { padding: 0 8px; }
-.foil-sheet-foot button.foil-b.quiet:last-child { margin-right: -8px; }
-progressbar.foil-update-bar { margin-top: 2px; }
-progressbar.foil-update-bar > trough { min-height: 3px; border-radius: 2px; background-color: alpha(@foil_fg, 0.12); border: none; }
-progressbar.foil-update-bar > trough > progress { min-height: 3px; border-radius: 2px; background-color: @foil_accent; border: none; }
+.foil-foot-links { border-top: 1px solid @foil_hair; padding-top: 6px; }
+.foil-foot-links button.foil-b.quiet { padding: 0; }
+.foil-newest { color: @foil_ok; font-size: 0.93em; }
+/* Parts of one thing on a line: updating Foil, and removing it. */
+.foil-steps { margin: 2px 0; }
+.foil-step-dot {
+  min-width: 34px; min-height: 34px; border-radius: 18px;
+  border: 1px solid @foil_border; color: @foil_muted;
+  transition: background-color 200ms, border-color 200ms, color 200ms;
+}
+.foil-step-dot.now { border-color: @foil_accent; color: @foil_accent; animation: foil-step 1.6s ease-in-out infinite; }
+.foil-step-dot.done { border-color: @foil_accent; background-color: @foil_accent; color: @foil_on_accent; }
+@keyframes foil-step { 50% { box-shadow: 0 0 0 4px alpha(@foil_accent, 0.22); } }
+.foil-step-name { font-size: 0.86em; color: @foil_muted; }
+.foil-step-name.now, .foil-step-name.done { color: @foil_strong; }
+progressbar.foil-step-line { min-width: 4px; }
+progressbar.foil-step-line > trough { min-width: 4px; min-height: 2px; border-radius: 0; background-color: @foil_border; border: none; }
+progressbar.foil-step-line > trough > progress { min-width: 0; min-height: 2px; border-radius: 0; background-color: @foil_accent; border: none; }
+/* Taking Foil off this computer. */
+.foil-remove { padding: 24px; color: @foil_fg; }
+.foil-remove .foil-keep-cap { margin-top: 0; }
+.foil-goes { color: @foil_bad; }
+button.foil-b.foil-big { min-height: 36px; }
+box.foil-big { min-height: 38px; }
+.foil-dialog sheet { border-radius: 8px; border: 1px solid @foil_border; }
+button.foil-b.bad { border-color: @foil_bad; color: @foil_bad; }
+button.foil-b.bad:hover { background-color: alpha(@foil_bad, 0.14); border-color: @foil_bad; }
+.bad .foil-key { color: inherit; border-color: currentColor; opacity: 0.8; }
 button.foil-row.foil-act { border-bottom: none; padding: 0; min-height: 0; }
 button.foil-row.foil-act:hover { background-color: @foil_hover; }
 .foil-seg > button {

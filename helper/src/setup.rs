@@ -123,25 +123,26 @@ mod tests {
             "set-up-scanner",
             "update-signatures",
             "install-firewall",
+            "uninstall",
         ] {
             assert!(
                 POLICY_TEXT.contains(&format!("exec.argv1\">{verb}</annotate>")),
                 "{verb}"
             );
         }
-        assert_eq!(POLICY_TEXT.matches("exec.path\">").count(), 8);
+        assert_eq!(POLICY_TEXT.matches("exec.path\">").count(), 9);
         assert_eq!(
             POLICY_TEXT
                 .matches(&format!("exec.path\">{BIN}</annotate>"))
                 .count(),
-            8
+            9
         );
         // The password is asked every time, at this computer's own screen.
         assert_eq!(
             POLICY_TEXT
                 .matches("<allow_active>auth_admin</allow_active>")
                 .count(),
-            8
+            9
         );
         // Every software request is a policy action of its own.
         for job in crate::software::Job::ALL {

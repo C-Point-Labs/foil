@@ -1,10 +1,16 @@
-//! Removing the software a program came from.
+//! Removing the software a program came from, and Foil itself.
 //!
-//! Foil removes nothing itself, and its helper learns no new trick for it.
+//! A program's package Foil does not remove itself, and its helper learns no new trick for it.
 //! Foil finds the package a program file belongs to and opens the user's
 //! terminal with the package manager's own command: that lists what it
 //! would remove and asks before it does, and the password is asked there.
+//!
+//! Itself Foil removes from its window: `foil --uninstall`, the same as in
+//! a terminal, run in the background (`remove`), with each step told as it
+//! starts and the password asked in the desktop's own prompt.
 
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -119,15 +125,232 @@ pub fn open(package: &str) -> Result<(), String> {
     }
 }
 
-/// Foil removing itself, in the user's terminal: there the password is
-/// asked and the questions about what to keep are answered.
+/// Something Foil kept on this computer, which can stay for a next time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Data {
+    Settings,
+    History,
+    Quarantine,
+    Map,
+}
+
+impl Data {
+    pub const ALL: [Data; 4] = [Data::Settings, Data::History, Data::Quarantine, Data::Map];
+
+    /// Its name after `--delete=`, in `bin/install`.
+    fn word(self) -> &'static str {
+        match self {
+            Data::Settings => "settings",
+            Data::History => "history",
+            Data::Quarantine => "quarantine",
+            Data::Map => "map",
+        }
+    }
+}
+
+/// Whether `--delete=` may name this.
+pub fn known(word: &str) -> bool {
+    Data::ALL.iter().any(|d| d.word() == word)
+}
+
+/// What Foil kept that is there now, with its size, where `bin/install`
+/// looks for it.
+pub fn kept() -> Vec<(Data, u64)> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let base = |var: &str, usual: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| home.join(usual), PathBuf::from)
+    };
+    let data = base("XDG_DATA_HOME", ".local/share").join("foil");
+    let quarantine = std::env::var_os("FOIL_QUARANTINE_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".local/share/foil/quarantine"), PathBuf::from);
+    [
+        (
+            Data::Settings,
+            base("XDG_CONFIG_HOME", ".config").join("foil"),
+        ),
+        (
+            Data::History,
+            base("XDG_STATE_HOME", ".local/state").join("foil"),
+        ),
+        (Data::Quarantine, quarantine),
+        (Data::Map, data.join("dbip-city-lite.mmdb")),
+    ]
+    .into_iter()
+    .filter(|(_, path)| path.exists())
+    .map(|(what, path)| (what, size(&path)))
+    .collect()
+}
+
+/// How many bytes are in `path`; links are not followed.
+fn size(path: &std::path::Path) -> u64 {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !m.is_dir() {
+        return m.len();
+    }
+    std::fs::read_dir(path)
+        .map(|d| d.flatten().map(|e| size(&e.path())).sum())
+        .unwrap_or(0)
+}
+
+/// Whether the firewall helper is there, or its folder is closed and only
+/// root can tell: then removing Foil asks for the password.
+pub fn asks_password() -> bool {
+    let helper = std::path::Path::new(crate::firewall::HELPER);
+    helper.exists()
+        || helper
+            .parent()
+            .is_some_and(|dir| dir.is_dir() && std::fs::read_dir(dir).is_err())
+}
+
+/// The parts of removing Foil, in the order they go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
+pub enum Step {
+    /// The helper, with every block Foil added: the password is asked.
+    Firewall,
+    /// The background watch, the mark in the bar, the file manager's menu.
+    Desktop,
+    /// Foil itself, and what was chosen to go with it.
+    Foil,
+}
+
+/// Which part starts at a line of `bin/install`'s output.
+fn step_of(line: &str) -> Option<Step> {
+    if line.starts_with("Removing Foil's firewall helper") {
+        Some(Step::Firewall)
+    } else if line.starts_with("Taking Foil out of the desktop") {
+        Some(Step::Desktop)
+    } else if line.starts_with("Removing Foil itself") {
+        Some(Step::Foil)
+    } else {
+        None
+    }
+}
+
+/// How Foil's removal ended well.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gone {
+    /// What Foil set up beside itself and leaves alone: its name, and the
+    /// command that removes it.
+    pub left: Vec<(String, String)>,
+    /// What stayed although it was not chosen to, and why.
+    pub stayed: Vec<String>,
+}
+
+/// Why Foil is still here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// The password prompt was put away. Nothing was removed.
+    Cancelled,
+    /// The password could not be asked, or was not accepted. Nothing was
+    /// removed; a terminal can still ask for it.
+    NoPassword(String),
+    /// Something went wrong on the way: what was said last.
+    Failed(String),
+}
+
+/// What `bin/install --uninstall` said when it ended well.
+fn gone(lines: &[String]) -> Gone {
+    let mut g = Gone::default();
+    for l in lines {
+        if let Some((about, command)) = l.split_once(": sudo ")
+            && let Some((name, _)) = about.split_once(", ")
+        {
+            g.left.push((name.to_string(), format!("sudo {command}")));
+        } else if l.starts_with("Kept ") && l.contains(": ") {
+            g.stayed.push(l.clone());
+        }
+    }
+    g
+}
+
+/// What it means that `bin/install --uninstall` ended with `code`.
+fn stopped(code: Option<i32>, errors: &str) -> Stopped {
+    match code {
+        // Said by pkexec, before anything was removed.
+        Some(126) => Stopped::Cancelled,
+        Some(127) => Stopped::NoPassword(crate::firewall::refused(errors.as_bytes()).to_string()),
+        _ => {
+            let last = errors.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            Stopped::Failed(last.unwrap_or("It stopped without saying why.").to_string())
+        }
+    }
+}
+
+/// Remove Foil, and of what it kept only `delete`. Blocks until it is done
+/// (call it off the main thread); `on_step` is told each part as it starts.
+/// Nothing is written by this process from here on, unless Foil stays.
+pub fn remove(delete: &[Data], on_step: &dyn Fn(Step)) -> Result<Gone, Stopped> {
+    let foil = crate::desk::own_program()
+        .ok_or_else(|| Stopped::Failed("Foil could not find its own program file.".into()))?;
+    crate::expected::close(true);
+    let r = run(&foil, delete, on_step);
+    // Still here: it goes on as before.
+    if r.is_err() && foil.is_file() {
+        crate::expected::close(false);
+    }
+    r
+}
+
+fn run(foil: &std::path::Path, delete: &[Data], on_step: &dyn Fn(Step)) -> Result<Gone, Stopped> {
+    let mut child = Command::new(foil)
+        .args(remove_args(delete))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Stopped::Failed(format!("Foil could not start removing itself: {e}.")))?;
+    let stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || -> Vec<String> {
+        stderr
+            .map(|e| BufReader::new(e).lines().map_while(Result::ok).collect())
+            .unwrap_or_default()
+    });
+    let mut lines = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(s) = step_of(&line) {
+                on_step(s);
+            }
+            lines.push(line);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| Stopped::Failed(format!("The removal could not be followed: {e}.")))?;
+    let errors = errors.join().unwrap_or_default().join("\n");
+    if status.success() {
+        Ok(gone(&lines))
+    } else {
+        Err(stopped(status.code(), &errors))
+    }
+}
+
+/// The words after `foil` that remove it from the window.
+fn remove_args(delete: &[Data]) -> Vec<String> {
+    let what = if delete.is_empty() {
+        "--keep-data".to_string()
+    } else {
+        let names: Vec<&str> = delete.iter().map(|d| d.word()).collect();
+        format!("--delete={}", names.join(","))
+    };
+    vec!["--uninstall".into(), "--window".into(), what]
+}
+
+/// Foil removing itself in the user's terminal, for when the desktop
+/// cannot ask for a password: there it is asked, and the questions about
+/// what to keep are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Own {
     Remove,
 }
 
 impl Own {
-    /// The command as the page that asks shows it.
+    /// The command, to run by hand when no terminal opens.
     pub fn command(self) -> String {
         "foil --uninstall".into()
     }
@@ -236,5 +459,68 @@ mod tests {
             ]
         );
         assert_eq!(Own::Remove.command(), "foil --uninstall");
+        assert_eq!(remove_args(&[]), ["--uninstall", "--window", "--keep-data"]);
+        assert_eq!(
+            remove_args(&Data::ALL)[2],
+            "--delete=settings,history,quarantine,map"
+        );
+        assert!(known("map") && !known("") && !known("home"));
+    }
+
+    #[test]
+    fn the_window_follows_what_the_script_says() {
+        let script = include_str!("../bin/install");
+        // Every line that starts a part is one the script really says.
+        for (line, step) in [
+            ("Removing Foil's firewall helper", Step::Firewall),
+            ("Taking Foil out of the desktop", Step::Desktop),
+            ("Removing Foil itself", Step::Foil),
+        ] {
+            assert!(script.contains(&format!("echo \"{line}")), "{line}");
+            assert_eq!(step_of(line), Some(step));
+        }
+        assert_eq!(step_of("Removed Foil's helper and every block"), None);
+        // What stays behind, from the script's own words.
+        let said: Vec<String> = script
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("echo \""))
+            .filter_map(|l| l.strip_suffix('"'))
+            .map(String::from)
+            .collect();
+        let g = gone(&said);
+        assert_eq!(g.left[0].0, "ClamAV");
+        assert!(g.left[0].1.ends_with("sudo pacman -Rns clamav"));
+        assert_eq!(
+            g.left[1],
+            ("Rust".to_string(), "sudo pacman -Rns rust".to_string())
+        );
+        assert_eq!(g.left.len(), 2);
+        assert!(
+            g.stayed
+                .iter()
+                .any(|l| l.starts_with("Kept the quarantine"))
+        );
+        assert!(g.stayed.iter().any(|l| l.starts_with("Kept Foil's source")));
+        // What was chosen to stay is no news.
+        assert_eq!(
+            gone(&["Kept your settings in /home/a/.config/foil.".into()]),
+            Gone::default()
+        );
+    }
+
+    #[test]
+    fn a_prompt_put_away_is_told_from_one_that_failed() {
+        assert_eq!(stopped(Some(126), "x"), Stopped::Cancelled);
+        assert!(matches!(
+            stopped(Some(127), "Error: No authentication agent found.\nnot removed"),
+            Stopped::NoPassword(s) if s.contains("password agent")
+        ));
+        assert_eq!(
+            stopped(
+                Some(1),
+                "one\nFoil is not fully removed. Still there: the firewall helper.\n\n"
+            ),
+            Stopped::Failed("Foil is not fully removed. Still there: the firewall helper.".into())
+        );
     }
 }

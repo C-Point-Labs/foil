@@ -101,12 +101,31 @@ pub fn clear(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Foil is being removed: this process writes nothing any more.
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop writing (true) while Foil removes itself, so the window that shows
+/// it does not put back a file or folder that just went; or go on (false),
+/// when nothing was removed after all.
+pub fn close(on: bool) {
+    CLOSED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// An error once Foil is being removed: asked before anything is written.
+pub fn open_to_write() -> std::io::Result<()> {
+    if CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("Foil is being removed"));
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path` via a 0600 temporary file and rename, creating the
 /// parent directory as 0700. The temporary name is unique per process and
 /// call, so two threads writing the same file never share one.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    open_to_write()?;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -139,6 +158,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// do not overwrite each other. Released when `f` returns. Not re-entrant:
 /// `f` must not take the same lock again.
 pub fn with_lock<R>(path: &Path, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+    open_to_write()?;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new()
         .recursive(true)

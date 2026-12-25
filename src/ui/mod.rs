@@ -11,12 +11,15 @@ mod canvas;
 mod card;
 mod demo;
 mod fit;
+mod foot;
 mod glyph;
 mod inspector;
 mod notify;
 mod prefs;
 mod record;
+mod remove;
 mod search;
+mod steps;
 mod strata;
 use glyph::Glyph;
 mod text;
@@ -29,7 +32,7 @@ use adw::prelude::*;
 use attention::{Decision, Triage};
 use canvas::Canvas;
 use gtk::{gio, glib};
-use inspector::{Asker, Cmd, Notice, Opinion, Page, Tone};
+use inspector::{Asker, Cmd, More, Notice, Opinion, Page, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -241,6 +244,11 @@ pub struct App {
     /// The last key pressed moves keyboard focus (Tab, an arrow): only then
     /// may a focus ring show. Alt alone must not bring one up.
     nav_key: Cell<bool>,
+    /// The dialog that removes Foil, while it is open.
+    removing: RefCell<Option<Rc<remove::Remove>>>,
+    /// Foil is being removed: the machine is not read any more, so the
+    /// window does not report on a Foil that is half gone.
+    leaving: Cell<bool>,
     w: RefCell<Option<Widgets>>,
     monitors: RefCell<Vec<gio::FileMonitor>>,
 }
@@ -1222,7 +1230,7 @@ impl App {
             w.keys.set_visible(false);
             w.prefs.sync(&self.model.borrow());
             if part == prefs::Part::Foil {
-                w.prefs.look_again();
+                w.prefs.foot.look_again();
             }
             w.prefs.open(part);
             self.place_prefs(w, part);
@@ -1303,6 +1311,58 @@ impl App {
     fn end_for_restart(&self) {
         self.scan_stopped.set(true);
         self.act(Action::StopScan);
+        self.end();
+    }
+
+    /// Ask whether to remove Foil, in a dialog that then does it.
+    fn remove_foil(&self) {
+        let Some(window) = self.w.borrow().as_ref().map(|w| w.window.clone()) else {
+            return;
+        };
+        if self.removing.borrow().is_some() {
+            return;
+        }
+        let there = {
+            let m = self.model.borrow();
+            if m.setup.helper_running() {
+                drop(m);
+                self.tell(
+                    "Foil is still setting something up. Remove it when that is done.",
+                    Tone::Plain,
+                    None,
+                );
+                return;
+            }
+            if self.demo {
+                remove::demo_there()
+            } else {
+                remove::There {
+                    helper: crate::uninstall::asks_password(),
+                    blocks: m.protection.changes.len(),
+                    kept: crate::uninstall::kept(),
+                    held: m.quarantine.len(),
+                }
+            }
+        };
+        let dialog = remove::Remove::open(self, &window, there);
+        self.removing.replace(Some(dialog));
+    }
+
+    /// Foil is being removed (true): what still runs is stopped, and this
+    /// machine is not read again. Or it stays after all (false).
+    fn leave(&self, on: bool) {
+        self.leaving.set(on);
+        if on {
+            self.scan_stopped.set(true);
+            self.act(Action::StopScan);
+            self.act(Action::StopSetUp(crate::setup::Job::Map));
+        } else {
+            self.reload();
+        }
+    }
+
+    /// End this Foil.
+    fn end(&self) {
         if let Some(app) = gtk::gio::Application::default() {
             app.quit();
         }
@@ -1445,13 +1505,19 @@ impl App {
 
     /// Show one line about what just happened.
     fn tell(&self, text: impl Into<String>, tone: Tone, undo: Option<Cmd>) {
+        self.tell_more(text.into(), tone, undo, More::default());
+    }
+
+    /// The same, with what stands beside it.
+    fn tell_more(&self, text: String, tone: Tone, undo: Option<Cmd>, more: More) {
         let nth = self.told.get().wrapping_add(1);
         self.told.set(nth);
         self.notice.replace(Some(Notice {
-            text: text.into(),
+            text,
             tone,
             undo,
             nth,
+            more,
         }));
         self.render();
     }
@@ -1620,18 +1686,24 @@ impl App {
         let stopped = self.scan_stopped.replace(false) && !over;
         // A scan of one folder says what it scanned, not what the list holds.
         let chosen = self.model.borrow().chosen_scan.clone();
+        let mut more = More::default();
         let text = if stopped {
             "Scan stopped. What was checked so far stays checked.".to_string()
         } else if let Some(e) = self.scan_error.borrow().clone() {
             format!("The scan did not finish: {e}")
         } else if let Some(c) = &chosen {
+            more.good = c.found == 0 && c.looked;
+            more.beside = c.beside.clone();
             c.text.clone()
         } else {
-            text::scan_summary(&self.model.borrow())
+            let m = self.model.borrow();
+            more = text::scan_more(&m);
+            text::scan_summary(&m)
         };
         let bad = self.scan_error.borrow().is_some()
             || !strata::open_threats(&self.model.borrow()).is_empty();
-        self.tell(text, if bad { Tone::Warn } else { Tone::Plain }, None);
+        let tone = if bad { Tone::Warn } else { Tone::Plain };
+        self.tell_more(text, tone, None, more);
         // A scan stopped on purpose needs no word on the desktop.
         if !stopped {
             let note = match (self.scan_error.borrow().clone(), &chosen) {
@@ -1762,7 +1834,7 @@ impl App {
     /// request during one is done right after it, and a result older than
     /// the one shown is dropped.
     fn reload(&self) {
-        if self.demo {
+        if self.demo || self.leaving.get() {
             return;
         }
         crate::procs::set_looking(self.showing_programs());
@@ -2113,7 +2185,7 @@ impl App {
             Cmd::Do(Action::Quarantine { path }) | Cmd::Quarantine(path) => {
                 self.ask_quarantine(path, true);
             }
-            Cmd::RemoveFoil => self.ask_own(inspector::Ask::RemoveFoil),
+            Cmd::RemoveFoil => self.remove_foil(),
             Cmd::Uninstall(path) => {
                 // The demo has no package database to ask.
                 let package = if self.demo {
@@ -2333,7 +2405,6 @@ impl App {
             let gone = || "That file is no longer in the quarantine.".to_string();
             match &act {
                 inspector::Ask::Quit => Ok(inspector::quit_confirm()),
-                inspector::Ask::RemoveFoil => Ok(inspector::remove_foil_confirm()),
                 inspector::Ask::Uninstall { package } => Ok(inspector::uninstall_confirm(package)),
                 inspector::Ask::Restore { id } => {
                     held(id).map_or_else(|| Err(gone()), |q| inspector::restore_confirm(&q))
@@ -2401,36 +2472,6 @@ impl App {
             }
             inspector::Ask::Restore { id } => {
                 self.restore(id);
-                return;
-            }
-            inspector::Ask::RemoveFoil => {
-                if self.demo {
-                    self.asked.replace(None);
-                    self.tell(
-                        "A terminal would open with foil --uninstall.".to_string(),
-                        Tone::Plain,
-                        None,
-                    );
-                    return;
-                }
-                self.act_then(
-                    Action::Own(crate::uninstall::Own::Remove),
-                    Some(Box::new(|app: &App, r| {
-                        app.asked.replace(None);
-                        match r {
-                            // The terminal has it from here: this window
-                            // would only be a Foil that is being removed.
-                            Ok(_) => {
-                                app.scan_stopped.set(true);
-                                app.act(Action::StopScan);
-                                if let Some(w) = app.w.borrow().as_ref() {
-                                    w.window.close();
-                                }
-                            }
-                            Err(e) => app.tell(e, Tone::Warn, None),
-                        }
-                    })),
-                );
                 return;
             }
             inspector::Ask::Uninstall { package } => {
@@ -3780,6 +3821,8 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
         busy: Cell::new(false),
         picked_at: Cell::new(0),
         nav_key: Cell::new(false),
+        removing: RefCell::new(None),
+        leaving: Cell::new(false),
         w: RefCell::new(None),
         monitors: RefCell::new(Vec::new()),
     });
@@ -4501,6 +4544,12 @@ fn demo_step(app: &Rc<App>, step: &str) {
             }
             "quarantine-fold" | "folders-fold" | "files" => app.select(Some(Target::Files)),
             "foil" => app.select(Some(Target::Foil)),
+            // What the window says the moment a scan is over.
+            "scanned" => {
+                app.scan_was_running.set(true);
+                app.scan_ended();
+                app.render();
+            }
             // The last scan's page.
             "last-scan" => {
                 let t = {
@@ -4627,9 +4676,19 @@ fn demo_step(app: &Rc<App>, step: &str) {
                 }
             }
             s if s.starts_with("linked:") => app.run(Cmd::ToggleLinked(s[7..].into())),
-            "updating" => {
+            // The foot of the settings at a stage of an update.
+            s if s.starts_with("update:") => {
                 if let Some(w) = app.w.borrow().as_ref() {
-                    w.prefs.show_updating();
+                    w.prefs.foot.show_still(&s[7..]);
+                }
+            }
+            // Removing Foil, at a stage of it.
+            s if s.starts_with("remove:") => {
+                if app.removing.borrow().is_none() {
+                    app.remove_foil();
+                }
+                if let Some(r) = app.removing.borrow().as_ref() {
+                    r.show_still(&s[7..]);
                 }
             }
             // The program with this key stops, as far as Foil can tell.
@@ -4668,6 +4727,8 @@ fn demo_step(app: &Rc<App>, step: &str) {
                     w.window.set_focus_visible(true);
                 }
             }
+            // An open dialog would take the window's close for its own.
+            "quit" if app.removing.borrow().is_some() => app.end(),
             "quit" => {
                 if let Some(w) = app.w.borrow().as_ref() {
                     w.window.close();

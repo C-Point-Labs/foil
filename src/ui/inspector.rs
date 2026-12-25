@@ -92,7 +92,7 @@ pub enum Cmd {
     /// Find the package this program file came from, show what removing
     /// it does, then ask.
     Uninstall(String),
-    /// Show what removing Foil does, then ask.
+    /// Open the dialog that removes Foil.
     RemoveFoil,
     /// Show the file in the file manager, selected in its folder.
     Reveal(String),
@@ -128,8 +128,6 @@ pub enum Ask {
     DeleteAll,
     /// Remove this package, in a terminal, with the package manager.
     Uninstall { package: String },
-    /// Remove Foil itself, in a terminal.
-    RemoveFoil,
 }
 
 /// Where quarantined files go, as the data layer puts them (`scan`).
@@ -137,24 +135,6 @@ pub fn quarantine_dir() -> String {
     match std::env::var_os("FOIL_QUARANTINE_DIR") {
         Some(d) => d.to_string_lossy().into_owned(),
         None => "~/.local/share/foil/quarantine".into(),
-    }
-}
-
-/// What removing Foil does, all of it, before the terminal opens.
-pub fn remove_foil_confirm() -> Confirm {
-    Confirm {
-        question: "Remove Foil from this computer?".into(),
-        consequences: vec![
-            "Foil opens a terminal that takes away, in this order: its firewall helper with every block Foil added (this asks for your password), the background watch, the mark in the bar, Scan With Foil in the file manager, and Foil itself.".into(),
-            "It then asks about each thing Foil kept: your settings, the history, the quarantine and the city database. Each is kept unless you say otherwise.".into(),
-            "This window closes. The terminal ends by saying whether Foil is really gone.".into(),
-            "Foil cannot undo this; installing it again brings it back, with whatever you kept.".into(),
-        ],
-        commands: vec![crate::uninstall::Own::Remove.command()],
-        confirm: "Open the terminal".into(),
-        password: false,
-        // Nothing is removed by this yes: the terminal asks again.
-        irreversible: false,
     }
 }
 
@@ -409,6 +389,30 @@ pub struct Notice {
     /// Which notice of this window it is: the same words said a second
     /// time are another notice, and show as one.
     pub nth: u32,
+    pub more: More,
+}
+
+/// What stands beside a notice whose text is kept to a few words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct More {
+    /// Good news: a check in front of it.
+    pub good: bool,
+    /// The rest, in a word or two each, with its whole sentence (the
+    /// tooltip).
+    pub beside: Vec<(String, String)>,
+    /// The page that says all of it.
+    pub page: Option<Target>,
+}
+
+impl More {
+    /// What stands beside it, as one line. It wraps between them, never
+    /// inside one.
+    pub fn line(&self) -> Option<String> {
+        let words: Vec<String> = (self.beside.iter())
+            .map(|(w, _)| w.replace(' ', "\u{a0}"))
+            .collect();
+        (!words.is_empty()).then(|| words.join("\u{a0}· "))
+    }
 }
 
 /// Who a second opinion comes from: the agent in use, by its display name.
@@ -4022,10 +4026,7 @@ pub(super) fn block_widget(b: &answer::Block) -> (gtk::Widget, gtk::Label) {
 /// (installing, signatures, services), the command a terminal opens with,
 /// or a change to the firewall.
 pub(super) fn code_head(code: &[String]) -> &'static str {
-    if code
-        .iter()
-        .any(|c| c.starts_with("/usr/bin/sudo ") || c.starts_with("foil --"))
-    {
+    if code.iter().any(|c| c.starts_with("/usr/bin/sudo ")) {
         return "The exact command, in your terminal";
     }
     let software = [

@@ -546,7 +546,7 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
             }
         }
         // The terminal would open; the demo opens nothing.
-        Action::Uninstall { .. } | Action::Own(_) => {}
+        Action::Uninstall { .. } => {}
         Action::Quarantine { path } => {
             // A finding, or the program file of a running program.
             let own = m

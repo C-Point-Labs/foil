@@ -953,7 +953,7 @@ fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<Vec<String
 }
 
 /// Why pkexec did not run the helper, from what it printed.
-fn refused(stderr: &[u8]) -> &'static str {
+pub fn refused(stderr: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     if text.contains("no authentication agent") {
         "No password prompt could be shown: the desktop's password agent is not running. Nothing was changed. Logging out and in again starts it."

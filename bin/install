@@ -24,8 +24,11 @@
 # --uninstall removes Foil again; it asks before deleting your settings,
 # history, quarantine and the city database, and keeps them by default.
 # With --purge it deletes them without asking, with --keep-data it keeps
-# them without asking. The installed Foil carries this script, so
-# `foil --uninstall` does the same with no source folder at all.
+# them without asking, and --delete=settings,history,quarantine,map deletes
+# only the ones it names. The installed Foil carries this script, so
+# `foil --uninstall` does the same with no source folder at all; its window
+# runs it with --window, which asks for the password in the desktop's own
+# prompt instead of on a terminal.
 set -euo pipefail
 # A folder given from where you are, before going anywhere else.
 full() { if [[ $1 == /* ]]; then printf '%s' "$1"; else printf '%s' "$PWD/$1"; fi; }
@@ -74,18 +77,23 @@ helper_there() {
   fi
 }
 
+# What asks for your password: sudo on a terminal, the desktop's own prompt
+# when Foil's window runs this.
+as_root=sudo
+window_asks=/usr/bin/pkexec
+
 remove_helper() {
   local there
   there=$(helper_there)
   if [[ $there == closed ]]; then
     # An empty folder goes at once; no answer is a password not given.
     # shellcheck disable=SC2016
-    there=$(sudo /bin/sh -c 'if [ -e "$1" ]; then echo yes; else rmdir "${1%/*}" 2>/dev/null; echo no; fi' sh "$helper_installed") || return
+    there=$("$as_root" /bin/sh -c 'if [ -e "$1" ]; then echo yes; else rmdir "${1%/*}" 2>/dev/null; echo no; fi' sh "$helper_installed") || return
   fi
   if [[ $there == yes ]]; then
     # Said only when it happened: called before "||", a failure here would
     # not stop the function by itself.
-    sudo "$helper_installed" uninstall || return
+    "$as_root" "$helper_installed" uninstall || return
     if command -v ufw >/dev/null; then
       echo "Removed Foil's helper and every block Foil added to the firewall."
     else
@@ -133,17 +141,23 @@ uninstall() {
   # it nothing else is taken away, so Foil is still there to try again with.
   if [[ $(helper_there) != no ]]; then
     echo "Removing Foil's firewall helper needs your password (it is the only part that runs as root):"
-    if ! remove_helper; then
+    local refused=0
+    remove_helper || refused=$?
+    if ((refused)); then
       echo "The firewall helper was not removed, so nothing else was either. Run foil --uninstall again." >&2
-      return 1
+      # As it is: the window tells a prompt put away (126) from one that
+      # could not be shown (127).
+      return "$refused"
     fi
   fi
+  echo "Taking Foil out of the desktop."
   # While Foil is still there to do it: out of the file manager's menu and
   # the bar, and the background watch stopped.
   if [[ -x $bin_dir/foil ]]; then
     "$bin_dir/foil" --integrate remove ||
       echo "Foil could not take itself out of the file manager, the bar or its background watch; see above." >&2
   fi
+  echo "Removing Foil itself."
   rm -f "$bin_dir/foil" "$apps/$app.desktop" "$metainfo/$app.metainfo.xml" "$helper_staged" "$papercraft"
   # What says how things are right now would go on saying it with nobody
   # there to keep it true: the verdict for the bar, the watch's note and
@@ -167,25 +181,26 @@ uninstall() {
   echo "Removed Foil, its launcher entry and icon."
 
   local geoip="$data_home/foil/dbip-city-lite.mmdb"
-  local -a what=() where=()
-  [[ -e $config_home/foil ]] && what+=("your settings, folder list and expected ports") && where+=("$config_home/foil")
-  [[ -e $state_home/foil ]] && what+=("the 24-hour history, the record of what Foil did and the last scan result") && where+=("$state_home/foil")
-  [[ -e $quarantine_usual ]] && what+=("the quarantine (files Foil moved away as threats)") && where+=("$quarantine_usual")
+  local -a name=() what=() where=()
+  [[ -e $config_home/foil ]] && name+=(settings) && what+=("your settings, folder list and expected ports") && where+=("$config_home/foil")
+  [[ -e $state_home/foil ]] && name+=(history) && what+=("the 24-hour history, the record of what Foil did and the last scan result") && where+=("$state_home/foil")
+  [[ -e $quarantine_usual ]] && name+=(quarantine) && what+=("the quarantine (files Foil moved away as threats)") && where+=("$quarantine_usual")
   if [[ $quarantine != "$quarantine_usual" && -e $quarantine ]]; then
     # A folder you chose: only when nothing but Foil's files is in it.
     if only_quarantine "$quarantine"; then
+      name+=(quarantine)
       what+=("the quarantine (files Foil moved away as threats)")
       where+=("$quarantine")
     else
       echo "Kept the quarantine in $quarantine: the folder holds other files too."
     fi
   fi
-  [[ -e $geoip ]] && what+=("the city database for the map") && where+=("$geoip")
+  [[ -e $geoip ]] && name+=(map) && what+=("the city database for the map") && where+=("$geoip")
   local i
   for i in "${!what[@]}"; do
-    if [[ $data == keep ]]; then
+    if [[ $data == keep || ($data == named && ,$delete, != *",${name[i]},"*) ]]; then
       echo "Kept ${what[i]} in ${where[i]}."
-    elif [[ $data == purge ]] || ask "Also delete ${what[i]} (${where[i]})?"; then
+    elif [[ $data == purge || $data == named ]] || ask "Also delete ${what[i]} (${where[i]})?"; then
       rm -rf -- "${where[i]}"
       echo "Deleted ${where[i]}."
     else
@@ -206,8 +221,15 @@ uninstall() {
   fi
 
   # Said plainly, so a half-done removal is never taken for a whole one.
-  if [[ -e $bin_dir/foil || $(helper_there) != no || -e $icon || -L $icon ]]; then
-    echo "Foil is not fully removed: see above." >&2
+  # With what is left by name: the window shows this line on its own.
+  local left=()
+  [[ -e $bin_dir/foil ]] && left+=("$bin_dir/foil")
+  [[ $(helper_there) != no ]] && left+=("the firewall helper")
+  [[ -e $icon || -L $icon ]] && left+=("$icon")
+  if [[ ${#left[@]} -gt 0 ]]; then
+    local names
+    names=$(printf ', %s' "${left[@]}")
+    echo "Foil is not fully removed. Still there: ${names:2}." >&2
     return 1
   fi
   echo "Foil is removed."
@@ -245,7 +267,7 @@ for arg in "$@"; do
   esac
 done
 
-build=1 geoip=auto helper=1 mode=install data=ask
+build=1 geoip=auto helper=1 mode=install data=ask delete=
 integrate=()
 left_out=()
 for arg in "${remembered[@]}" "${args[@]}"; do
@@ -263,7 +285,15 @@ for arg in "${remembered[@]}" "${args[@]}"; do
     --uninstall) mode=uninstall ;;
     --purge) data=purge ;;
     --keep-data) data=keep ;;
-    *) echo "usage: bin/install [--no-build] [--defaults] [--geoip] [--no-map] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data]]" >&2; exit 2 ;;
+    --delete=*)
+      data=named delete=${arg#--delete=}
+      if [[ ! $delete =~ ^(settings|history|quarantine|map)(,(settings|history|quarantine|map))*$ ]]; then
+        echo "--delete takes settings, history, quarantine and map, with commas between them" >&2
+        exit 2
+      fi
+      ;;
+    --window) as_root=$window_asks ;;
+    *) echo "usage: bin/install [--no-build] [--defaults] [--geoip] [--no-map] [--no-helper] [--no-menu] [--no-bar] [--no-watch] [--remove-helper] [--uninstall [--purge | --keep-data | --delete=settings,history,quarantine,map]]" >&2; exit 2 ;;
   esac
 done
 case $mode in

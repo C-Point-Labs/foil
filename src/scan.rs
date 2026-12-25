@@ -113,6 +113,47 @@ impl Warnings {
         self.unreadable_count + self.too_large
     }
 
+    /// What was left out, in a word or two each, with its sentence: for a
+    /// line that has no room for the sentences.
+    pub fn short(&self) -> Vec<(String, String)> {
+        let of = |w: Warnings, words: String| (words, w.sentences().join(" "));
+        let mut out = Vec::new();
+        if self.unchanged > 0 {
+            let w = Warnings {
+                unchanged: self.unchanged,
+                ..Default::default()
+            };
+            out.push(of(w, format!("{} unchanged", thousands(self.unchanged))));
+        }
+        if self.too_large > 0 {
+            let w = Warnings {
+                too_large: self.too_large,
+                ..Default::default()
+            };
+            out.push(of(w, format!("{} too large", thousands(self.too_large))));
+        }
+        if self.unreadable_count > 0 {
+            let w = Warnings {
+                unreadable: self.unreadable.clone(),
+                unreadable_count: self.unreadable_count,
+                unreadable_folders: self.unreadable_folders,
+                ..Default::default()
+            };
+            out.push(of(
+                w,
+                format!("{} unreadable", thousands(self.unreadable_count)),
+            ));
+        }
+        if !self.missing.is_empty() {
+            let w = Warnings {
+                missing: self.missing.clone(),
+                ..Default::default()
+            };
+            out.push(of(w, format!("{} missing", self.missing.len())));
+        }
+        out
+    }
+
     /// Plain sentences for the window, one per kind of warning.
     pub fn sentences(&self) -> Vec<String> {
         let mut out = Vec::new();

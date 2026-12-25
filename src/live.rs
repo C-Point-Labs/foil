@@ -309,7 +309,6 @@ impl Live {
                 crate::procs::set_expected(&identity, expected).map(|()| None)
             }
             // Its id, so the window can offer to put it back.
-            Action::Own(what) => what.open().map(|()| None),
             Action::Uninstall { package } => crate::uninstall::open(&package).map(|()| None),
             // A finding of the last scan, or (from a running program's page)
             // a program file of the user's own.
@@ -515,15 +514,12 @@ impl Live {
         let entry = crate::activity::Scan::of(&report, crate::activity::Why::Asked, scope, stopped);
         // Before the scan is over for the window: what it says then.
         if scope == scan::Scope::Chosen && !stopped {
-            // With why it was quick, when it was: nothing had changed.
-            let mut text = entry.sentence(&home_dir());
-            if entry.unchanged > 0 && entry.threat_count == 0 {
-                text.push(' ');
-                text.push_str(&scan::unchanged_sentence(entry.unchanged));
-            }
+            // What it left out, and why it was quick, stands beside it.
             lock(&self.shared).said = Some(crate::model::ChosenScan {
-                text,
+                text: entry.sentence(&home_dir()),
                 found: entry.threat_count,
+                looked: report.warnings.left_out() < entry.files.max(1),
+                beside: report.warnings.short(),
             });
         }
         drop(running);

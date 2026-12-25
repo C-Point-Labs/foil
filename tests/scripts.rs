@@ -21,6 +21,7 @@ struct Home {
 
 struct Ran {
     ok: bool,
+    code: Option<i32>,
     said: String,
 }
 
@@ -142,6 +143,11 @@ impl Home {
             real,
             &format!("helper_installed='{}'\n", self.helper().display()),
         );
+        // The desktop's password prompt, as a stand-in too.
+        let prompt = "window_asks=/usr/bin/pkexec\n";
+        assert_eq!(script.matches(prompt).count(), 1);
+        assert_eq!(script.matches("/usr/bin/pkexec").count(), 1);
+        let script = script.replace(prompt, "window_asks=pkexec\n");
         let run = self.at("run/bin/install");
         fs::create_dir_all(run.parent().unwrap()).unwrap();
         fs::write(&run, script).unwrap();
@@ -180,6 +186,7 @@ fn piped(mut c: Command, input: &[u8]) -> Output {
 fn said(out: &Output) -> Ran {
     Ran {
         ok: out.status.success(),
+        code: out.status.code(),
         said: format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -460,6 +467,86 @@ fn a_helper_behind_a_closed_folder_is_never_taken_for_gone() {
     let r = h.install(&["--uninstall", "--keep-data"], &[]);
     assert!(r.ok, "{}", r.said);
     assert!(!h.at("home/sudo.log").exists());
+}
+
+#[test]
+fn the_window_removes_foil_without_a_terminal() {
+    let home = || {
+        let h = Home::new();
+        h.tool("sudo", "echo sudo >>\"$HOME/sudo.log\"; exit 1");
+        program(&h.at("home/.local/bin/foil"), "exit 0");
+        program(
+            &h.helper(),
+            "[ \"$1\" = uninstall ] && rm \"$0\" && rmdir \"${0%/*}\"",
+        );
+        for f in [
+            ".config/foil/settings.json",
+            ".local/state/foil/history.jsonl",
+            ".local/share/foil/quarantine/index.json",
+            ".local/share/foil/dbip-city-lite.mmdb",
+        ] {
+            let f = h.at("home").join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        h
+    };
+    let there = |h: &Home| {
+        [
+            ".config/foil",
+            ".local/state/foil",
+            ".local/share/foil/quarantine",
+            ".local/share/foil/dbip-city-lite.mmdb",
+        ]
+        .map(|p| h.at("home").join(p).exists())
+    };
+
+    // Only what is named goes, and the desktop's prompt asks, not sudo.
+    let h = home();
+    h.tool("pkexec", "exec \"$@\"");
+    let r = h.install(&["--uninstall", "--window", "--delete=history,map"], &[]);
+    assert!(r.ok && r.said.contains("Foil is removed."), "{}", r.said);
+    assert_eq!(there(&h), [true, false, true, false], "{}", r.said);
+    assert!(!h.helper().exists() && !h.at("home/.local/bin/foil").exists());
+    assert!(!h.at("home/sudo.log").exists());
+
+    // Put away, or not to be shown: nothing goes, and the two are told apart.
+    for code in [126, 127] {
+        let h = home();
+        h.tool("pkexec", &format!("exit {code}"));
+        let r = h.install(&["--uninstall", "--window", "--delete=history,map"], &[]);
+        assert_eq!(r.code, Some(code), "{}", r.said);
+        assert_eq!(there(&h), [true; 4]);
+        assert!(h.helper().exists() && h.at("home/.local/bin/foil").exists());
+    }
+
+    // Something stays behind: the window shows the last line on its own, so
+    // that line names it.
+    let h = home();
+    h.tool("pkexec", "exec \"$@\"");
+    program(&h.helper(), "exit 0");
+    let r = h.install(&["--uninstall", "--window", "--keep-data"], &[]);
+    assert_eq!(r.code, Some(1), "{}", r.said);
+    assert!(
+        r.said
+            .contains("Foil is not fully removed. Still there: the firewall helper."),
+        "{}",
+        r.said
+    );
+
+    // A name it does not know deletes nothing at all.
+    let h = home();
+    for odd in [
+        "--delete=",
+        "--delete=home",
+        "--delete=map,",
+        "--delete=map history",
+    ] {
+        let r = h.install(&["--uninstall", odd], &[]);
+        assert_eq!(r.code, Some(2), "{odd}: {}", r.said);
+        assert_eq!(there(&h), [true; 4], "{odd}");
+        assert!(h.helper().exists());
+    }
 }
 
 #[test]

@@ -34,7 +34,7 @@ Nothing is broken, and nothing was changed.
 
 - **While installing**: Foil is installed without its helper. It sets the helper up from its window the first time it needs it, and asks for your password then.
 - **In the window**: choose the same action again.
-- **While removing Foil**: nothing was removed. Run `foil --uninstall` again.
+- **While removing Foil**: nothing was removed. Try again, in the window or with `foil --uninstall`.
 
 ## The terminal does not know `foil`
 
