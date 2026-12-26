@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.6.3
+## 0.6.3 (2026-12-27)
 
 - **No threat** on a flagged file: Foil leaves it where it is and stops flagging it, also in later scans. It counts for that one file as it is now: when it changes, or turns up at another place, Foil flags it again. **Undo** takes it back at once, and **Flag again** under **All facts** of the files laid flat does so later.
 - A program file you moved to quarantine yourself and put back is no threat any more. Foil showed it as one, flagged as "moved by you", and no scan ever took that away. Where it did, it is gone after this update.
