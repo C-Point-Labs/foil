@@ -492,6 +492,16 @@ impl App {
         self.select_from(Some(t), trail);
     }
 
+    /// Whether the card about `t` hangs from Foil's icon: Foil's own pages.
+    fn hung(&self, t: &Target) -> bool {
+        match t {
+            Target::Foil | Target::Coverage | Target::Check(_) => true,
+            // It has a row on the timeline too, and opens there from there.
+            Target::Activity => self.trail.borrow().contains(&Target::Foil),
+            _ => false,
+        }
+    }
+
     /// The page to go back to, with its name for the back button: the last
     /// on the trail that is still there.
     fn came_from(&self, m: &Model) -> Option<(String, Target)> {
@@ -1983,6 +1993,33 @@ impl App {
         );
     }
 
+    /// Mark a flagged file as no threat, or flag it again, and say so with
+    /// an Undo; in a review it is the decision about that file.
+    fn no_threat(&self, path: String, on: bool, reviewing: bool) {
+        let name = text::quote(path.rsplit('/').next().unwrap_or(&path));
+        self.act_then(
+            Action::SetNoThreat {
+                path: path.clone(),
+                on,
+            },
+            Some(Box::new(move |app: &App, r| match r {
+                Ok(_) if on && reviewing => app.decide(Decision::NoThreat(path)),
+                Ok(_) => app.tell(
+                    if on {
+                        format!(
+                            "Marked {name} as no threat. Foil flags it again when the file changes."
+                        )
+                    } else {
+                        format!("Flagged {name} again. Foil shows it as a threat.")
+                    },
+                    Tone::Plain,
+                    Some(Cmd::NoThreat(path, !on)),
+                ),
+                Err(e) => app.tell(e, Tone::Warn, None),
+            })),
+        );
+    }
+
     /// What the window answers to now: a question waiting for a yes, or
     /// the page of what is picked.
     fn page(&self) -> Page {
@@ -2193,6 +2230,7 @@ impl App {
                     self.expect_with_undo(keys, on);
                 }
             }
+            Cmd::NoThreat(path, on) => self.no_threat(path, on, reviewing),
             Cmd::Skip => {
                 if reviewing {
                     self.decide(Decision::Skipped);
@@ -2619,13 +2657,14 @@ impl App {
     /// Put a quarantined file back where it was, and say so; a refusal is
     /// shown in the warning tone.
     fn restore(&self, id: String) {
-        let name = self
-            .model
-            .borrow()
-            .quarantine
-            .iter()
+        let (name, by_hand) = (self.model.borrow().quarantine.iter())
             .find(|q| q.id == id)
-            .map_or("the file".to_string(), |q| text::quote(q.name()));
+            .map_or(("the file".to_string(), false), |q| {
+                (
+                    text::quote(q.name()),
+                    q.signature == crate::quarantine::BY_HAND,
+                )
+            });
         self.act_then(
             Action::Restore { id },
             Some(Box::new(move |app: &App, r| {
@@ -2639,11 +2678,12 @@ impl App {
                                 format!(" in {}", text::home_short(d))
                             });
                         app.leave_quarantined();
-                        app.tell(
-                            format!("Put {name} back{place}. Foil shows it as a threat again."),
-                            Tone::Warn,
-                            None,
-                        );
+                        // No scan flagged what its owner moved there.
+                        let (after, tone) = match by_hand {
+                            true => ("", Tone::Plain),
+                            false => (" Foil shows it as a threat again.", Tone::Warn),
+                        };
+                        app.tell(format!("Put {name} back{place}.{after}"), tone, None);
                     }
                     Err(e) => app.tell(e, Tone::Warn, None),
                 }
@@ -2737,8 +2777,13 @@ impl App {
             t.at = i;
             (d, t.items[i].target())
         };
-        if let Decision::Expected(keys) = &undone.0 {
-            self.set_expected(keys, false);
+        match &undone.0 {
+            Decision::Expected(keys) => self.set_expected(keys, false),
+            Decision::NoThreat(path) => self.act(Action::SetNoThreat {
+                path: path.clone(),
+                on: false,
+            }),
+            Decision::Skipped | Decision::Quarantined(_) => {}
         }
         self.select(Some(undone.1));
         self.render();
@@ -3188,6 +3233,7 @@ impl App {
                 let name = t.items.get(*i)?.name();
                 Some(match d {
                     attention::Decision::Skipped => format!("{name} skipped"),
+                    attention::Decision::NoThreat(_) => format!("{name} marked as no threat"),
                     _ => format!("{name} marked as expected"),
                 })
             }),
@@ -3241,6 +3287,7 @@ impl App {
         if let Some(q) = self.search.borrow().as_ref() {
             s.search = Some((q.clone(), inspector::search_page(&m, q).rows));
         }
+        s.hung = anchor.as_ref().is_some_and(|t| self.hung(t));
         self.anchor.replace(anchor);
         s
     }
@@ -3353,6 +3400,7 @@ impl App {
             if w.deck.band.margin_bottom() != foot {
                 w.deck.band.set_margin_bottom(foot);
             }
+            w.deck.fit_band(Some(oh as i32 - foot));
             if w.deck.band.get_visible() {
                 let bh = w
                     .deck
@@ -3360,11 +3408,10 @@ impl App {
                     .measure(gtk::Orientation::Vertical, over.width())
                     .1
                     - foot;
-                let above = oh - f64::from(foot) - f64::from(bh.max(0));
-                if above > 260.0 {
-                    room.3 = above;
-                }
+                room.3 = oh - f64::from(foot) - f64::from(bh.max(0));
             }
+        } else {
+            w.deck.fit_band(None);
         }
         // A thing on the stage keeps its card on the stage, and so does a
         // card about nothing drawn (Foil itself): the line under it stays
@@ -3394,6 +3441,12 @@ impl App {
             let (x, y) = to_over(c, b.0, b.1)?;
             Some((x, y, b.2 - b.0, b.3 - b.1))
         });
+        // Foil's own pages hang from its icon.
+        let under = (anchor.as_ref().is_some_and(|t| self.hung(t)))
+            .then(|| w.top.first_child()?.compute_bounds(over))
+            .flatten()
+            .map(|b| f64::from(b.x()));
+        let thing = thing.filter(|_| under.is_none());
         w.deck.place(
             anchor.as_ref(),
             &card::Ground {
@@ -3403,6 +3456,7 @@ impl App {
                 captions: on_over(w.canvases[0].captions()),
                 room,
                 stage,
+                under,
             },
         );
         let numbers = {
@@ -4889,7 +4943,7 @@ const KEYS: &[Binding] = {
             cmd: KeyCmd::Expected,
             keys: &[(K::e, false), (K::E, false)],
             shown: "e",
-            what: "mark a port as expected, or flag it again",
+            what: "mark a port as expected or a flagged file as no threat, or flag it again",
         },
         Binding {
             cmd: KeyCmd::Skip,
@@ -5894,6 +5948,51 @@ mod tests {
                 app.select(None);
                 pump(300);
                 check("at rest again");
+            }
+            // However long an answer is, the card with what can be done about
+            // a threat stands whole above it: in a large window and in the
+            // smallest that has a card.
+            app.model.replace(demo::model("threat"));
+            for (ww, hh) in [(1800, 950), (1000, 850)] {
+                window.set_size_request(ww, hh);
+                window.set_default_size(ww, hh);
+                for _ in 0..40 {
+                    pump(250);
+                    if window.width() == ww && window.height() == hh {
+                        break;
+                    }
+                }
+                app.model.borrow_mut().answers.clear();
+                app.model.borrow_mut().agent = AgentState::Idle;
+                app.select(None);
+                let t = (attention::items(&app.model.borrow()).iter())
+                    .find(|i| matches!(i, attention::Item::Threat { .. }))
+                    .map(|i| i.target());
+                app.select(t);
+                pump(300);
+                app.explain();
+                for _ in 0..80 {
+                    pump(250);
+                    if matches!(app.model.borrow().agent, AgentState::Answered { .. }) {
+                        break;
+                    }
+                }
+                pump(400);
+                let w = app.w.borrow();
+                let Some(w) = w.as_ref() else { return };
+                let card = w.deck.card.compute_bounds(&w.over);
+                let band = w.deck.band.compute_bounds(&w.over);
+                n.set(n.get() + 1);
+                let whole = w.deck.card.is_visible()
+                    && w.deck.band.is_visible()
+                    && (card.as_ref().zip(band.as_ref())).is_some_and(|(c, b)| {
+                        c.y() >= 0.0 && c.y() + c.height() <= b.y() && b.height() >= 100.0
+                    });
+                if app.stacked() || !whole {
+                    f.borrow_mut().push(format!(
+                        "{ww}x{hh}: the answer covers the card: {card:?} {band:?}"
+                    ));
+                }
             }
             window.close();
             gapp.quit();

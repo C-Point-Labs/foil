@@ -331,6 +331,9 @@ pub struct Model {
     pub protection: Protection,
     /// Files in Foil's quarantine, newest first.
     pub quarantine: Vec<Quarantined>,
+    /// Files the scanner flags that the user marked as no threat, newest
+    /// first.
+    pub no_threat: Vec<NoThreat>,
     /// What Foil is setting up in the background (the city database, the
     /// virus scanner), and how far it got.
     pub setup: crate::setup::Setup,
@@ -406,6 +409,16 @@ impl Model {
             (true, None) => State::Stopped,
         }
     }
+}
+
+/// A flagged file the user marked as no threat (`no_threat`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoThreat {
+    pub path: String,
+    /// What the scanner flags it as.
+    pub signature: String,
+    /// When it was marked, in seconds since 1970.
+    pub since: u64,
 }
 
 /// A file Foil moved into its quarantine.
@@ -523,6 +536,12 @@ pub enum Action {
     },
     Quarantine {
         path: String,
+    },
+    /// Mark a finding of the last scan as no threat, or (false) flag it
+    /// again.
+    SetNoThreat {
+        path: String,
+        on: bool,
     },
     /// Stop everything that still runs from a file in the quarantine, by
     /// its id, and check that it is gone (`protect::stop_held`).
@@ -988,6 +1007,7 @@ pub fn demo() -> Model {
         protection: Protection::sample(),
         programs: Vec::new(),
         quarantine: Vec::new(),
+        no_threat: Vec::new(),
         setup: Default::default(),
         watch: Some(crate::watch::Info {
             since: DEMO_NOW - 9 * 3600,

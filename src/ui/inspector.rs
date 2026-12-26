@@ -45,6 +45,8 @@ pub enum Cmd {
     Do(Action),
     /// Mark every key of one program as expected, or flag them again.
     Expect(Vec<String>, bool),
+    /// Mark this flagged file as no threat (true), or flag it again.
+    NoThreat(String, bool),
     /// In a review: leave this one and go to the next.
     Skip,
     /// In a review: take the last decision back.
@@ -1105,6 +1107,24 @@ pub fn files_page(m: &Model) -> Detail {
         text,
         rows: folder_rows(m),
         linked,
+        fixed_head: "Marked as no threat".into(),
+        fixed: m
+            .no_threat
+            .iter()
+            .map(|n| Fixed {
+                glyph: "·",
+                tone: Tone::Muted,
+                label: file_name(&n.path).to_string(),
+                sub: format!(
+                    "{} · you marked it as no threat {}",
+                    n.signature,
+                    ago(m.now.saturating_sub(n.since))
+                ),
+                button: ("Flag again".into(), Cmd::NoThreat(n.path.clone(), false)),
+                tip: super::text::home_short(&n.path),
+                copy: Some(n.path.clone()),
+            })
+            .collect(),
         actions,
         ..Default::default()
     }
@@ -2625,6 +2645,21 @@ fn quarantine_row(path: &str, key: &'static str, named: bool) -> Act {
     }
 }
 
+/// The scanner is wrong about this file, or its owner knows what it is.
+/// `named`: the page is about more files than this one.
+fn no_threat_row(path: &str, named: bool) -> Act {
+    Act {
+        label: if named {
+            format!("{} is no threat", file_name(path))
+        } else {
+            "No threat".into()
+        },
+        key: "e",
+        tone: Tone::Plain,
+        cmd: Cmd::NoThreat(path.to_string(), true),
+    }
+}
+
 /// The review page: the current item, or what was done at the end.
 pub fn triage(m: &Model, t: &Triage) -> Detail {
     let n = t.items.len();
@@ -2647,7 +2682,7 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                     "This file in {top} matches a known virus signature ({signature}). Opening it could harm this machine."
                 ),
                 note: Some(
-                    "Quarantine moves it where it cannot be started. Nothing is deleted.".into(),
+                    "Quarantine moves it where it cannot be started. Nothing is deleted. “No threat” leaves it where it is, and Foil stops flagging it until it changes.".into(),
                 ),
                 facts: match &threat {
                     Some(x) => threat_facts(x),
@@ -2655,6 +2690,7 @@ pub fn triage(m: &Model, t: &Triage) -> Detail {
                 },
                 actions: vec![
                     quarantine_row(path, "Enter", false),
+                    no_threat_row(path, false),
                     explain(Subject::Threat { path: path.clone() }),
                     skip(),
                 ],
@@ -3186,6 +3222,7 @@ fn folder_page(m: &Model, path: &str, last_scan: String) -> Option<Detail> {
                 },
                 vec![
                     quarantine_row(&all[0].path, "Enter", many),
+                    no_threat_row(&all[0].path, many),
                     explain(Subject::Threat {
                         path: all[0].path.clone(),
                     }),
@@ -4896,6 +4933,32 @@ mod tests {
         let d = page(&shell, None);
         assert!(d.text.contains("Foil does not stop it"));
         assert_eq!(d.actions.len(), 2, "yes and no");
+    }
+
+    #[test]
+    fn a_flagged_file_can_be_called_no_threat_and_flagged_again() {
+        let mut m = super::super::demo::model("threat");
+        let path = super::super::strata::open_threats(&m)[0].path.clone();
+        let mark = Cmd::NoThreat(path.clone(), true);
+        // From its folder and in a review.
+        let folder = attention::items(&m)[0].target();
+        let d = detail(&m, &folder).unwrap();
+        assert!(d.actions.iter().any(|a| a.cmd == mark && a.key == "e"));
+        let d = triage(&m, &Triage::new(attention::items(&m)));
+        assert!(d.actions.iter().any(|a| a.cmd == mark && a.key == "e"));
+        let on = |on| Action::SetNoThreat {
+            path: path.clone(),
+            on,
+        };
+        super::super::demo::apply(&mut m, &on(true)).unwrap();
+        assert!(super::super::strata::open_threats(&m).is_empty());
+        // The files' page has the way back.
+        let d = files_page(&m);
+        assert_eq!(d.fixed.len(), 1);
+        assert_eq!(d.fixed[0].button.1, Cmd::NoThreat(path.clone(), false));
+        super::super::demo::apply(&mut m, &on(false)).unwrap();
+        assert_eq!(super::super::strata::open_threats(&m)[0].path, path);
+        assert!(files_page(&m).fixed.is_empty());
     }
 
     #[test]

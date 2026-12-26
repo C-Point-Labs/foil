@@ -505,6 +505,7 @@ pub fn empty() -> Model {
         folders_customised: false,
         answers: Vec::new(),
         quarantine: Vec::new(),
+        no_threat: Vec::new(),
         setup: Default::default(),
         watch: None,
         activity: Vec::new(),
@@ -601,6 +602,27 @@ pub fn apply(m: &mut Model, action: &Action) -> Result<Option<String>, String> {
                 },
             );
             answer = Ok(Some(id));
+        }
+        Action::SetNoThreat { path, on: true } => {
+            let Some(t) = take_threat(m, path) else {
+                return Err(format!(
+                    "Could not mark {path} as no threat: it is not a finding of the last scan."
+                ));
+            };
+            m.no_threat.insert(
+                0,
+                model::NoThreat {
+                    path: path.clone(),
+                    signature: t.signature,
+                    since: m.now,
+                },
+            );
+        }
+        Action::SetNoThreat { path, on: false } => {
+            if let Some(i) = m.no_threat.iter().position(|n| n.path == *path) {
+                let n = m.no_threat.remove(i);
+                put_threat(m, n.path, n.signature);
+            }
         }
         Action::StopHeld { id } => {
             let before = m.processes.programs.len();
@@ -769,6 +791,39 @@ fn set_quarantined(m: &mut Model, path: &str, on: bool) -> Option<Threat> {
     found
 }
 
+/// Take a threat out of the folders that show it.
+fn take_threat(m: &mut Model, path: &str) -> Option<Threat> {
+    let mut found = None;
+    for f in &mut m.folders {
+        for v in
+            std::iter::once(&mut f.threats).chain(f.children.iter_mut().map(|c| &mut c.threats))
+        {
+            if let Some(i) = v.iter().position(|t| t.path == path && !t.quarantined) {
+                found = Some(v.remove(i));
+            }
+        }
+    }
+    found
+}
+
+/// Show a threat in the folder it lies in, and in the subfolder.
+fn put_threat(m: &mut Model, path: String, signature: String) {
+    let t = Threat {
+        path,
+        signature,
+        quarantined: false,
+        size: None,
+        sha256: None,
+    };
+    let holds = |dir: &str| t.path.starts_with(&format!("{dir}/"));
+    if let Some(f) = m.folders.iter_mut().find(|f| holds(&f.path)) {
+        if let Some(c) = f.children.iter_mut().find(|c| holds(&c.path)) {
+            c.threats.push(t.clone());
+        }
+        f.threats.push(t);
+    }
+}
+
 /// The demo's setup has finished: what it set up is there.
 fn set_up(m: &mut Model, job: Job) {
     use crate::firewall::software::Job as H;
@@ -909,7 +964,11 @@ fn canned(m: &Model, subject: &Subject) -> String {
              - Do not open it. On this machine it cannot run by itself, but it can if opened with Wine.\n\
              - Move it to quarantine. Nothing is deleted; you can restore it later.\n\
              - If you expected an invoice, ask the sender another way than email.\n\
-             - Check where else it went: `find ~ -name '*.pdf.exe'`",
+             - Check where else it went: `find ~ -name '*.pdf.exe'`\n\
+             - Look at what it is before you decide. A file that calls itself a document and starts with **MZ** is a program for Windows, whatever its name says:\n\
+             ```\nfile ~/Downloads/*.exe\nsha256sum ~/Downloads/*.exe\n```\n\
+             - When to worry: if you opened it with Wine already, change the passwords you typed since then from another computer, and look at what runs now on the page of the programs.\n\
+             - If you know this file and trust where it came from, mark it as no threat. Foil flags it again as soon as it changes.",
             path.rsplit('/').next().unwrap_or(path)
         ),
         Subject::Quarantined { id } => format!(

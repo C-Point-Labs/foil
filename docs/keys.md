@@ -9,7 +9,7 @@ Foil is made to be driven from the keyboard. `?` shows these in the window.
 | Esc | Back, or put the card away; also shows every program again |
 | Space, Ctrl+S | Scan now, or stop the scan |
 | r | Review what needs attention, one by one |
-| e | Mark a port as expected, or flag it again |
+| e | Mark a port as expected or a flagged file as no threat, or flag it again |
 | → | Skip, during a review |
 | u | Undo the last change, or the last decision of a review |
 | a | Ask for a second opinion on what is shown |

@@ -38,6 +38,7 @@ To read a release before you take it, look at its tag on GitHub, or run `bin/ins
 | `~/.config/foil/settings.json` | Your settings. Keys Foil does not know (from a newer version) are kept. |
 | `~/.config/foil/folders.json` | Folders you added to or took off the scan list (only the changes from the defaults). |
 | `~/.config/foil/expected.json` | Ports you marked as expected. |
+| `~/.config/foil/no-threat.json` | Flagged files you marked as no threat: path, signature, SHA-256, size and when. |
 | `~/.config/foil/expected-programs.json` | Programs you marked as expected: their program file, or their name. |
 | `~/.local/state/foil/history.jsonl` | 24 hours of history: connection counts per program, when ports opened, scans, signature updates. **Settings → Keep history** turns recording off. |
 | `~/.local/state/foil/last-scan.json` | The last scan's result: its folders, and per finding the file path, signature, SHA-256 and size. |

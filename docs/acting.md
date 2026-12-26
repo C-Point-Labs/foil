@@ -6,7 +6,7 @@ Foil reads Omarchy's firewall (ufw) without any privilege, so a port that the fi
 - An open port: **Close this port** (other computers can no longer connect; the program keeps working here). A port that may belong to a Docker container is never called closed: Docker lets other computers reach it past the firewall's rules.
 - A program behind a port or a place: **Stop** it (your own programs only; Foil cannot undo it).
 - A running program, from its own page: **Pause** and **Resume** it, **Stop** it, **Quarantine its program file** (a file of your own), or **Uninstall its package**: the package it came from (in a terminal, with the package manager's own command). See [Running programs](programs.md).
-- A file the scanner flagged: **Move to quarantine**, and from there **Put it back** or **Delete for good**. See [Scanning and quarantine](scanning.md).
+- A file the scanner flagged: **Move to quarantine**, and from there **Put it back** or **Delete for good**; or **No threat**, when you know the file. See [Scanning and quarantine](scanning.md).
 - The firewall being off: **Turn on**. Foil never turns it off.
 
 Every action first shows what will happen in plain words, with the exact firewall rule or command, and says whether it can be undone. Firewall changes then ask for your password. A block lasts until the computer restarts unless you choose to keep it. Everything Foil changed is listed under **Changes Foil made**, each with **Remove**: lay the network sheet flat (a click on **Network**, or `1`) and press `i`. The list is read from the firewall itself. An agent's second opinion can recommend an action but never carries one out.
@@ -21,6 +21,7 @@ Every action first shows what will happen in plain words, with the exact firewal
 | Quarantine a program file | a program file of your own, outside the system's folders | **Put it back** (a program stopped with it stays stopped) | no |
 | Uninstall | a program from a package | install it again | in the terminal |
 | Move to quarantine | a file the scanner flagged | **Put it back** | no |
+| No threat | a file the scanner flagged; nothing happens to the file | **Flag again** | no |
 | Delete for good | a file in quarantine | no | no |
 
 ---

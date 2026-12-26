@@ -69,7 +69,7 @@ Above them, one sentence says whether this computer is all right. Below, the las
 | A **place or address** | Block it in the firewall, and remove the block again |
 | An **open port** | Close it to other computers, or mark it as expected |
 | A **running program** | Pause it, stop it, scan its file, quarantine its file, uninstall its package |
-| A **file** | Quarantine it, put it back, or delete it for good |
+| A **file** | Quarantine it, put it back, delete it for good, or say it is no threat |
 | **Anything** | Ask an AI agent for a second opinion. Foil sends the details of what you ask about, never file contents; an agent that opens in a terminal can read your files itself |
 
 Foil asks before every change, says what will happen in plain words, and shows the exact command. Most changes can be undone with `u`. Everything works from the keyboard: `?` shows [the keys](docs/keys.md).

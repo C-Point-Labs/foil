@@ -2,6 +2,15 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.6.3
+
+- **No threat** on a flagged file: Foil leaves it where it is and stops flagging it, also in later scans. It counts for that one file as it is now: when it changes, or turns up at another place, Foil flags it again. **Undo** takes it back at once, and **Flag again** under **All facts** of the files laid flat does so later.
+- A program file you moved to quarantine yourself and put back is no threat any more. Foil showed it as one, flagged as "moved by you", and no scan ever took that away. Where it did, it is gone after this update.
+- A long second opinion no longer covers the card with what you can do. It stands under the card, and scrolls when it does not fit.
+- A second opinion's verdict no longer goes on with a stray comma.
+- A card stays where it is when it unfolds. It looked for a new place every time it became larger, and could jump across the window. Where it has no room to grow it moves aside, no further than it has to.
+- The card behind Foil's icon opens right under that icon, in every window. It shows what Foil did and what it checks at once, with nothing to unfold.
+
 ## 0.6.2 (2026-12-26)
 
 - You can ask for a second opinion on the files a scan left out, on the page of the last scan. The agent gets the path, size, date, owner, permissions and package of each and why it was left out, never what is in it. It can say what a file probably is, not that it holds no virus.

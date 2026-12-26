@@ -52,6 +52,7 @@ Overrides for testing:
 | `src/live.rs` | Builds the model from the machine; carries out actions |
 | `src/scan.rs` | ClamAV detection, parallel scanning, progress, last result |
 | `src/scan_cache.rs` | Files found clean, so unchanged ones are skipped |
+| `src/no_threat.rs` | Flagged files the user marked as no threat |
 | `src/quarantine.rs` | The quarantine folder and its index: move, put back, delete |
 | `src/folders.rs` | The scan list and file counts per folder |
 | `src/net.rs` | `/proc/net` parsing and socket → process mapping |

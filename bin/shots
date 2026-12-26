@@ -30,6 +30,9 @@
 # page), scanned / scanned-card (what the window says the moment a scan is
 # over: on its line, and in an open card; not in the default set),
 # unreadable (a folder page naming a file that could not be read),
+# threat-opinion (a long answer about a threat, with its card) and no-threat
+# (that threat marked as no threat, in the files' facts; neither is in the
+# default set),
 # search (the search field on the line, with results), about (the About dialog),
 # activity (the page that lists what Foil did), coverage (the page that says
 # what Foil checks and what it does not), process / process-list /
@@ -149,6 +152,10 @@ steps_for() {
     sign-in) echo "$settle;r;wait:600;a;wait:2500;window:$png;quit" ;;
     selected) echo "$settle;tab;enter;wait:900;window:$png;quit" ;;
     review) echo "$settle;r;wait:900;window:$png;quit" ;;
+    # A long answer about a threat: the card and what it offers stay in view.
+    threat-opinion) echo "$settle;r;wait:600;a;wait:9000;window:$png;quit" ;;
+    # That threat marked as no threat, and the list of such files.
+    no-threat) echo "$settle;r;wait:600;e;wait:600;esc;wait:300;files;wait:500;i;wait:900;window:$png;quit" ;;
     opinion|claude) echo "$settle;r;wait:600;a;wait:4000;window:$png;quit" ;;
     agents) echo "$settle;prefs;prefs-agents;wait:600;window:$png;quit" ;;
     background) echo "$settle;prefs;prefs-background;wait:600;window:$png;quit" ;;
@@ -248,6 +255,7 @@ for w in $widths; do
       rm -rf "$tmp/cfg" "$tmp/state"; mkdir -p "$tmp/cfg" "$tmp/state"
       demo=1
       [[ $state == threat || $state == scan || $state == first || $state == warnings ]] && demo=$state
+      [[ $state == threat-opinion || $state == no-threat ]] && demo=threat
       [[ $state == scanned* ]] && demo=warnings
       [[ $state == unreadable ]] && demo=warnings
       [[ $state == scan-folder ]] && demo=scan

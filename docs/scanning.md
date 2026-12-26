@@ -13,6 +13,14 @@ A scan lists the folders first, then hands the files to ClamAV's fast scanner (i
 - Folder listings never follow symbolic links inside a folder (a folder you list that is itself a link is scanned), never enter Foil's own quarantine, and stop at 250,000 files.
 - Without the fast scanner Foil scans with the stand-alone scanner, which loads every signature first and is slower; the scan line says so.
 
+## No threat
+
+A scanner can be wrong, and a file can be one you know. **No threat** on a flagged file (key **e**) leaves it where it is: the verdict no longer counts it, scans no longer report it as a threat, and **Quarantine threats on arrival** leaves it alone. A scan that comes across it says that it did.
+
+It counts for that one file with the contents it has now, by its SHA-256. When the file changes, or the same thing turns up at another place, Foil flags it again. Right after marking a file the notice offers **Undo**; later, lay the files flat (key **3**), open **All facts** and choose **Flag again**.
+
+Do this only when you know where the file came from: Foil does not check whether you are right.
+
 ## Quarantine
 
 **Quarantine** moves a flagged file to `~/.local/share/foil/quarantine`, read-only and not executable, where it cannot be started. A program that already runs from it is stopped too, unless you choose **Let it run on** (see [Running programs](programs.md)). When a notification or **Quarantine threats on arrival** moved the file, nothing is stopped by itself: Foil then tells you that it still runs. The overview lists what is there under **Quarantine (n)**; each file's page has its name, old folder, when it moved, signature, size and SHA-256, all copyable, and:

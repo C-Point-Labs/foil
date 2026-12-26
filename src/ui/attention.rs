@@ -522,6 +522,8 @@ pub enum Decision {
     Expected(Vec<String>),
     Skipped,
     Quarantined(String),
+    /// Its path: marked as no threat.
+    NoThreat(String),
 }
 
 /// A walk through the attention items, one at a time.
@@ -565,7 +567,10 @@ impl Triage {
     pub fn can_undo(&self) -> bool {
         matches!(
             self.log.last(),
-            Some((_, Decision::Expected(_) | Decision::Skipped))
+            Some((
+                _,
+                Decision::Expected(_) | Decision::NoThreat(_) | Decision::Skipped
+            ))
         )
     }
 
@@ -575,9 +580,13 @@ impl Triage {
         let mut parts = Vec::new();
         let q = count(|d| matches!(d, Decision::Quarantined(_)));
         let e = count(|d| matches!(d, Decision::Expected(_)));
+        let n = count(|d| matches!(d, Decision::NoThreat(_)));
         let s = count(|d| matches!(d, Decision::Skipped));
         if q > 0 {
             parts.push(format!("{q} moved to quarantine"));
+        }
+        if n > 0 {
+            parts.push(format!("{n} marked as no threat"));
         }
         if e > 0 {
             parts.push(format!("{e} marked as expected"));

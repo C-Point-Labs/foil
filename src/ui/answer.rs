@@ -86,6 +86,7 @@ fn verdict(line: &str) -> Option<(Level, String)> {
             let rest = rest
                 .trim_start_matches(|c: char| {
                     c == '.'
+                        || c == ','
                         || c == ':'
                         || c == '*'
                         || c == '!'
@@ -409,6 +410,10 @@ mod tests {
         assert_eq!(
             parse("**Verdict:** Worth a look — sshd")[0],
             Block::Verdict(Level::Look, "sshd".into())
+        );
+        assert_eq!(
+            parse("**Safe**, most likely: no detection here.")[0],
+            Block::Verdict(Level::Safe, "most likely: no detection here.".into())
         );
         // Growing: nothing until the verdict word is whole, then it stays.
         let full = "Verdict: Worth a look. sshd is open to the network.";

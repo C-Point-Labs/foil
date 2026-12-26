@@ -376,6 +376,15 @@ pub enum What {
     Restored {
         path: String,
     },
+    /// You marked a flagged file as no threat.
+    NoThreat {
+        path: String,
+        signature: String,
+    },
+    /// You had Foil flag such a file again.
+    FlaggedAgain {
+        path: String,
+    },
     /// A quarantined file was deleted for good.
     Deleted {
         name: String,
@@ -451,6 +460,10 @@ impl Entry {
                     .parent()
                     .map_or_else(|| "its folder".into(), |d| tilde(d, home))
             ),
+            What::NoThreat { path, signature } => {
+                format!("You marked {} ({signature}) as no threat.", name(path))
+            }
+            What::FlaggedAgain { path } => format!("You had Foil flag {} again.", name(path)),
             What::Deleted { name } => format!("You deleted {name} from quarantine for good."),
             What::Stopped { program, services } if services.is_empty() => {
                 format!("You stopped {program}.")
@@ -824,6 +837,13 @@ mod tests {
                 path: "/home/me/Downloads/eicar.com".into()
             }),
             "You put eicar.com back in ~/Downloads."
+        );
+        assert_eq!(
+            e(What::NoThreat {
+                path: "/home/me/Downloads/eicar.com".into(),
+                signature: "Eicar".into()
+            }),
+            "You marked eicar.com (Eicar) as no threat."
         );
         assert_eq!(
             e(What::Stopped {

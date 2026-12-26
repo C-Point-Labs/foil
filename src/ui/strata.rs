@@ -2819,6 +2819,7 @@ mod tests {
                         captions: out.captions.clone(),
                         room: (0.0, 0.0, w, h),
                         stage: out.body,
+                        under: None,
                     };
                     let at = ground.spot(size);
                     if !ground.leaves_whole(size, at) {

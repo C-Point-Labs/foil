@@ -102,10 +102,18 @@ pub struct Warnings {
     /// Sockets, pipes and device files, which hold nothing to scan.
     #[serde(default)]
     pub special: u64,
+    /// Files the scanner flagged that the user marked as no threat
+    /// (`no_threat`): not among the findings.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_threat: u64,
     /// How long the large files took, in milliseconds. For the background
     /// watch, not part of a saved result.
     #[serde(skip)]
     pub large_ms: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Warnings {
@@ -135,6 +143,16 @@ impl Warnings {
                 ..Default::default()
             };
             out.push(of(w, format!("{} unchanged", thousands(self.unchanged))));
+        }
+        if self.no_threat > 0 {
+            let w = Warnings {
+                no_threat: self.no_threat,
+                ..Default::default()
+            };
+            out.push(of(
+                w,
+                format!("{} marked no threat", thousands(self.no_threat)),
+            ));
         }
         if self.too_large > 0 {
             let w = Warnings {
@@ -170,6 +188,16 @@ impl Warnings {
         let mut out = Vec::new();
         if self.unchanged > 0 {
             out.push(unchanged_sentence(self.unchanged));
+        }
+        match self.no_threat {
+            0 => {}
+            1 => {
+                out.push("1 file matches a virus signature, but you marked it as no threat.".into())
+            }
+            n => out.push(format!(
+                "{} files match virus signatures, but you marked them as no threat.",
+                thousands(n)
+            )),
         }
         if self.too_large > 0 {
             out.push(format!(
@@ -1636,6 +1664,7 @@ fn run_in(
     progress(meter.snapshot(started.elapsed().as_secs_f64()));
 
     let mut tally = Tally::default();
+    let marked = crate::no_threat::load();
     let mut codes: Vec<Option<i32>> = Vec::new();
     // Set while the large files are scanned, after all the others.
     let mut unpack: Option<Unpack> = None;
@@ -1745,6 +1774,13 @@ fn run_in(
                         clean.push((shown.to_vec(), *stamp));
                     }
                 }
+                // Not counted as a threat while the scan runs either.
+                let found = how == Done::Found;
+                let place = Path::new(std::ffi::OsStr::from_bytes(shown));
+                let how = match found && crate::no_threat::covers(&marked, place) {
+                    true => Done::Clean,
+                    false => how,
+                };
                 meter.done(shown, size, how);
             }
             if due() {
@@ -1956,6 +1992,16 @@ fn run_in(
         let p = f.fs_path();
         !quarantine.holds(&p) && !quarantine.holds(&real_path(&places, &p))
     });
+    let flagged = findings.len();
+    // As the list is now: one may have been marked while the scan ran.
+    let marked = crate::no_threat::load();
+    findings.retain(|f| !crate::no_threat::covers(&marked, &f.fs_path()));
+    warnings.no_threat = (flagged - findings.len()) as u64;
+    // The scanner says there is a threat: it is one the user knows about.
+    let code = match code {
+        Some(1) if warnings.no_threat > 0 && findings.is_empty() => Some(0),
+        c => c,
+    };
     for f in &mut findings {
         let p = f.fs_path();
         if let Ok(meta) = std::fs::metadata(&p) {
@@ -2357,7 +2403,65 @@ pub fn load_report() -> Option<ScanReport> {
 }
 
 pub fn load_report_at(path: &Path) -> Option<ScanReport> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    without_by_hand(serde_json::from_slice(&std::fs::read(path).ok()?).ok()?)
+}
+
+/// The report without files their owner moved to quarantine and put back: no
+/// scan flagged those. Foil 0.6.2 and older saved them as threats, and as
+/// most lie outside the folder list, no later scan ever took them out.
+fn without_by_hand(r: ScanReport) -> Option<ScanReport> {
+    without(r, |f| f.signature == crate::quarantine::BY_HAND)
+}
+
+/// The report without the findings `gone` names. `None` when nothing else
+/// was in it.
+fn without(mut r: ScanReport, gone: impl Fn(&Finding) -> bool) -> Option<ScanReport> {
+    let before = r.findings.len();
+    r.findings.retain(|f| !gone(f));
+    if r.findings.len() == before {
+        return Some(r);
+    }
+    if r.findings.is_empty() {
+        if !r.of_the_list() {
+            return None;
+        }
+        r.outcome = match r.outcome {
+            Outcome::Infected if r.warnings.left_out() > 0 => Outcome::Incomplete,
+            Outcome::Infected => Outcome::Clean,
+            other => other,
+        };
+    }
+    // Folders outside the list are kept only for a finding in them.
+    let findings = &r.findings;
+    r.extra
+        .retain(|c| findings.iter().any(|f| f.fs_path().starts_with(&c.path)));
+    Some(r)
+}
+
+/// Save `report` without the findings `gone` names. Under the report's lock,
+/// which the caller holds.
+pub fn save_without(
+    path: &Path,
+    report: ScanReport,
+    gone: impl Fn(&Finding) -> bool,
+) -> std::io::Result<()> {
+    match without(report, gone) {
+        Some(r) => crate::expected::write_private(path, &serde_json::to_vec_pretty(&r)?),
+        None => std::fs::remove_file(path),
+    }
+}
+
+/// Save `report` (or a new one) with `finding` in it as a threat. Under the
+/// report's lock, which the caller holds.
+pub fn save_with(path: &Path, report: Option<ScanReport>, finding: Finding) -> std::io::Result<()> {
+    let mut r = report.unwrap_or_else(|| ScanReport::of_no_scan(""));
+    let place = finding.fs_path();
+    r.findings.retain(|f| f.fs_path() != place);
+    r.findings.push(finding);
+    if r.outcome != Outcome::Failed {
+        r.outcome = Outcome::Infected;
+    }
+    crate::expected::write_private(path, &serde_json::to_vec_pretty(&r)?)
 }
 
 /// Quarantine a file from the last scan's findings and mark it in the saved
@@ -2420,8 +2524,9 @@ pub fn quarantine_own_in(q: &Quarantine, path: &Path) -> std::io::Result<crate::
 }
 
 /// Put a quarantined file back where it was, and show it in the saved
-/// report as a threat again when the last scan found it. Returns where it
-/// went. Refuses, in a sentence, when it cannot go back.
+/// report as a threat again when a scan flagged it; one its owner moved by
+/// hand is no threat, there or back. Returns where it went. Refuses, in a
+/// sentence, when it cannot go back.
 pub fn restore_quarantined(id: &str) -> std::io::Result<PathBuf> {
     restore_quarantined_in(&report_path(), &Quarantine::default(), id)
 }
@@ -2439,7 +2544,8 @@ pub fn restore_quarantined_in(
             .list()
             .into_iter()
             .find(|e| e.id == id)
-            .map(|e| e.signature);
+            .map(|e| e.signature)
+            .filter(|s| s != crate::quarantine::BY_HAND);
         let back = q.restore(id)?;
         let mut report = load_report_at(report_path);
         let known = report
@@ -2523,6 +2629,63 @@ mod tests {
         assert!(q.list().is_empty());
         // Gone from the quarantine: nothing to put back.
         assert!(restore_quarantined_in(&p, &q, &e.id).is_err());
+    }
+
+    #[test]
+    fn a_file_moved_by_hand_and_put_back_is_no_threat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("last-scan.json");
+        let q = Quarantine::at(tmp.path().join("q"));
+        let tool = tmp.path().join("tool");
+        std::fs::write(&tool, "x").unwrap();
+        // With a result, and without one: nothing is made of it.
+        for saved in [Some(report(now(), vec![])), None] {
+            let _ = std::fs::remove_file(&p);
+            if let Some(r) = &saved {
+                save_report_in(&p, &q, r, Scope::List, false).unwrap();
+            }
+            let e = quarantine_own_in(&q, &tool).unwrap();
+            assert_eq!(restore_quarantined_in(&p, &q, &e.id).unwrap(), tool);
+            assert_eq!(load_report_at(&p), saved);
+        }
+    }
+
+    #[test]
+    fn a_threat_an_older_foil_made_of_a_file_put_back_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("last-scan.json");
+        let q = Quarantine::at(tmp.path().join("q"));
+        let by_hand = Finding::new(b"/home/me/tool", crate::quarantine::BY_HAND);
+        let real = Finding::new(b"/home/me/bad.exe", "Eicar");
+        let write = |r: &ScanReport| std::fs::write(&p, serde_json::to_vec(r).unwrap()).unwrap();
+        let mut old = report(now(), vec![by_hand.clone()]);
+        old.outcome = Outcome::Infected;
+        write(&old);
+        let r = load_report_at(&p).unwrap();
+        assert!(r.findings.is_empty());
+        assert_eq!(r.outcome, Outcome::Clean);
+        // Files the scan left out are still said.
+        old.warnings.too_large = 1;
+        write(&old);
+        assert_eq!(load_report_at(&p).unwrap().outcome, Outcome::Incomplete);
+        // A real threat beside it stays one.
+        old.findings.push(real.clone());
+        write(&old);
+        let r = load_report_at(&p).unwrap();
+        assert_eq!(r.findings, vec![real]);
+        assert_eq!(r.outcome, Outcome::Infected);
+        // The only thing in a result without a scan of the list.
+        old.findings = vec![by_hand];
+        old.time = 0;
+        write(&old);
+        assert_eq!(load_report_at(&p), None);
+        // The next scan writes it without.
+        save_report_in(&p, &q, &report(now(), vec![]), Scope::List, false).unwrap();
+        assert!(
+            !std::fs::read_to_string(&p)
+                .unwrap()
+                .contains("moved by you")
+        );
     }
 
     #[test]

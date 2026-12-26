@@ -27,12 +27,26 @@ pub const CARD_W: i32 = 336;
 /// The widest the card's words make it: a long name is cut short in the
 /// middle and a long row at its end, the card stays a card.
 const CARD_MAX: i32 = 348;
+/// The words of a card that hangs under Foil's icon, which is `CARD_W` wide
+/// whatever it says: its edge and padding take the rest.
+const HUNG_MAX: i32 = CARD_W - 30;
 /// How many things to do a card shows; the rest is behind "more".
 const VERBS: usize = 3;
 /// How many rows of an unfolded group show before "show all".
 const GROUP_ROWS: usize = 6;
+/// How many characters of a row's name a card has room for at its own
+/// width: unfolding a group does not make it wider.
+const ROW_CHARS: i32 = 28;
+/// How far a card moves aside, in pixels, before it may as well look for a
+/// new place.
+const FAR: f64 = 200.0;
 /// A column of facts in the band.
 const COLUMN_W: i32 = 320;
+/// What stays free above and under a card between the top and the band.
+const CARD_AIR: i32 = 8;
+/// The least of a band that is shown, however tall the card is: its first
+/// lines and what can be done with it.
+const BAND_LEAST: i32 = 132;
 /// How many characters wide a column of sentences in the band is.
 const COLUMN_CHARS: i32 = 36;
 
@@ -150,6 +164,8 @@ pub struct Scene {
     /// The page is drawn on the stage itself (a sheet laid flat): it needs
     /// no card, only its verbs on the line.
     pub on_stage: bool,
+    /// One of Foil's own pages: its card hangs under Foil's icon.
+    pub hung: bool,
 }
 
 impl Scene {
@@ -191,6 +207,9 @@ pub struct Deck {
     pub marks: gtk::DrawingArea,
     /// Over the line, when there is more to say.
     pub band: gtk::Box,
+    /// What the band holds. It scrolls when that is more than fits under
+    /// the card (`fit_band`): the card has what can be done.
+    band_room: gtk::ScrolledWindow,
     /// Under the stage: one line high in a wide window. Where the page
     /// scrolls, what it says and what there is to do each get a line of
     /// their own, so neither is cut short for the other.
@@ -223,9 +242,9 @@ pub struct Deck {
     dirty: Cell<bool>,
     answer: RefCell<Option<Answer>>,
     pub state: Rc<Marks>,
-    /// What the card was last placed for, and its size then: it stays
-    /// where it is while that holds.
-    placed: RefCell<Option<(Target, i32, i32)>>,
+    /// What the card was last placed for, and how wide the room was then:
+    /// it stays where it is while that holds.
+    placed: RefCell<Option<(Target, f64)>>,
 }
 
 fn chip(text: &str, tone: Tone) -> gtk::Label {
@@ -507,10 +526,18 @@ impl Deck {
         band.add_css_class("foil-band");
         band.set_valign(gtk::Align::Start);
         band.set_visible(false);
+        let parts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let band_room = gtk::ScrolledWindow::new();
+        band_room.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        band_room.set_propagate_natural_height(true);
+        // A bar that stays in view: that there is more must be seen.
+        band_room.set_overlay_scrolling(false);
+        band_room.set_child(Some(&parts));
+        band.append(&band_room);
         let part = || {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.set_visible(false);
-            band.append(&b);
+            parts.append(&b);
             b
         };
         let (band_card, band_ask, band_answer, band_more) = (part(), part(), part(), part());
@@ -606,6 +633,7 @@ impl Deck {
             card,
             marks,
             band,
+            band_room,
             line,
             foot,
             seen_wide: Cell::new(0),
@@ -654,6 +682,7 @@ impl Deck {
             let s = self.scene.borrow();
             s.page
                 .as_ref()
+                .filter(|d| d.kind != inspector::FOIL_KIND)
                 .and_then(|d| groups(d).first().map(|g| g.0.clone()))
         };
         match head {
@@ -719,6 +748,17 @@ impl Deck {
         // side by side there depends on how wide it is.
         let wide = self.line.width();
         let resized = s.stacked && (wide - self.seen_wide.replace(wide)).abs() > 16;
+        // Another thing or another question reads from its top.
+        let about = |s: &Scene| {
+            (
+                s.page.as_ref().map(|d| (d.kind.clone(), d.title.clone())),
+                s.asked.as_ref().map(|d| d.title.clone()),
+                s.opinion.is_some(),
+            )
+        };
+        if about(&old) != about(&s) {
+            self.band_room.vadjustment().set_value(0.0);
+        }
         let dirty =
             self.dirty.replace(false) || old.stacked != s.stacked || old.tiny != s.tiny || resized;
         let across = |on: bool| match on {
@@ -751,6 +791,7 @@ impl Deck {
             && old.art == s.art
             && old.stacked == s.stacked
             && old.on_stage == s.on_stage
+            && old.hung == s.hung
             && old.asked.is_some() == s.asked.is_some();
         if !card_same {
             clear(&self.card);
@@ -763,8 +804,12 @@ impl Deck {
                         self.band_card.append(&content);
                     } else {
                         let hold = adw::Clamp::new();
-                        hold.set_maximum_size(CARD_MAX);
-                        hold.set_tightening_threshold(CARD_MAX);
+                        let most = match s.hung {
+                            true => HUNG_MAX,
+                            false => CARD_MAX,
+                        };
+                        hold.set_maximum_size(most);
+                        hold.set_tightening_threshold(most);
                         hold.set_child(Some(&content));
                         self.card.append(&hold);
                         for (c, on) in
@@ -1114,7 +1159,9 @@ impl Deck {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list.add_css_class("foil-inside");
         for (i, (head, rows, none)) in all.iter().enumerate() {
-            let unfolded = open.contains(head);
+            // Foil's own card is about nothing but these: always in view.
+            let always = i == 0 && d.kind == inspector::FOIL_KIND;
+            let unfolded = always || open.contains(head);
             let all_rows = open.contains(&format!("{head}\u{1}all"));
             let words = match rows.len() {
                 0 if !none.is_empty() => (*none).to_string(),
@@ -1126,6 +1173,12 @@ impl Deck {
                 l.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 l.set_tooltip_text(Some(&words));
                 list.append(&l);
+                continue;
+            }
+            if always {
+                for r in *rows {
+                    list.append(&self.row(app, r));
+                }
                 continue;
             }
             let b = gtk::Button::new();
@@ -1227,9 +1280,12 @@ impl Deck {
         }
         let name = label(&r.label, &[r.tone.class()]);
         name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        name.set_max_width_chars(ROW_CHARS);
         h.append(&name);
         let sub = label(&r.sub, &["foil-muted", "foil-small"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // It takes what the name leaves: a row never makes the card wider.
+        sub.set_max_width_chars(1);
         sub.set_hexpand(true);
         sub.set_xalign(1.0);
         h.append(&sub);
@@ -1841,9 +1897,43 @@ impl Deck {
         self.tail.set_visible(self.tail.first_child().is_some());
     }
 
+    /// The card's own size, wherever it stands: a widget's measure counts
+    /// its margins, and those are its place.
+    fn card_size(&self) -> (i32, i32) {
+        let (mx, my) = (self.card.margin_start(), self.card.margin_top());
+        let w = (self.card.measure(gtk::Orientation::Horizontal, -1).1 - mx).max(CARD_W);
+        let h = self.card.measure(gtk::Orientation::Vertical, w + mx).1 - my;
+        (w, h)
+    }
+
+    /// Keep the band low enough that the card stands whole above it, in
+    /// `ground` pixels of height for the two. A long answer scrolls; it
+    /// never covers what can be done with the thing. `None`: the band is
+    /// part of the page, which scrolls itself.
+    pub fn fit_band(&self, ground: Option<i32>) {
+        let (policy, most) = match ground {
+            None => (gtk::PolicyType::Never, -1),
+            Some(h) => {
+                let card = if self.card.get_visible() {
+                    self.card_size().1 + 2 * CARD_AIR
+                } else {
+                    0
+                };
+                (gtk::PolicyType::Automatic, (h - card).max(BAND_LEAST))
+            }
+        };
+        if self.band_room.vscrollbar_policy() != policy {
+            self.band_room.set_policy(gtk::PolicyType::Never, policy);
+        }
+        if self.band_room.max_content_height() != most {
+            self.band_room.set_max_content_height(most);
+        }
+    }
+
     /// Put the card where it reads best: beside the thing it is about, on
-    /// the side where it covers the fewest names, inside `room`. It stays
-    /// where it is while it still fits there. All in the overlay's pixels.
+    /// the side where it covers the fewest names, inside `room`. From then
+    /// on it stays there, also when it unfolds or something is said in it,
+    /// and only gives way as far as it has to. All in the overlay's pixels.
     pub fn place(&self, anchor: Option<&Target>, ground: &Ground) {
         if !self.card.get_visible() {
             self.state.card.set(None);
@@ -1852,19 +1942,19 @@ impl Deck {
             self.marks.queue_draw();
             return;
         }
-        // A widget's measure counts its margins, and those are where it
-        // stands now.
         let (mx, my) = (self.card.margin_start(), self.card.margin_top());
-        let w = (self.card.measure(gtk::Orientation::Horizontal, -1).1 - mx).max(CARD_W);
-        let h = self.card.measure(gtk::Orientation::Vertical, w + mx).1 - my;
+        let (w, h) = self.card_size();
         let (wf, hf) = (f64::from(w), f64::from(h));
         let now = (f64::from(mx), f64::from(my));
-        let key = anchor.map(|t| (t.clone(), w, h));
-        let stays = key.is_some()
-            && *self.placed.borrow() == key
-            && ground.fit((wf, hf), now) == now
-            && ground.leaves_whole((wf, hf), now);
-        let at = if stays { now } else { ground.spot((wf, hf)) };
+        let key = anchor.map(|t| (t.clone(), ground.room.2));
+        let same = key.is_some() && *self.placed.borrow() == key;
+        let at = if let Some(x) = ground.under {
+            ground.hang((wf, hf), x)
+        } else if same {
+            ground.keep((wf, hf), now)
+        } else {
+            ground.spot((wf, hf))
+        };
         self.card.set_margin_start(at.0 as i32);
         self.card.set_margin_top(at.1 as i32);
         self.placed.replace(key);
@@ -1937,6 +2027,9 @@ pub struct Ground {
     pub room: Rect,
     /// The stage with its names, when it leaves bare ground beside it.
     pub stage: Option<Rect>,
+    /// The left edge of the button in the top bar that opened the card: it
+    /// hangs from that one, like a menu.
+    pub under: Option<f64>,
 }
 
 impl Ground {
@@ -1955,6 +2048,57 @@ impl Ground {
         let card = (at.0, at.1, w, h);
         self.thing.is_none_or(|b| over(card, &b) == 0.0)
             && !self.captions.iter().any(|c| cuts(card, c))
+    }
+
+    /// Right under the button at `x` in the bar above, like a menu: always
+    /// the same place, whatever the card says and however tall it is.
+    fn hang(&self, size: (f64, f64), x: f64) -> (f64, f64) {
+        self.fit(size, (x - 16.0, self.room.1 + 6.0))
+    }
+
+    /// Where a card that stands at `now` goes when it became this size, or
+    /// its room or its thing changed: nowhere when it still reads there,
+    /// else the shortest way to where it does. When even that is far, it is
+    /// a move anyway, and it looks for its place afresh.
+    pub fn keep(&self, size: (f64, f64), now: (f64, f64)) -> (f64, f64) {
+        let (w, h) = size;
+        let at = self.fit(size, now);
+        if self.leaves_whole(size, at) {
+            return at;
+        }
+        let (mut xs, mut ys) = (vec![at.0], vec![at.1]);
+        for (b, gap) in (self.thing.iter().map(|b| (b, 26.0)))
+            .chain(self.captions.iter().flat_map(|c| [(c, 10.0), (c, -6.0)]))
+        {
+            xs.extend([b.0 - gap - w, b.0 + b.2 + gap]);
+            ys.extend([b.1 - gap - h, b.1 + b.3 + gap]);
+            if gap < 0.0 {
+                // Over the whole of it, from its other side.
+                xs.extend([b.0 + gap, b.0 + b.2 - gap - w]);
+                ys.extend([b.1 + gap, b.1 + b.3 - gap - h]);
+            }
+        }
+        let mut best = (f64::MAX, at);
+        for x in &xs {
+            for y in &ys {
+                let to = self.fit(size, (*x, *y));
+                let card = (to.0, to.1, w, h);
+                let mut cost = (to.0 - at.0).hypot(to.1 - at.1);
+                if self.thing.is_some_and(|b| over(card, &b) > 0.0) {
+                    cost += 1.0e7;
+                }
+                cost += self.captions.iter().filter(|c| cuts(card, c)).count() as f64 * 1.0e4;
+                if cost < best.0 {
+                    best = (cost, to);
+                }
+            }
+        }
+        // Far away in any case: then to where it reads best.
+        let to = best.1;
+        if (to.0 - at.0).hypot(to.1 - at.1) > FAR {
+            return self.spot(size);
+        }
+        to
     }
 
     /// Where a card of this size reads best.
@@ -2315,6 +2459,7 @@ mod tests {
                 .collect(),
             room: (0.0, 0.0, 1900.0, 1000.0),
             stage: Some((230.0, 40.0, 900.0, 500.0)),
+            under: None,
         };
         let began = std::time::Instant::now();
         let at = ground.spot((336.0, 200.0));
@@ -2323,6 +2468,54 @@ mod tests {
         // It takes a few milliseconds; the room is for a busy machine.
         assert!(took.as_millis() < 500, "{took:?}");
         eprintln!("placed in {took:?}");
+    }
+
+    #[test]
+    fn a_card_that_grows_stays_where_it_is() {
+        let mut ground = Ground {
+            thing: None,
+            boxes: Vec::new(),
+            names: Vec::new(),
+            captions: vec![(359.0, 175.0, 121.0, 69.0), (386.0, 313.0, 110.0, 50.0)],
+            room: (0.0, 0.0, 1596.0, 535.0),
+            stage: None,
+            under: None,
+        };
+        let at = ground.spot((336.0, 230.0));
+        assert_eq!(at, (16.0, 10.0));
+        // Unfolded and folded again: not a pixel.
+        assert_eq!(ground.keep((336.0, 420.0), at), at);
+        assert_eq!(ground.keep((336.0, 230.0), at), at);
+        // Out of the room at the bottom: up, and no other way.
+        assert_eq!(ground.keep((336.0, 300.0), (16.0, 300.0)), (16.0, 229.0));
+        // Grown over its thing or through words: clear of them, close by.
+        ground.thing = Some((100.0, 400.0, 20.0, 20.0));
+        let to = ground.keep((336.0, 300.0), (16.0, 140.0));
+        assert!(ground.leaves_whole((336.0, 300.0), to), "{to:?}");
+        assert_eq!(to.0, 16.0);
+        let to = ground.keep((378.0, 230.0), (16.0, 10.0));
+        assert!(ground.leaves_whole((378.0, 230.0), to), "{to:?}");
+        assert!((to.0 - 16.0).hypot(to.1 - 10.0) < 100.0, "{to:?}");
+    }
+
+    #[test]
+    fn a_card_hangs_from_the_button_that_opened_it() {
+        let mut ground = Ground {
+            thing: None,
+            boxes: Vec::new(),
+            names: Vec::new(),
+            captions: vec![(150.0, 226.0, 110.0, 50.0)],
+            room: (0.0, 0.0, 1596.0, 535.0),
+            stage: Some((359.0, 40.0, 900.0, 480.0)),
+            under: Some(24.0),
+        };
+        // One place for every page of it, in every window.
+        for (w, h) in [(900.0, 391.0), (1596.0, 535.0), (2560.0, 961.0)] {
+            ground.room = (0.0, 0.0, w, h);
+            for tall in [153.0, 197.0, 256.0] {
+                assert_eq!(ground.hang((336.0, tall), 24.0), (8.0, 6.0));
+            }
+        }
     }
 
     #[test]

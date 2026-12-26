@@ -196,6 +196,14 @@ impl Live {
         drop(shared);
         m.protection = crate::protect::protection(&fw);
         m.quarantine = quarantined(&crate::quarantine::Quarantine::default());
+        m.no_threat = crate::no_threat::load()
+            .into_iter()
+            .map(|x| crate::model::NoThreat {
+                path: x.finding.path,
+                signature: x.finding.signature,
+                since: x.since,
+            })
+            .collect();
         lock(&self.slots).assign(&mut m.programs);
         m.geo_db = self.geo.is_loaded();
         m.watch = crate::watch::info();
@@ -334,6 +342,29 @@ impl Live {
                     Some(e.id)
                 })
                 .map_err(|e| format!("Could not quarantine {path}: {e}")),
+            Action::SetNoThreat { path, on } => {
+                let done = if on {
+                    crate::no_threat::mark(&path).map(|signature| crate::activity::What::NoThreat {
+                        path: path.clone(),
+                        signature,
+                    })
+                } else {
+                    crate::no_threat::unmark(&path)
+                        .map(|()| crate::activity::What::FlaggedAgain { path: path.clone() })
+                };
+                done.map(|what| {
+                    crate::activity::record(what);
+                    crate::beacon::refresh();
+                    None
+                })
+                .map_err(|e| {
+                    let name = path.rsplit('/').next().unwrap_or(&path);
+                    match on {
+                        true => format!("Could not mark {name} as no threat: {e}."),
+                        false => format!("Could not flag {name} again: {e}."),
+                    }
+                })
+            }
             Action::StopHeld { id } => {
                 let done =
                     crate::protect::stop_held(&crate::quarantine::Quarantine::default(), &id);
@@ -1098,6 +1129,7 @@ pub fn assemble(i: Inputs) -> Model {
         protection: crate::model::Protection::sample(),
         // And this from the quarantine folder.
         quarantine: Vec::new(),
+        no_threat: Vec::new(),
         // `Live::model` fills this in from the background jobs.
         setup: Default::default(),
     }
