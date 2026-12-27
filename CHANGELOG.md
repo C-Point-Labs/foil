@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.7.1
+## 0.7.1 (2026-12-28)
 
 - The names of the open ports stand beside their lines under **Last 24 hours** from the start. In a wide window they could be missing until the window changed size.
 - Foil is much lighter on the computer. Looking up which program holds which connection takes a fraction of the work, and the background watch and the window give memory back when a check is done.
