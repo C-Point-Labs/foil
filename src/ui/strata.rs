@@ -7,7 +7,8 @@
 //! and back.
 //!
 //! The sheets are seen from a little to the left and above, as on Foil's
-//! page on the web. The camera stands still: everything here is something
+//! page on the web. A drag turns them and a scroll brings them nearer
+//! (`View`); by itself the camera stands still: everything here is something
 //! to point at. What moves is light: along the threads and arcs that are
 //! in use, and around the places at their end (`Moving`).
 
@@ -37,6 +38,15 @@ const GAP_MAX: f64 = 270.0;
 const YAW: f64 = -0.25;
 const PITCH: f64 = 0.50;
 const AWAY: f64 = 2.3;
+/// How far down the sheets can be looked at: never so level that they are
+/// lines, nor so steep that the upper one hides the others.
+const PITCHES: (f64, f64) = (0.16, 1.3);
+/// How far out and in the drawing can be brought.
+const ZOOMS: (f64, f64) = (0.6, 2.5);
+/// How far a drag turns the sheets: radians a pixel.
+const TURN: f64 = 0.006;
+/// How long the sheets take to turn back, in microseconds.
+const BACK_US: f64 = 350_000.0;
 /// The narrowest and widest a sheet is drawn.
 const SHEET_MIN: f64 = 520.0;
 const SHEET_MAX: f64 = 800.0;
@@ -93,6 +103,95 @@ pub fn has_threat(f: &Folder) -> bool {
     f.threats.iter().any(|t| !t.quarantined) || f.children.iter().any(has_threat)
 }
 
+/// How the sheets are looked at: turned and tilted this far (radians), this
+/// much larger than they fit, and moved this many pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct View {
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+    pan: (f64, f64),
+}
+
+/// The view Foil opens with.
+const HOME: View = View {
+    yaw: YAW,
+    pitch: PITCH,
+    zoom: 1.0,
+    pan: (0.0, 0.0),
+};
+
+impl View {
+    /// After a drag of this many pixels: the near side of the sheets goes
+    /// along with the pointer.
+    fn turned(self, dx: f64, dy: f64) -> View {
+        use std::f64::consts::{PI, TAU};
+        View {
+            // Half a turn either way at most, so the way back is the short one.
+            yaw: (self.yaw - dx * TURN - YAW + PI).rem_euclid(TAU) - PI + YAW,
+            pitch: (self.pitch + dy * TURN).clamp(PITCHES.0, PITCHES.1),
+            ..self
+        }
+    }
+
+    /// `by` times as large, with what is at `at` (from the middle of the
+    /// room) staying there. Half of the room stays filled.
+    fn zoomed(self, by: f64, at: (f64, f64), room: &Room) -> View {
+        let mut zoom = (self.zoom * by).clamp(ZOOMS.0, ZOOMS.1);
+        // Easy to find again by hand: the size that fits.
+        if (zoom - 1.0).abs() < 0.02 {
+            zoom = 1.0;
+        }
+        let k = zoom / self.zoom;
+        let (rw, rh) = room.size();
+        let most = (zoom - 1.0).max(0.0) / 2.0;
+        let pan = |at: f64, pan: f64, most: f64| within(at - (at - pan) * k, -most, most);
+        View {
+            zoom,
+            pan: (
+                pan(at.0, self.pan.0, rw * most),
+                pan(at.1, self.pan.1, rh * most),
+            ),
+            ..self
+        }
+    }
+
+    /// On the way from here back home, `u` from 0 to 1.
+    fn homeward(self, u: f64) -> View {
+        let mix = |a: f64, b: f64| a + (b - a) * u;
+        View {
+            yaw: mix(self.yaw, HOME.yaw),
+            pitch: mix(self.pitch, HOME.pitch),
+            zoom: mix(self.zoom, HOME.zoom),
+            pan: (mix(self.pan.0, 0.0), mix(self.pan.1, 0.0)),
+        }
+    }
+}
+
+/// The room the stage stands in: the widget, with `left` pixels kept free
+/// for the sheets' names and `under` below for the folders'.
+#[derive(Clone, Copy)]
+struct Room {
+    w: f64,
+    h: f64,
+    left: f64,
+    under: f64,
+}
+
+impl Room {
+    fn size(&self) -> (f64, f64) {
+        (
+            (self.w - self.left - 10.0).max(80.0),
+            (self.h - self.under - 8.0).max(60.0),
+        )
+    }
+
+    fn middle(&self) -> (f64, f64) {
+        let (rw, rh) = self.size();
+        (self.left + rw / 2.0, 8.0 + rh / 2.0)
+    }
+}
+
 /// Where the drawing's units land in the widget: a camera that looks at the
 /// middle of the middle sheet.
 #[derive(Clone, Copy)]
@@ -105,14 +204,16 @@ struct Geo {
     w: f64,
     /// How far one sheet stands above the next.
     gap: f64,
+    /// The sine and cosine of how far it is turned and tilted.
+    yaw: (f64, f64),
+    pitch: (f64, f64),
 }
 
 impl Geo {
-    /// The stage in a widget of `w` by `h`, with `left` pixels kept free for
-    /// the sheets' names and `under` below for the folders'. The sheets'
-    /// width and the gap between them are the ones that fill the room best.
-    fn fit(w: f64, h: f64, left: f64, under: f64) -> Geo {
-        let (rw, rh) = ((w - left - 10.0).max(80.0), (h - under - 8.0).max(60.0));
+    /// The stage in this room, seen from home. The sheets' width and the gap
+    /// between them are the ones that fill the room best.
+    fn fit(room: &Room) -> Geo {
+        let (rw, rh) = room.size();
         // The stage stands compact, as a stack rather than a strip, where
         // the room lets it; a low room flattens it by degrees.
         let b = Geo::unit(SHEET_MAX, GAP_MIN).bounds();
@@ -120,7 +221,7 @@ impl Geo {
         let flat = ((ROOMY - liked) / (ROOMY - CRAMPED)).clamp(0.0, 1.0);
         let widest = SHEET_MAX + (SHEET_WIDE - SHEET_MAX) * flat;
         let closest = GAP_MIN - (GAP_MIN - GAP_LOW) * flat;
-        let mut best = (0.0, Geo::unit(SHEET_MIN, closest), [0.0; 4]);
+        let mut best = (0.0, Geo::unit(SHEET_MIN, closest));
         for i in 0..=23 {
             for j in 0..=11 {
                 let mut g = Geo::unit(
@@ -136,13 +237,45 @@ impl Geo {
                 // The most room taken, and of two alike the larger drawing.
                 let score = bw * bh * s.powf(2.4);
                 if score > best.0 {
-                    best = (score, g, b);
+                    best = (score, g);
                 }
             }
         }
-        let (_, mut g, b) = best;
-        g.ox = left - b[0] * g.s + ((rw - (b[2] - b[0]) * g.s) / 2.0).max(0.0);
-        g.oy = 8.0 - b[1] * g.s + ((rh - (b[3] - b[1]) * g.s) / 2.0).max(0.0);
+        best.1.placed(room)
+    }
+
+    /// In the middle of this room, at the size it has.
+    fn placed(mut self, room: &Room) -> Geo {
+        let (rw, rh) = room.size();
+        (self.ox, self.oy) = (0.0, 0.0);
+        let b = self.bounds();
+        self.ox = room.left - b[0] + ((rw - (b[2] - b[0])) / 2.0).max(0.0);
+        self.oy = 8.0 - b[1] + ((rh - (b[3] - b[1])) / 2.0).max(0.0);
+        self
+    }
+
+    /// These sheets as `v` looks at them. Turned they are no larger than at
+    /// home, and smaller where they would not fit the room.
+    fn seen(self, v: &View, room: &Room) -> Geo {
+        if *v == HOME {
+            return self;
+        }
+        let mut g = Geo {
+            s: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+            yaw: v.yaw.sin_cos(),
+            pitch: v.pitch.sin_cos(),
+            ..self
+        };
+        let (b, (rw, rh)) = (g.bounds(), room.size());
+        let fits = (rw / (b[2] - b[0])).min(rh / (b[3] - b[1]));
+        g.s = self.s.min(fits.max(0.3));
+        g = g.placed(room);
+        let mid = room.middle();
+        g.s *= v.zoom;
+        g.ox = mid.0 + (g.ox - mid.0) * v.zoom + v.pan.0;
+        g.oy = mid.1 + (g.oy - mid.1) * v.zoom + v.pan.1;
         g
     }
 
@@ -153,6 +286,8 @@ impl Geo {
             oy: 0.0,
             w,
             gap,
+            yaw: YAW.sin_cos(),
+            pitch: PITCH.sin_cos(),
         }
     }
 
@@ -167,14 +302,21 @@ impl Geo {
                 add(self.p(x, y, z));
             }
         }
-        add(self.p(self.w + TRAY.1, 0.0, 0.0));
-        add(self.p(self.w * 0.8, D * 0.9, (2.0 + OVER) * self.gap));
+        for y in [0.0, TRAY.2] {
+            add(self.p(self.w + TRAY.1, y, 0.0));
+        }
+        // Where the arcs are highest, on whichever side is far away.
+        for x in [0.2, 0.8] {
+            for y in [0.1, 0.9] {
+                add(self.p(self.w * x, D * y, (2.0 + OVER) * self.gap));
+            }
+        }
         b
     }
 
     /// A point `x` along a sheet, `y` back on it, `z` above the files.
     fn p(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
-        let ((sy, cy), (sp, cp)) = (YAW.sin_cos(), PITCH.sin_cos());
+        let ((sy, cy), (sp, cp)) = (self.yaw, self.pitch);
         let (x, y, z) = (x - self.w / 2.0, y - D / 2.0, z - self.gap);
         let (across, back) = (x * cy + y * sy, y * cy - x * sy);
         let away = self.w * AWAY;
@@ -182,18 +324,54 @@ impl Geo {
         (self.ox + across * k, self.oy - (z * cp + back * sp) * k)
     }
 
-    /// Whether something at `x` along a sheet shows its left side.
-    fn left_of(&self, x: f64) -> bool {
-        self.w / 2.0 + self.w * AWAY * YAW.sin() * PITCH.cos() < x
+    /// What the sheets are looked at from: along them and back on them.
+    fn eye(&self) -> (f64, f64) {
+        let away = self.w * AWAY * self.pitch.1;
+        (
+            self.w / 2.0 + away * self.yaw.0,
+            D / 2.0 - away * self.yaw.1,
+        )
     }
 
-    fn corners(&self, x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> [(f64, f64); 4] {
+    /// Which sides of a block on a sheet are in view: two at most, each as
+    /// the two corners (of `corners`) it stands between.
+    fn facing(&self, [x0, y0, x1, y1]: [f64; 4]) -> [Option<(usize, usize)>; 2] {
+        let (ex, ey) = self.eye();
+        [
+            if ex < x0 {
+                Some((3, 0))
+            } else if ex > x1 {
+                Some((1, 2))
+            } else {
+                None
+            },
+            if ey < y0 {
+                Some((0, 1))
+            } else if ey > y1 {
+                Some((2, 3))
+            } else {
+                None
+            },
+        ]
+    }
+
+    /// How flat a circle lying on a sheet is seen.
+    fn flat(&self) -> f64 {
+        FLAT * self.pitch.0 / PITCH.sin()
+    }
+
+    fn corners(&self, x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> Quad {
         [
             self.p(x0, y0, z),
             self.p(x1, y0, z),
             self.p(x1, y1, z),
             self.p(x0, y1, z),
         ]
+    }
+
+    /// A whole sheet at this height.
+    fn sheet(&self, z: f64) -> Quad {
+        self.corners(0.0, 0.0, self.w, D, z)
     }
 
     /// The curve between two points of the drawing with these two in
@@ -211,6 +389,66 @@ impl Geo {
             })
             .collect()
     }
+}
+
+/// Four corners in the widget, around something flat.
+type Quad = [(f64, f64); 4];
+
+/// The points where the outline of `q` crosses the line at `v`, upright or
+/// (`level`) level.
+fn crossings(q: &Quad, v: f64, level: bool) -> impl Iterator<Item = (f64, f64)> + '_ {
+    (0..4).filter_map(move |i| {
+        let (a, b) = (q[i], q[(i + 1) % 4]);
+        let (from, to) = if level { (a.1, b.1) } else { (a.0, b.0) };
+        if (from < v) == (to < v) {
+            return None;
+        }
+        let k = (v - from) / (to - from);
+        Some((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k))
+    })
+}
+
+/// How low a sheet comes at its left side, where its name stands: its lowest
+/// point in the first `wide` pixels.
+fn foot(q: &Quad, wide: f64) -> f64 {
+    let upto = q.iter().fold(f64::MAX, |a, p| a.min(p.0)) + wide;
+    (q.iter().copied().filter(|p| p.0 <= upto))
+        .chain(crossings(q, upto, false))
+        .fold(f64::MIN, |a, p| a.max(p.1))
+}
+
+/// How far to the left `q` reaches between these two heights, if it is there.
+fn left_edge(q: &Quad, from: f64, to: f64) -> Option<f64> {
+    (q.iter().copied().filter(|p| p.1 >= from && p.1 <= to))
+        .chain(crossings(q, from, true))
+        .chain(crossings(q, to, true))
+        .map(|p| p.0)
+        .reduce(f64::min)
+}
+
+/// Whether a box and a flat thing touch: no line keeps them apart.
+fn meets(q: &Quad, b: Label) -> bool {
+    let r = [
+        (b.0, b.1),
+        (b.0 + b.2, b.1),
+        (b.0 + b.2, b.1 + b.3),
+        (b.0, b.1 + b.3),
+    ];
+    let mut across = vec![(1.0, 0.0), (0.0, 1.0)];
+    across.extend((0..4).map(|i| {
+        let (a, b) = (q[i], q[(i + 1) % 4]);
+        (b.1 - a.1, a.0 - b.0)
+    }));
+    across.into_iter().all(|n: (f64, f64)| {
+        let span = |of: &Quad| {
+            of.iter().fold((f64::MAX, f64::MIN), |a, p| {
+                let at = p.0 * n.0 + p.1 * n.1;
+                (a.0.min(at), a.1.max(at))
+            })
+        };
+        let (a, b) = (span(q), span(&r));
+        a.0 < b.1 && b.0 < a.1
+    })
 }
 
 /// A thread or an arc: points in the widget, evenly along the curve.
@@ -278,14 +516,14 @@ fn strand(
 }
 
 /// A pool of light lying on a sheet around `at`.
-fn pool(cr: &cairo::Context, at: (f64, f64), r: f64, ink: Rgb, a: f64, t: &Tones) {
+fn pool(cr: &cairo::Context, g: &Geo, at: (f64, f64), r: f64, ink: Rgb, a: f64, t: &Tones) {
     let light = cairo::RadialGradient::new(0.0, 0.0, 0.0, 0.0, 0.0, r);
     light.add_color_stop_rgba(0.0, ink.0, ink.1, ink.2, a);
     light.add_color_stop_rgba(0.5, ink.0, ink.1, ink.2, a * 0.36);
     light.add_color_stop_rgba(1.0, ink.0, ink.1, ink.2, 0.0);
     cr.save().ok();
     cr.translate(at.0, at.1);
-    cr.scale(1.0, FLAT);
+    cr.scale(1.0, g.flat());
     if t.dark {
         cr.set_operator(cairo::Operator::Add);
     }
@@ -295,14 +533,14 @@ fn pool(cr: &cairo::Context, at: (f64, f64), r: f64, ink: Rgb, a: f64, t: &Tones
     cr.restore().ok();
 }
 
-/// How flat a circle lying on a sheet is seen.
+/// How flat a circle lying on a sheet is seen from home.
 const FLAT: f64 = 0.45;
 
 /// A ring lying on a sheet, as a path.
-fn ring(cr: &cairo::Context, at: (f64, f64), r: f64) {
+fn ring(cr: &cairo::Context, g: &Geo, at: (f64, f64), r: f64) {
     cr.save().ok();
     cr.translate(at.0, at.1);
-    cr.scale(1.0, FLAT);
+    cr.scale(1.0, g.flat());
     cr.new_sub_path();
     cr.arc(0.0, 0.0, r, 0.0, std::f64::consts::TAU);
     cr.restore().ok();
@@ -326,6 +564,8 @@ enum Moving {
     Beat {
         at: (f64, f64),
         r: f64,
+        /// How flat it is seen.
+        flat: f64,
         ink: Rgb,
         a: f64,
         speed: f64,
@@ -366,13 +606,14 @@ fn poly(cr: &cairo::Context, pts: &[(f64, f64)]) {
 
 /// A sheet: its face, and the thickness of its near sides.
 fn plate(cr: &cairo::Context, g: &Geo, z: f64, t: &Tones) {
-    let c = g.corners(0.0, 0.0, g.w, D, z);
-    let under = g.corners(0.0, 0.0, g.w, D, z - THICK);
+    let (c, under) = (g.sheet(z), g.sheet(z - THICK));
     // A pane of the same glass as the window: as the window lets more of
     // the desktop through, so does the sheet. Denser at its near edge,
     // clearer and lighter toward the far one, as glass seen at an angle.
     let aa = pen::area_alpha();
-    for (a, b, lift) in [(3, 0, 0.12), (0, 1, 0.2)] {
+    let sides = g.facing([0.0, 0.0, g.w, D]).into_iter().zip([0.12, 0.2]);
+    for (side, lift) in sides {
+        let Some((a, b)) = side else { continue };
         poly(cr, &[c[a], c[b], under[b], under[a]]);
         pen::set_a(cr, t.bg.mix(t.fg, lift), aa);
         let _ = cr.fill();
@@ -820,6 +1061,12 @@ pub struct Strata {
     moving: RefCell<Vec<Moving>>,
     /// The small pictures the moving things are made of, by colour.
     lights: RefCell<HashMap<(u32, bool), gdk::Texture>>,
+    /// How the sheets are looked at now.
+    view: Cell<View>,
+    /// They are on their way back home: since when, and from where.
+    back: Cell<Option<(i64, View)>>,
+    /// The room they were last drawn in, while they stand.
+    room: Cell<Option<Room>>,
 }
 
 impl Default for Strata {
@@ -829,11 +1076,31 @@ impl Default for Strata {
             land: RefCell::new(None),
             moving: RefCell::default(),
             lights: RefCell::default(),
+            view: Cell::new(HOME),
+            back: Cell::new(None),
+            room: Cell::new(None),
         }
     }
 }
 
 impl Strata {
+    /// How the sheets are looked at at `now`: as they were left, or a step
+    /// further on the way back.
+    fn look(&self, app: &App, now: i64) -> View {
+        if let Some((since, from)) = self.back.get() {
+            let u = (now - since) as f64 / BACK_US;
+            if u >= 1.0 || !super::animations() {
+                self.back.set(None);
+                self.view.set(HOME);
+            } else {
+                let ease = 1.0 - (1.0 - u.max(0.0)).powi(3);
+                self.view.set(from.homeward(ease));
+                app.animate_for(BACK_US as i64 - (now - since));
+            }
+        }
+        self.view.get()
+    }
+
     /// The dots of land inside `frame`, `cols` across.
     fn land(&self, frame: [f64; 4], cols: usize) -> Vec<(f32, f32)> {
         let key = [
@@ -903,114 +1170,165 @@ impl Strata {
 }
 
 /// A caption beside a sheet: its name with the key that opens it as a
-/// list, and what there is on it. It starts below `after`, where the one
-/// above it ends. With `hold` it is that wide whatever its lines say, and a
-/// longer line is cut short: for lines that change all the time, which
-/// would move the caption with them. Returns the box it takes.
-#[allow(clippy::too_many_arguments)]
-fn caption(
-    cr: &cairo::Context,
-    out: &mut Out,
-    g: &Geo,
-    z: f64,
-    after: f64,
-    title: &str,
-    key: &str,
-    notes: &[(String, Rgb)],
-    hold: Option<f64>,
-    bar: &[(Rgb, f64, f64)],
-    t: &Tones,
-    lit: bool,
-) -> (f64, f64, f64, f64) {
-    let pc = out.pc.clone();
-    // Beside the sheet, on the window's own ground.
-    out.bare = true;
-    let name = pen::text(&pc, title, NAME, true);
-    let (nw, nh) = pen::size(&name);
-    let hint = pen::text(&pc, key, 0.72, false);
-    let (kw, kh) = pen::size(&hint);
-    let lines: Vec<_> = notes
-        .iter()
-        .map(|(text, ink)| {
-            let l = pen::text(&pc, text, NOTE, false);
+/// list, and what there is on it.
+struct Caption {
+    name: gtk::pango::Layout,
+    key: gtk::pango::Layout,
+    lines: Vec<(gtk::pango::Layout, Rgb)>,
+    /// A running scan's bar, under the name: a part to a folder.
+    bar: Vec<(Rgb, f64, f64)>,
+    wide: f64,
+    tall: f64,
+}
+
+impl Caption {
+    /// With `hold` it is that wide whatever its lines say, and a longer line
+    /// is cut short: for lines that change all the time, which would move
+    /// the caption with them.
+    fn new(
+        pc: &gtk::pango::Context,
+        (title, key): (&str, &str),
+        notes: &[(String, Rgb)],
+        hold: Option<f64>,
+        bar: Vec<(Rgb, f64, f64)>,
+    ) -> Caption {
+        let mut c = Caption {
+            name: pen::text(pc, title, NAME, true),
+            key: pen::text(pc, key, 0.72, false),
+            lines: Vec::new(),
+            bar,
+            wide: hold.unwrap_or(0.0),
+            tall: 0.0,
+        };
+        c.wide = c.wide.max(c.head());
+        c.tall = pen::size(&c.name).1 + 2.0 + c.bar_room();
+        for (text, ink) in notes {
+            let l = pen::text(pc, text, NOTE, false);
             if let Some(room) = hold {
                 pen::cap(&l, room);
             }
-            (l, *ink)
-        })
-        .collect();
-    // Left of the sheet, its foot at the sheet's near corner. The edge leans
-    // away to the left going up, so the top line has the least room.
-    let mut wide = (nw + 17.0 + kw).max(hold.unwrap_or(0.0));
-    // A running scan's bar: under the name, a part to a folder.
-    let bar_room = if bar.is_empty() { 0.0 } else { 11.0 };
-    let mut tall = nh + 2.0 + bar_room;
-    for (l, _) in &lines {
-        let (lw, lh) = pen::size(l);
-        tall += lh + 1.0;
-        wide = wide.max(lw);
+            let (lw, lh) = pen::size(&l);
+            c.tall += lh + 1.0;
+            c.wide = c.wide.max(lw);
+            c.lines.push((l, *ink));
+        }
+        c
     }
-    let (near, far) = (g.p(0.0, 0.0, z), g.p(0.0, D, z));
-    // A scan's card has a frame, which keeps clear of the name above it.
-    let top = (near.1 - tall + 8.0).max(after + bar_room);
-    let up = ((near.1 - top) / (near.1 - far.1)).clamp(0.0, 1.0);
-    let right = near.0 + (far.0 - near.0) * up - 14.0;
-    let x = (right - wide).max(4.0);
-    // A line too long for its room even from the window's edge (the folder
-    // being scanned can have any name) is cut short, never drawn over the
-    // sheet.
-    for (l, _) in &lines {
-        pen::cap(l, right - x);
+
+    /// Take its last line off. Returns whether it had one.
+    fn shorten(&mut self) -> bool {
+        let Some((l, _)) = self.lines.pop() else {
+            return false;
+        };
+        self.tall -= pen::size(&l).1 + 1.0;
+        true
     }
-    wide = wide.min(right - x).max(nw + 17.0 + kw);
-    let mut y = top;
-    if !bar.is_empty() {
-        // The caption is the scan's card while it runs.
-        let f = (x - 9.0, top - 8.0, wide + 18.0, tall + 14.0);
-        cr.rectangle(
-            f.0.round() + 0.5,
-            f.1.round() + 0.5,
-            f.2.round(),
-            f.3.round(),
+
+    /// How wide its first line is: the name and the key.
+    fn head(&self) -> f64 {
+        pen::size(&self.name).0 + 17.0 + pen::size(&self.key).0
+    }
+
+    fn bar_room(&self) -> f64 {
+        if self.bar.is_empty() { 0.0 } else { 11.0 }
+    }
+
+    /// Draw it from `x` and `top`, on lines no longer than `room`. On a
+    /// `panel` where the sheets go on behind it. Returns the box it takes.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        cr: &cairo::Context,
+        out: &mut Out,
+        (x, top): (f64, f64),
+        room: f64,
+        panel: bool,
+        t: &Tones,
+        lit: bool,
+    ) -> Label {
+        // Beside the sheet, on the window's own ground.
+        out.bare = true;
+        let (nw, nh) = pen::size(&self.name);
+        let (kw, kh) = pen::size(&self.key);
+        // A line too long for its room even from the window's edge (the
+        // folder being scanned can have any name) is cut short, never drawn
+        // over the sheet.
+        for (l, _) in &self.lines {
+            pen::cap(l, room);
+        }
+        let wide = self.wide.min(room).max(self.head());
+        if panel {
+            ground(cr, (x - 6.0, top - 5.0, wide + 12.0, self.tall + 9.0), t);
+        }
+        if !self.bar.is_empty() {
+            // The caption is the scan's card while it runs.
+            let f = (x - 9.0, top - 8.0, wide + 18.0, self.tall + 14.0);
+            cr.rectangle(
+                f.0.round() + 0.5,
+                f.1.round() + 0.5,
+                f.2.round(),
+                f.3.round(),
+            );
+            pen::set_a(cr, t.bg, 0.86);
+            let _ = cr.fill_preserve();
+            pen::set(cr, t.accent);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+            let total: f64 = self.bar.iter().map(|b| b.1).sum::<f64>().max(1e-9);
+            let gaps = 2.0 * (self.bar.len() - 1) as f64;
+            let mut bx = x;
+            for (ink, share, done) in &self.bar {
+                let bw = (wide - gaps) * share / total;
+                cr.rectangle(bx, top + nh + 3.0, bw, 5.0);
+                pen::set_a(cr, *ink, 0.3);
+                let _ = cr.fill();
+                cr.rectangle(bx, top + nh + 3.0, bw * done.clamp(0.0, 1.0), 5.0);
+                pen::set(cr, *ink);
+                let _ = cr.fill();
+                bx += bw + 2.0;
+            }
+        }
+        out.text(&self.name, x, top, t.strong);
+        let (bx, by, bw, bh) = (
+            x + nw + 8.0,
+            top + (nh - kh) / 2.0 - 1.0,
+            kw + 9.0,
+            kh + 2.0,
         );
-        pen::set_a(cr, t.bg, 0.86);
-        let _ = cr.fill_preserve();
-        pen::set(cr, t.accent);
+        cr.rectangle(bx.round() + 0.5, by.round() + 0.5, bw.round(), bh.round());
+        pen::set_a(cr, t.muted, 0.6);
         cr.set_line_width(1.0);
         let _ = cr.stroke();
-        let total: f64 = bar.iter().map(|b| b.1).sum::<f64>().max(1e-9);
-        let gaps = 2.0 * (bar.len() - 1) as f64;
-        let mut bx = x;
-        for (ink, share, done) in bar {
-            let bw = (wide - gaps) * share / total;
-            cr.rectangle(bx, top + nh + 3.0, bw, 5.0);
-            pen::set_a(cr, *ink, 0.3);
-            let _ = cr.fill();
-            cr.rectangle(bx, top + nh + 3.0, bw * done.clamp(0.0, 1.0), 5.0);
-            pen::set(cr, *ink);
-            let _ = cr.fill();
-            bx += bw + 2.0;
+        out.text(&self.key, bx + 5.0, by + 1.0, t.muted);
+        let mut y = top + nh + 2.0 + self.bar_room();
+        for (l, ink) in &self.lines {
+            let (_, lh) = pen::size(l);
+            out.text(l, x, y, *ink);
+            y += lh + 1.0;
         }
+        let b = (x - 6.0, top - 5.0, wide + 12.0, y - top + 9.0);
+        if lit {
+            pen::focus_rect(cr, b.0, b.1, b.2, b.3, t.accent);
+        }
+        out.bare = false;
+        b
     }
-    out.text(&name, x, y, t.strong);
-    let (bx, by, bw, bh) = (x + nw + 8.0, y + (nh - kh) / 2.0 - 1.0, kw + 9.0, kh + 2.0);
-    cr.rectangle(bx.round() + 0.5, by.round() + 0.5, bw.round(), bh.round());
-    pen::set_a(cr, t.muted, 0.6);
+}
+
+/// Ground of its own for words that the sheets go on behind, as a label's
+/// plate.
+fn ground(cr: &cairo::Context, b: Label, t: &Tones) {
+    cr.rectangle(
+        b.0.round() + 0.5,
+        b.1.round() + 0.5,
+        b.2.round(),
+        b.3.round(),
+    );
+    pen::set_a(cr, t.bg, 0.92);
+    let _ = cr.fill_preserve();
+    pen::set_a(cr, t.fg, 0.16);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
-    out.text(&hint, bx + 5.0, by + 1.0, t.muted);
-    y += nh + 2.0 + bar_room;
-    for (l, ink) in &lines {
-        let (_, lh) = pen::size(l);
-        out.text(l, x, y, *ink);
-        y += lh + 1.0;
-    }
-    let b = (x - 6.0, top - 5.0, wide + 12.0, y - top + 9.0);
-    if lit {
-        pen::focus_rect(cr, b.0, b.1, b.2, b.3, t.accent);
-    }
-    out.bare = false;
-    b
 }
 
 /// The room kept beside the files for what a running scan says there: its
@@ -1046,6 +1364,7 @@ impl Painter for Strata {
         // A sheet laid flat is a plan of its own; nothing moves over it.
         if let Some(sheet) = app.flat() {
             self.moving.replace(Vec::new());
+            self.room.set(None);
             // A plan has its names on plain tiles and on the window's ground.
             out.bare = true;
             flat::draw(self, app, cr, w, h, out, &sheet);
@@ -1163,13 +1482,18 @@ impl Painter for Strata {
             })
             .collect();
         let (mark, name_gap, step) = ((line * 0.5).round(), line * 1.3, line * 1.25);
-        let (g, (named, places)) = {
+        let (base, room, (named, places)) = {
             // In steps, so a count that gains a digit does not move the
             // sheets; and never more than a quarter of the drawing.
             let left = ((widest + 10.0) / 24.0).ceil() * 24.0;
             let fit = |rows: usize| {
-                let under = rows as f64 * step + 0.6 * line;
-                Geo::fit(w, h, left.min(w * 0.24), under)
+                let room = Room {
+                    w,
+                    h,
+                    left: left.min(w * 0.24),
+                    under: rows as f64 * step + 0.6 * line,
+                };
+                (Geo::fit(&room), room)
             };
             // How many lines to keep free is settled with room for counts of
             // six digits, so that counting does not move the sheets.
@@ -1193,24 +1517,36 @@ impl Painter for Strata {
                 legend(&wide, &keep, (more, add), room, name_gap)
             };
             // As few lines kept free as the names need.
-            let mut g = fit(1);
+            let (mut g, mut room) = fit(1);
             for rows in 1..=LEGEND_ROWS {
-                g = fit(rows);
+                (g, room) = fit(rows);
                 if lay(&g, count_room).1.last().is_none_or(|p| p.0 < rows) {
                     break;
                 }
             }
-            (g, lay(&g, 0.0))
+            (g, room, lay(&g, 0.0))
         };
+        // The same sheets, turned and brought nearer as they were left.
+        let now = super::now_us();
+        self.room.set(Some(room));
+        let view = self.look(app, now);
+        let moved = view != HOME;
+        let g = base.seen(&view, &room);
         let b = g.bounds();
-        out.body = Some((b[0], b[1], b[2] - b[0], b[3] - b[1]));
+        // Near by they go on past the drawing's own edges.
+        let (l, r) = (b[0].clamp(0.0, w), b[2].clamp(0.0, w));
+        let (o, u) = (b[1].clamp(0.0, h), b[3].clamp(0.0, h));
+        out.body = Some(if view.zoom > 1.0 {
+            (l, o, r - l, u - o)
+        } else {
+            (b[0], b[1], b[2] - b[0], b[3] - b[1])
+        });
 
         // Thousands of small tiles: the quick way to smooth an edge takes half
         // the time and looks the same at this size.
         cr.set_antialias(cairo::Antialias::Fast);
 
         // The opening: the sheets slide apart, then the threads come in.
-        let now = super::now_us();
         if self.born.get() == 0 {
             self.born.set(now);
             if super::animations() {
@@ -1294,70 +1630,128 @@ impl Painter for Strata {
                 (r as f64 + 0.85) * row,
             )
         };
+        let (tx0, tx1, td) = (g.w + TRAY.0, g.w + TRAY.1, TRAY.2);
+        let tray = g.corners(tx0, 0.0, tx1, td, z0);
+        // Everything the words around the sheets keep clear of.
+        let flats = [g.sheet(z2), g.sheet(z1), g.sheet(z0), tray];
+        let on_flats = |b: Label| moved && flats.iter().any(|q| meets(q, b));
+        // Where the folders' names start: under the sheets, and always as far
+        // along as they do from home, so a drag does not move them about.
+        let corner = if moved {
+            let low = (flats[2].iter().chain(&tray)).fold(f64::MIN, |a, p| a.max(p.1));
+            (
+                base.p(0.0, 0.0, 0.0).0,
+                low.min(h - room.under - THICK * g.s),
+            )
+        } else {
+            g.p(0.0, 0.0, z0)
+        };
+        let legend_top = corner.1 + THICK * g.s + 0.5 * line;
+        // The words around the sheets have marks and frames of their own;
+        // those go over everything else.
+        let around = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None).ok();
+        let over = around.as_ref().and_then(|s| cairo::Context::new(s).ok());
+        let over = over.as_ref().unwrap_or(cr);
         // The sheets' names, first: every other name keeps clear of them.
         let mut taken: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let b = caption(
-            cr,
-            out,
-            &g,
-            z2,
-            0.0,
-            "Network",
-            "1",
-            &net_notes,
-            None,
-            &[],
-            &t,
-            matches!(sel, Some(Target::Network)),
-        );
-        out.hit(Target::Network, Shape::Rect(b.0, b.1, b.2, b.3));
-        taken.push(b);
-        let b = caption(
-            cr,
-            out,
-            &g,
-            z1,
-            b.1 + b.3,
-            "Programs",
-            "2",
-            &program_notes,
-            None,
-            &[],
-            &t,
-            matches!(sel, Some(Target::Programs)),
-        );
-        out.hit(Target::Programs, Shape::Rect(b.0, b.1, b.2, b.3));
-        taken.push(b);
-        let b = caption(
-            cr,
-            out,
-            &g,
-            z0,
-            b.1 + b.3,
-            "Files",
-            "3",
-            &file_notes,
-            scanning.then_some(widest),
-            &scan_bar,
-            &t,
-            matches!(sel, Some(Target::Files)),
-        );
-        // Where the threads of those programs start: a mark after the line.
+        let mut captions = [
+            Caption::new(&pc, ("Network", "1"), &net_notes, None, Vec::new()),
+            Caption::new(&pc, ("Programs", "2"), &program_notes, None, Vec::new()),
+            Caption::new(
+                &pc,
+                ("Files", "3"),
+                &file_notes,
+                scanning.then_some(widest),
+                scan_bar,
+            ),
+        ];
+        // Turned, a sheet is not always as far under the one above it as its
+        // words are high. Where the drawing is too low for all of them the
+        // names stay, and lines go from the longest.
+        let lines = captions[2].lines.len();
+        let high = |c: &[Caption; 3]| c.iter().map(|c| c.tall + c.bar_room() + 4.0).sum::<f64>();
+        while moved && high(&captions) + 5.0 > legend_top {
+            let most = captions.iter_mut().max_by_key(|c| c.lines.len());
+            if !most.is_some_and(Caption::shorten) {
+                break;
+            }
+        }
+        let elsewhere = if captions[2].lines.len() == lines {
+            elsewhere
+        } else {
+            0
+        };
+        // Each with its foot at the foot of its sheet, and under the one
+        // before it.
+        let mut tops = [0.0; 3];
+        let mut after: f64 = 0.0;
+        for (i, c) in captions.iter().enumerate() {
+            tops[i] = (foot(&flats[i], 90.0 * g.s) - c.tall + 8.0).max(after + c.bar_room());
+            after = tops[i] + c.tall + 4.0;
+        }
+        if moved {
+            // Turned, the sheets may leave no room for that lower down: then
+            // the names go up as far as it takes.
+            let mut until = legend_top;
+            for (i, c) in captions.iter().enumerate().rev() {
+                tops[i] = tops[i].min(until - c.tall - 4.0).max(5.0);
+                until = tops[i] - c.bar_room();
+            }
+        }
+        let mut boxes = [(0.0, 0.0, 0.0, 0.0); 3];
+        for (i, c) in captions.iter().enumerate() {
+            let sheet = [Target::Network, Target::Programs, Target::Files][i].clone();
+            // Left of the sheet, whose edge leans away; turned, left of
+            // whatever there is at that height.
+            let beside = if moved { &flats[..] } else { &flats[i..=i] };
+            let edge = (beside.iter())
+                .filter_map(|q| left_edge(q, tops[i], tops[i] + c.tall))
+                .reduce(f64::min)
+                .unwrap_or_else(|| flats[i].iter().fold(f64::MAX, |a, p| a.min(p.0)));
+            let mut right = edge.min(w) - 14.0;
+            let x = (right - c.wide).max(4.0);
+            if view.zoom > 1.0 {
+                // The sheets came nearer than the names can step back: these
+                // stay whole, over them.
+                right = right.max(x + c.wide);
+            }
+            let panel = on_flats((x - 6.0, tops[i] - 5.0, c.wide + 12.0, c.tall + 9.0));
+            let lit = sel.as_ref() == Some(&sheet);
+            let b = c.draw(over, out, (x, tops[i]), right - x, panel, &t, lit);
+            boxes[i] = b;
+            taken.push(b);
+            if i < 2 {
+                out.hit(sheet, Shape::Rect(b.0, b.1, b.2, b.3));
+            }
+        }
+        // Turned or near by, the way back stands in the corner.
+        if moved {
+            let way = flat::Way::new(&pc, "reset view", Some("0"), Cmd::Level);
+            let (bw, bh) = way.size();
+            let b = (w - 14.0 - bw, 12.0, bw, bh);
+            if clear(b, &taken, (w, h)) {
+                ground(over, b, &t);
+                way.draw(over, out, &t, (b.0, b.1));
+                taken.push(plated(b));
+            }
+        }
+        // Where the threads of the programs from elsewhere start: a mark
+        // after the line that counts them.
+        let b = boxes[2];
         let mut system_at = None;
         if elsewhere > 0 {
-            let (lw, lh) = pen::size(&pen::text(&out.pc.clone(), &system_line, NOTE, false));
+            let (lw, lh) = pen::size(&pen::text(&pc, &system_line, NOTE, false));
             let ly = b.1 + b.3 - 4.0 - lh - 1.0;
             let at = (b.0 + 6.0 + lw + 9.0, ly + lh / 2.0);
-            cr.rectangle(at.0 - 3.0, at.1 - 3.0, 6.0, 6.0);
-            pen::set(cr, t.muted);
-            let _ = cr.fill();
+            over.rectangle(at.0 - 3.0, at.1 - 3.0, 6.0, 6.0);
+            pen::set(over, t.muted);
+            let _ = over.fill();
             system_at = Some(at);
             out.hit(Target::Files, Shape::Rect(b.0, b.1, b.2, ly - b.1));
             out.hit(Target::Programs, Shape::Rect(b.0, ly, b.2, lh + 5.0));
         } else {
             out.hit(Target::Files, Shape::Rect(b.0, b.1, b.2, b.3));
         }
-        taken.push(b);
 
         let mut folder_hits: Vec<(Target, Shape)> = Vec::new();
         // A threat's name stands by its cell: what waits is named where it is.
@@ -1429,17 +1823,18 @@ impl Painter for Strata {
                 cr.set_line_width(4.6 * g.s);
                 let _ = cr.stroke();
             }
+            let (first, last) = (i == 0, i + 1 == m.folders.len());
             let inset = |edge: bool| if edge { 0.0 } else { 2.2 };
-            let (lx0, lx1) = (x0 + inset(i == 0), x1 - inset(i + 1 == m.folders.len()));
-            poly(
-                cr,
-                &[
-                    g.p(lx0, 0.0, z0),
-                    g.p(lx1, 0.0, z0),
-                    g.p(lx1, 0.0, z0 - THICK),
-                    g.p(lx0, 0.0, z0 - THICK),
-                ],
-            );
+            let lips = g.corners(x0 + inset(first), 0.0, x1 - inset(last), D, z0);
+            let low = z0 - THICK;
+            let under = g.corners(x0 + inset(first), 0.0, x1 - inset(last), D, low);
+            for (a, b) in g.facing([0.0, 0.0, g.w, D]).into_iter().flatten() {
+                // The sheet's ends are the first folder's and the last one's.
+                if ((a, b) == (3, 0) && !first) || ((a, b) == (1, 2) && !last) {
+                    continue;
+                }
+                poly(cr, &[lips[a], lips[b], under[b], under[a]]);
+            }
             // In the folder's own colour, as its row in the list has it.
             pen::set_a(cr, app.folder_colour(i, 2), lip(i, &ft));
             let _ = cr.fill();
@@ -1460,10 +1855,11 @@ impl Painter for Strata {
                 let (ax, ay, bx, by) = file_cell(c, 8);
                 let at = g.p((ax + bx) / 2.0, (ay + by) / 2.0, z0);
                 if k == 0 {
-                    pool(cr, at, 46.0 * g.s, t.bad, 0.5, &t);
+                    pool(cr, &g, at, 46.0 * g.s, t.bad, 0.5, &t);
                     moving.push(Moving::Beat {
                         at,
                         r: 34.0 * g.s,
+                        flat: g.flat(),
                         ink: t.bad,
                         a: 0.9,
                         speed: 0.6,
@@ -1498,26 +1894,41 @@ impl Painter for Strata {
             let (lw, lh) = pen::size(&l);
             let mid = g.p(g.w / 2.0, D / 2.0, z0);
             let b = (mid.0 - lw / 2.0, mid.1 - lh / 2.0, lw, lh);
-            out.text(&l, b.0, b.1, t.muted);
-            taken.push(b);
+            if !moved || clear(b, &taken, (w, h)) {
+                out.text(&l, b.0, b.1, t.muted);
+                taken.push(b);
+            }
         }
         // Their names, in the order of the strips, each behind a mark in the
         // strip's colour. Under the sheet, on the window's own ground.
         out.bare = true;
-        let corner = g.p(0.0, 0.0, z0);
-        let place = |(row, x): (usize, f64)| {
-            let top = corner.1 + THICK * g.s + 0.5 * line;
-            (corner.0 + x, (top + row as f64 * step).round())
-        };
+        let place =
+            |(row, x): (usize, f64)| (corner.0 + x, (legend_top + row as f64 * step).round());
+        if let Some(last) = places.last() {
+            // As wide as its longest line.
+            let wide = (places.iter().enumerate())
+                .map(|(k, at)| {
+                    at.1 + match named.get(k).map(|&i| &names[i]) {
+                        Some((n, c)) => mark + 13.0 + pen::size(n).0 + pen::size(c).0,
+                        None => pen::size(&pen::text(&pc, ADD_FOLDER, NOTE, false)).0,
+                    }
+                })
+                .fold(0.0, f64::max);
+            let tall = (last.0 + 1) as f64 * step;
+            let b = (corner.0 - 8.0, legend_top - 3.0, wide + 16.0, tall + 3.0);
+            if on_flats(b) {
+                ground(over, b, &t);
+            }
+        }
         for (&i, &at) in named.iter().zip(&places) {
             let f = &m.folders[i];
             let ft = Target::Folder(f.path.clone());
             let (name, count) = &names[i];
             let ((nw, nh), (kw, _)) = (pen::size(name), pen::size(count));
             let (x, y) = place(at);
-            cr.rectangle(x.round(), (y + (nh - mark) / 2.0).round(), mark, mark);
-            pen::set_a(cr, app.folder_colour(i, 2), lip(i, &ft));
-            let _ = cr.fill();
+            over.rectangle(x.round(), (y + (nh - mark) / 2.0).round(), mark, mark);
+            pen::set_a(over, app.folder_colour(i, 2), lip(i, &ft));
+            let _ = over.fill();
             let nx = x + mark + 6.0;
             let ink = if has_threat(f) { t.bad_text } else { t.strong };
             out.text(name, nx, y, ink);
@@ -1545,8 +1956,8 @@ impl Painter for Strata {
         if scanning {
             let x = done as f64 * fw;
             let (a, b) = (g.p(x, 0.0, z0), g.p(x, D, z0));
-            let up = 80.0 * g.s;
-            let glow = cairo::LinearGradient::new(0.0, a.1, 0.0, b.1 - up);
+            let up = 80.0 * g.s * g.pitch.1 / PITCH.cos();
+            let glow = cairo::LinearGradient::new(0.0, a.1.max(b.1), 0.0, a.1.min(b.1) - up);
             glow.add_color_stop_rgba(0.0, t.accent.0, t.accent.1, t.accent.2, 0.3);
             glow.add_color_stop_rgba(1.0, t.accent.0, t.accent.1, t.accent.2, 0.0);
             poly(cr, &[a, b, (b.0, b.1 - up), (a.0, a.1 - up)]);
@@ -1564,8 +1975,6 @@ impl Painter for Strata {
             }
         }
         // The quarantine: a tray beside the sheet, a cell for each file held.
-        let (tx0, tx1, td) = (g.w + TRAY.0, g.w + TRAY.1, TRAY.2);
-        let tray = g.corners(tx0, 0.0, tx1, td, z0);
         cr.save().ok();
         cr.set_dash(&[3.0, 3.0], 0.0);
         poly(cr, &tray);
@@ -1593,30 +2002,68 @@ impl Painter for Strata {
         let (hw, hh) = pen::size(&held);
         let (cw, _) = pen::size(&n);
         let at = g.p(tx1, 0.0, z0);
+        taken.extend(rows.iter().copied());
+        let full = hw + 7.0 + cw;
         // Under the tray, clear of the last folders' names; over it when
         // they leave no room there.
-        let lx = g.p(tx0, 0.0, z0).0.min(w - hw - cw - 13.0).max(4.0);
-        taken.extend(rows.iter().copied());
-        // And of the sheet's own corner.
-        let corner = g.p(g.w, 0.0, z0);
-        rows.push((corner.0 - 40.0, corner.1 - 20.0, 40.0, 26.0 + THICK * g.s));
-        let ly = (0..30)
-            .map(|k| at.1 + 6.0 + k as f64 * 4.0)
-            .take_while(|y| y + hh <= h)
-            .find(|y| {
-                !rows
-                    .iter()
-                    .any(|r| overlaps(*r, (lx - 6.0, *y, hw + cw + 18.0, hh)))
-            })
-            .unwrap_or(g.p(tx1, td, z0).1 - hh - 4.0);
+        let beside = || {
+            let lx = g.p(tx0, 0.0, z0).0.min(w - hw - cw - 13.0).max(4.0);
+            // And of the sheet's own corner.
+            let corner = g.p(g.w, 0.0, z0);
+            let mut rows = rows.clone();
+            rows.push((corner.0 - 40.0, corner.1 - 20.0, 40.0, 26.0 + THICK * g.s));
+            let ly = (0..30)
+                .map(|k| at.1 + 6.0 + k as f64 * 4.0)
+                .take_while(|y| y + hh <= h)
+                .find(|y| {
+                    !rows
+                        .iter()
+                        .any(|r| overlaps(*r, (lx - 6.0, *y, hw + cw + 18.0, hh)))
+                })
+                .unwrap_or(g.p(tx1, td, z0).1 - hh - 4.0);
+            let b = (lx, ly, full, hh);
+            (ly + hh <= h && !taken.iter().any(|r| overlaps(*r, b))).then_some(b)
+        };
+        // Turned, on whichever side of the tray there is room, best off the
+        // sheets.
+        let around_it = || {
+            let b = tray
+                .iter()
+                .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+                    [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
+                });
+            let (mx, my) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            // Behind another sheet it is out of sight, and so is its name.
+            if (flats[..2].iter()).any(|q| Shape::Quad(*q).contains(mx, my)) {
+                return None;
+            }
+            let free: Vec<Label> = [
+                (mx - full / 2.0, b[3] + 6.0),
+                (b[2] + 9.0, my - hh / 2.0),
+                (b[0] - 9.0 - full, my - hh / 2.0),
+                (mx - full / 2.0, b[1] - hh - 6.0),
+            ]
+            .into_iter()
+            .map(|(x, y)| (x, y, full, hh))
+            .filter(|b| clear(*b, &taken, (w, h)))
+            .collect();
+            let off = free.iter().find(|b| !on_flats(plated(**b)));
+            off.or(free.first()).copied()
+        };
+        let named_at = if moved { around_it() } else { beside() };
         let some = !m.quarantine.is_empty();
         if some {
             out.link(Shape::Quad(tray), Cmd::Show(Target::Files));
         }
         // No room on either side: the tray stands without its name.
-        let b = (lx, ly, hw + 7.0 + cw, hh);
-        if ly + hh <= h && !taken.iter().any(|r| overlaps(*r, b)) {
-            taken.push(b);
+        if let Some(b) = named_at {
+            let (lx, ly) = (b.0, b.1);
+            if on_flats(plated(b)) {
+                out.plate(b);
+                taken.push(plated(b));
+            } else {
+                taken.push(b);
+            }
             out.text(&held, lx, ly, if some { t.strong } else { t.muted });
             out.text(&n, lx + hw + 7.0, ly, t.muted);
             if some {
@@ -1723,7 +2170,7 @@ impl Painter for Strata {
                 if threaded {
                     let ink = if x.conns > 0 || x.bad { col } else { t.strong };
                     let r = if x.bad { 44.0 } else { 26.0 };
-                    pool(cr, from, r * g.s, ink, 0.4 * fade, &t);
+                    pool(cr, &g, from, r * g.s, ink, 0.4 * fade, &t);
                 }
                 poly(cr, &g.corners(x0 - 0.6, y0 - 0.8, x1 + 0.6, y1 + 0.8, z0));
                 if x.conns > 0 || x.bad {
@@ -1797,11 +2244,20 @@ impl Painter for Strata {
             });
             let r = 46.0 + 9.0 * n.sqrt() + if x.bad { 40.0 } else { 0.0 };
             let a = if x.bad { 0.5 } else { 0.3 };
-            pool(cr, g.p(mid.0, mid.1, z1), r * g.s, colour(x), a * fade, &t);
+            pool(
+                cr,
+                &g,
+                g.p(mid.0, mid.1, z1),
+                r * g.s,
+                colour(x),
+                a * fade,
+                &t,
+            );
             if x.bad && fade == 1.0 {
                 moving.push(Moving::Beat {
                     at: pillar_foot(x),
                     r: 40.0 * g.s,
+                    flat: g.flat(),
                     ink: t.bad,
                     a: 0.9,
                     speed: 0.6,
@@ -1819,29 +2275,38 @@ impl Painter for Strata {
                 standing.push((*at, gi, mi));
             }
         }
-        standing.sort_by_key(|&(at, _, _)| (std::cmp::Reverse(at.1), at.0));
+        // The furthest row first, and in it the furthest block, from wherever
+        // the sheet is looked at.
+        let eye = g.eye();
+        let far = |at: (usize, usize)| {
+            let (x0, y0, x1, y1) = cell(at);
+            let (x, y) = ((x0 + x1) / 2.0 - eye.0, (y0 + y1) / 2.0 - eye.1);
+            (y.abs(), x.abs())
+        };
+        standing.sort_by(|a, b| {
+            let (a, b) = (far(a.0), far(b.0));
+            b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1))
+        });
         let mut heads: Vec<Option<(f64, f64, f64)>> = vec![None; groups.len()];
         let mut idle: Vec<(Rgb, Vec<[f64; 4]>)> = Vec::new();
-        let sides = |c: [f64; 4], hz: f64| -> [[(f64, f64); 4]; 3] {
+        // A block's sides in view, then its top.
+        let sides = |c: [f64; 4], hz: f64| -> [Option<Quad>; 3] {
             let [x0, y0, x1, y1] = c;
             let foot = g.corners(x0, y0, x1, y1, z1);
             let top = g.corners(x0, y0, x1, y1, z1 + hz);
-            let (a, b) = if g.left_of(x0) { (3, 0) } else { (1, 2) };
-            [
-                [foot[a], foot[b], top[b], top[a]],
-                [foot[0], foot[1], top[1], top[0]],
-                top,
-            ]
+            let [side, front] =
+                (g.facing(c)).map(|s| s.map(|(a, b)| [foot[a], foot[b], top[b], top[a]]));
+            [side, front, Some(top)]
         };
-        let block = |ink: Rgb, of: &[[[(f64, f64); 4]; 3]]| {
+        let block = |ink: Rgb, of: &[[Option<Quad>; 3]]| {
             let faces = [
                 ink.mix(t.bg, 0.6),
                 ink.mix(t.bg, 0.3),
                 ink.mix(t.strong, 0.22),
             ];
             for (i, face) in faces.into_iter().enumerate() {
-                for b in of {
-                    poly(cr, &b[i]);
+                for q in of.iter().filter_map(|b| b[i].as_ref()) {
+                    poly(cr, q);
                 }
                 pen::set(cr, face);
                 let _ = cr.fill();
@@ -1893,15 +2358,15 @@ impl Painter for Strata {
             } else {
                 busy.push((c, hz, face));
                 let [side, front, _] = sides(c, hz);
-                prog_hits.push((pt.clone(), Shape::Quad(side)));
-                prog_hits.push((pt.clone(), Shape::Quad(front)));
+                for q in [side, front].into_iter().flatten() {
+                    prog_hits.push((pt.clone(), Shape::Quad(q)));
+                }
             }
             let top = g.corners(x0, y0, x1, y1, z1 + hz);
             prog_hits.push((pt.clone(), Shape::Quad(top)));
             if p.paused {
                 // Held still: its outline, like ice around it.
-                let [side, front, top] = sides(c, hz);
-                frozen.extend([side, front, top]);
+                frozen.extend(sides(c, hz).into_iter().flatten());
             }
             if mine || app.is_focus(&pt) {
                 marked.push(g.corners(x0 - 2.5, y0 - 3.0, x1 + 2.5, y1 + 3.0, z1));
@@ -1968,11 +2433,18 @@ impl Painter for Strata {
             let Some(head) = heads[i].map(|at| g.p(at.0, at.1, at.2)) else {
                 continue;
             };
+            let open: Vec<_> = open_of(x.name).collect();
+            let forced = x.bad || !open.is_empty() || sel_proc.is_some_and(|s| s.name == x.name);
+            // Near by, a program can be out of view: only what has to be
+            // there is named then.
+            let seen = Shape::Rect(0.0, 0.0, w, h).contains(head.0, head.1);
+            if !seen && !forced {
+                continue;
+            }
             let name = pen::text(&pc, x.name, NOTE, true);
             let use_ = pen::text(&pc, &format!("{}%", x.cpu.round() as u32), NOTE, false);
             let (nw, nh) = pen::size(&name);
             let (uw, _) = pen::size(&use_);
-            let open: Vec<_> = open_of(x.name).collect();
             let tag = open.first().map(|p| {
                 let words = match open.len() {
                     1 => format!("▲ {}", p.port),
@@ -2008,7 +2480,6 @@ impl Painter for Strata {
             };
             let (full, short) = (parts(true, true), parts(true, false));
             let least = parts(tag.is_none(), false);
-            let forced = x.bad || !open.is_empty() || sel_proc.is_some_and(|s| s.name == x.name);
             let mut found = beside(full.wide()).map(|b| (b, full));
             if forced {
                 let far = |p: Parts| anywhere(head, (p.wide(), nh), &taken, (w, h));
@@ -2185,7 +2656,7 @@ impl Painter for Strata {
             let pt = Target::Place(p.label.clone());
             let on = app.is_sel(&pt);
             if *arrived {
-                ring(cr, *at, if on { 10.0 } else { 7.5 });
+                ring(cr, &g, *at, if on { 10.0 } else { 7.5 });
                 pen::set_a(cr, t.bg, 0.8);
                 let _ = cr.fill_preserve();
                 pen::set(cr, col.mix(t.strong, 0.35));
@@ -2198,6 +2669,7 @@ impl Painter for Strata {
                     moving.push(Moving::Beat {
                         at: *at,
                         r: 24.0,
+                        flat: g.flat(),
                         ink: col.mix(t.strong, 0.35),
                         a: 0.6,
                         speed: 0.45,
@@ -2267,7 +2739,7 @@ impl Painter for Strata {
         }
         // This computer's own mark.
         for (r, a) in [(26.0, 0.35), (16.0, 0.8)] {
-            ring(cr, home, r * g.s);
+            ring(cr, &g, home, r * g.s);
             pen::set_a(cr, t.accent, a);
             cr.set_line_width(1.3);
             let _ = cr.stroke();
@@ -2275,6 +2747,11 @@ impl Painter for Strata {
         cr.arc(home.0, home.1, 2.6, 0.0, std::f64::consts::TAU);
         pen::set(cr, t.strong);
         let _ = cr.fill();
+
+        if let Some(around) = &around {
+            let _ = cr.set_source_surface(around, 0.0, 0.0);
+            let _ = cr.paint();
+        }
 
         // The busiest carry a light when there are very many: what was drawn
         // last is what matters most.
@@ -2301,6 +2778,35 @@ impl Painter for Strata {
         {
             out.hit(target, shape);
         }
+    }
+
+    fn drag(&self, dx: f64, dy: f64) -> bool {
+        if self.room.get().is_none() {
+            return false;
+        }
+        self.back.set(None);
+        self.view.set(self.view.get().turned(dx, dy));
+        true
+    }
+
+    fn zoom(&self, by: f64, at: Option<(f64, f64)>) -> bool {
+        let Some(room) = self.room.get() else {
+            return false;
+        };
+        let mid = room.middle();
+        let at = at.map_or((0.0, 0.0), |p| (p.0 - mid.0, p.1 - mid.1));
+        self.back.set(None);
+        self.view.set(self.view.get().zoomed(by, at, &room));
+        true
+    }
+
+    fn level(&self) -> bool {
+        let from = self.view.get();
+        if self.room.get().is_none() || from == HOME || self.back.get().is_some() {
+            return false;
+        }
+        self.back.set(Some((super::now_us(), from)));
+        true
     }
 
     fn motion(&self, snapshot: &gtk::Snapshot, now: i64) -> bool {
@@ -2360,6 +2866,7 @@ impl Painter for Strata {
                 Moving::Beat {
                     at,
                     r,
+                    flat,
                     ink,
                     a,
                     speed,
@@ -2367,7 +2874,7 @@ impl Painter for Strata {
                 } => {
                     let beat = (now * speed + phase).rem_euclid(1.0);
                     let d = 2.0 * r * (0.3 + 0.7 * beat);
-                    put(*ink, true, *at, d, d * FLAT, a * (1.0 - beat));
+                    put(*ink, true, *at, d, d * flat, a * (1.0 - beat));
                 }
             }
         }
@@ -2452,7 +2959,8 @@ mod tests {
             (560.0, 420.0),
         ] {
             let (left, under) = (140.0, 40.0);
-            let g = Geo::fit(w, h, left, under);
+            let room = Room { w, h, left, under };
+            let g = Geo::fit(&room);
             for z in [-THICK, 0.0, g.gap, 2.0 * g.gap] {
                 for (x, y) in [(0.0, 0.0), (g.w, 0.0), (0.0, D), (g.w, D)] {
                     let p = g.p(x, y, z);
@@ -2464,6 +2972,143 @@ mod tests {
             assert!(g.p(0.0, 0.0, g.gap).1 < g.p(0.0, 0.0, 0.0).1);
             assert!(g.p(0.0, D, 0.0).1 < g.p(0.0, 0.0, 0.0).1);
         }
+    }
+
+    /// Every way the sheets can be turned, in steps.
+    fn turned() -> Vec<View> {
+        let mut v = Vec::new();
+        for i in 0..24 {
+            for pitch in [PITCHES.0, 0.5, 0.9, PITCHES.1] {
+                v.push(View {
+                    yaw: YAW + f64::from(i) * std::f64::consts::TAU / 24.0,
+                    pitch,
+                    ..HOME
+                });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn turned_sheets_stay_in_their_room() {
+        for (w, h) in [(1309.0, 564.0), (709.0, 364.0), (1509.0, 664.0)] {
+            let (left, under) = (140.0, 40.0);
+            let room = Room { w, h, left, under };
+            let base = Geo::fit(&room);
+            for v in turned() {
+                let g = base.seen(&v, &room);
+                assert!(g.s <= base.s + 1e-9);
+                for z in [-THICK, g.gap, 2.0 * g.gap] {
+                    for p in g.sheet(z) {
+                        assert!(p.0 >= left - 0.5 && p.0 <= w, "{v:?} {w}x{h}: {p:?}");
+                        assert!(p.1 >= 0.0 && p.1 <= h - under + 0.5, "{v:?} {w}x{h}: {p:?}");
+                    }
+                }
+                // From above, always: higher is higher.
+                assert!(g.p(0.0, 0.0, g.gap).1 < g.p(0.0, 0.0, 0.0).1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_drag_is_a_small_turn() {
+        // Nothing jumps between home and the first step away from it.
+        let room = Room {
+            w: 1309.0,
+            h: 564.0,
+            left: 140.0,
+            under: 40.0,
+        };
+        let base = Geo::fit(&room);
+        let mut before = base;
+        let mut v = HOME;
+        for _ in 0..4400 {
+            v = v.turned(0.25, 0.0);
+            let g = base.seen(&v, &room);
+            for z in [0.0, g.gap, 2.0 * g.gap] {
+                for (a, b) in before.sheet(z).iter().zip(g.sheet(z)) {
+                    assert!((a.0 - b.0).hypot(a.1 - b.1) < 3.0, "{v:?}: {a:?} {b:?}");
+                }
+                let (a, b) = (
+                    foot(&before.sheet(z), 90.0 * before.s),
+                    foot(&g.sheet(z), 90.0 * g.s),
+                );
+                assert!((a - b).abs() < 5.0, "{v:?}: a name jumps from {a} to {b}");
+            }
+            before = g;
+        }
+        // All the way round is the same view again.
+        let round = HOME.turned(std::f64::consts::TAU / TURN, 0.0);
+        assert!((round.yaw - YAW).abs() < 1e-9 && round.pitch == PITCH);
+        // It never goes under the sheets or flat over them.
+        assert_eq!(HOME.turned(0.0, 9e3).pitch, PITCHES.1);
+        assert_eq!(HOME.turned(0.0, -9e3).pitch, PITCHES.0);
+    }
+
+    #[test]
+    fn zooming_keeps_what_is_under_the_pointer() {
+        let room = Room {
+            w: 1309.0,
+            h: 564.0,
+            left: 140.0,
+            under: 40.0,
+        };
+        let base = Geo::fit(&room);
+        let mid = room.middle();
+        let at = base.p(base.w * 0.7, D * 0.4, base.gap);
+        let v = HOME.zoomed(1.8, (at.0 - mid.0, at.1 - mid.1), &room);
+        let g = base.seen(&v, &room);
+        let now = g.p(g.w * 0.7, D * 0.4, g.gap);
+        assert!((now.0 - at.0).hypot(now.1 - at.1) < 1e-6, "{at:?} {now:?}");
+        // Out again, wherever the pointer is: back in the middle.
+        let out = v.zoomed(1.0 / 1.8, (300.0, -90.0), &room);
+        assert_eq!(out, HOME);
+        assert_eq!(HOME.zoomed(99.0, (0.0, 0.0), &room).zoom, ZOOMS.1);
+        assert_eq!(HOME.zoomed(0.01, (0.0, 0.0), &room).zoom, ZOOMS.0);
+        assert_eq!(v.homeward(1.0), HOME);
+    }
+
+    #[test]
+    fn a_block_shows_the_sides_that_face_the_eye() {
+        let room = Room {
+            w: 1309.0,
+            h: 564.0,
+            left: 140.0,
+            under: 40.0,
+        };
+        let base = Geo::fit(&room);
+        for v in turned() {
+            let g = base.seen(&v, &room);
+            let c = [100.0, 40.0, 140.0, 80.0];
+            let (low, high) = (
+                g.corners(c[0], c[1], c[2], c[3], 0.0),
+                g.corners(c[0], c[1], c[2], c[3], 30.0),
+            );
+            let shown: Vec<_> = g.facing(c).into_iter().flatten().collect();
+            for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+                // Seen from outside its corners go round the one way.
+                let q = [low[a], low[b], high[b], high[a]];
+                let turn: f64 = (0..4)
+                    .map(|i| q[i].0 * q[(i + 1) % 4].1 - q[(i + 1) % 4].0 * q[i].1)
+                    .sum();
+                assert_eq!(shown.contains(&(a, b)), turn < 0.0, "{v:?} side {a}{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_meets_what_it_touches() {
+        let q = [(0.0, 10.0), (10.0, 0.0), (20.0, 10.0), (10.0, 20.0)];
+        assert!(meets(&q, (8.0, 8.0, 4.0, 4.0)));
+        assert!(meets(&q, (-5.0, 9.0, 8.0, 2.0)));
+        // In the corner of the box around it, but beside the thing itself.
+        assert!(!meets(&q, (0.0, 0.0, 4.0, 4.0)));
+        assert!(!meets(&q, (30.0, 0.0, 4.0, 4.0)));
+        assert_eq!(left_edge(&q, 0.0, 5.0), Some(5.0));
+        assert_eq!(left_edge(&q, 0.0, 20.0), Some(0.0));
+        assert_eq!(left_edge(&q, 30.0, 40.0), None);
+        assert_eq!(foot(&q, 5.0), 15.0);
+        assert_eq!(foot(&q, 90.0), 20.0);
     }
 
     #[test]
@@ -2570,9 +3215,9 @@ mod tests {
         assert_eq!(folder_of("/usr/bin/ls", &folders), None);
     }
 
-    /// The stage as it is drawn for `app` in this room.
-    fn drawn(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> Out {
-        let mut out = Out {
+    /// Nothing drawn yet.
+    fn out(pc: &gtk::pango::Context) -> Out {
+        Out {
             pc: pc.clone(),
             hits: Vec::new(),
             texts: Vec::new(),
@@ -2581,18 +3226,35 @@ mod tests {
             links: Vec::new(),
             body: None,
             captions: Vec::new(),
-        };
+        }
+    }
+
+    /// The stage as it is drawn for `app` in this room.
+    fn drawn(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> Out {
+        drawn_from(app, pc, HOME, w, h)
+    }
+
+    /// The same, looked at like this.
+    fn drawn_from(app: &App, pc: &gtk::pango::Context, v: View, w: f64, h: f64) -> Out {
+        let mut out = out(pc);
         // What is drawn does not matter here, only where the words go.
         let img = cairo::ImageSurface::create(cairo::Format::A8, 1, 1).unwrap();
         let cr = cairo::Context::new(&img).unwrap();
-        Strata::default().draw(app, &cr, w, h, &mut out);
+        let stage = Strata::default();
+        stage.view.set(v);
+        stage.draw(app, &cr, w, h, &mut out);
         out
     }
 
     /// The box of every text on it, where the canvas puts it, and the
     /// plates under them.
-    fn labels(app: &App, pc: &gtk::pango::Context, w: f64, h: f64) -> (Vec<Said>, Vec<Label>) {
-        let out = drawn(app, pc, w, h);
+    fn labels(
+        app: &App,
+        pc: &gtk::pango::Context,
+        v: View,
+        (w, h): (f64, f64),
+    ) -> (Vec<Said>, Vec<Label>) {
+        let out = drawn_from(app, pc, v, w, h);
         let texts = (out.texts.iter())
             .map(|(l, x, y, ..)| {
                 let (tw, th) = pen::size(l);
@@ -2640,13 +3302,21 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Shown {
         Standing(Option<Target>),
+        /// Turned or near by, with nothing picked.
+        Turned(View),
         Flat(Target),
         /// A thing picked on a sheet that lies flat.
         On(Target, Target),
     }
 
-    /// Every way to look at `app` in every room, and what is wrong with it.
-    fn check(app: &App, pc: &gtk::pango::Context, rooms: &[(f64, f64)]) -> Vec<String> {
+    /// Every way to look at `app` in every room, and what is wrong with it:
+    /// as the sheets stand by themselves, or in `turns`.
+    fn check(
+        app: &App,
+        pc: &gtk::pango::Context,
+        rooms: &[(f64, f64)],
+        turns: &[View],
+    ) -> Vec<String> {
         let (views, must) = {
             let m = app.model.borrow();
             let places = || m.places.iter().map(|p| Target::Place(p.label.clone()));
@@ -2657,6 +3327,9 @@ mod tests {
             v.extend((all.iter().take(6).map(program)).map(|p| Shown::Standing(Some(p))));
             v.extend([Target::Network, Target::Programs, Target::Files].map(Shown::Flat));
             v.extend(places().map(|p| Shown::On(Target::Network, p)));
+            if !turns.is_empty() {
+                v = turns.iter().map(|t| Shown::Turned(*t)).collect();
+            }
             // What needs attention, in the words it has on the stage.
             let mut must: Vec<String> = (m.open_ports.iter())
                 .filter(|p| !p.expected && all.iter().any(|x| x.name == p.program))
@@ -2672,18 +3345,26 @@ mod tests {
         for shown in views {
             let (sel, trail) = match shown.clone() {
                 Shown::Standing(t) => (t, vec![]),
+                Shown::Turned(_) => (None, vec![]),
                 Shown::Flat(sheet) => (Some(sheet), vec![]),
                 Shown::On(sheet, t) => (Some(t), vec![sheet]),
             };
             app.sel.replace(sel);
             app.trail.replace(trail);
             for &(w, h) in rooms {
-                let got = labels(app, pc, w, h);
+                let view = match shown {
+                    Shown::Turned(v) => v,
+                    _ => HOME,
+                };
+                let got = labels(app, pc, view, (w, h));
                 let mut say = |what: String| wrong.push(format!("{shown:?} {w}x{h}: {what}"));
                 collisions(&got).into_iter().for_each(&mut say);
                 // In every room a window gives the stage, what needs
                 // attention is named.
-                if matches!(shown, Shown::Standing(_)) && w >= 280.0 && h >= 300.0 {
+                if matches!(shown, Shown::Standing(_) | Shown::Turned(_))
+                    && w >= 280.0
+                    && h >= 300.0
+                {
                     for x in &must {
                         if !got.0.iter().any(|(text, _)| text.starts_with(x.as_str())) {
                             say(format!("{x:?} is not there"));
@@ -2768,7 +3449,7 @@ mod tests {
                 s.spawn(move || {
                     crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
                     let app = crate::ui::app_with(Some(variant.into()));
-                    let wrong = check(&app, &words(points), &rooms());
+                    let wrong = check(&app, &words(points), &rooms(), &[]);
                     assert!(
                         wrong.is_empty(),
                         "{variant} at {points} points, {} wrong, such as:\n{}",
@@ -2776,6 +3457,70 @@ mod tests {
                         wrong[..wrong.len().min(8)].join("\n")
                     );
                 });
+            }
+        });
+    }
+
+    /// How long one drawing takes, from home and turned: a drag draws the
+    /// stage anew for every frame. `cargo test --release -- --ignored
+    /// --nocapture how_long`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_drawing_takes() {
+        crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
+        let app = crate::ui::app_with(Some("1".into()));
+        let pc = words(11);
+        let (w, h) = (1952.0, 840.0);
+        for v in [HOME, HOME.turned(-300.0, 60.0), View { zoom: 2.0, ..HOME }] {
+            let stage = Strata::default();
+            stage.view.set(v);
+            let img = cairo::ImageSurface::create(cairo::Format::ARgb32, 1952, 840).unwrap();
+            let cr = cairo::Context::new(&img).unwrap();
+            let mut took: Vec<_> = (0..40)
+                .map(|_| {
+                    let mut out = out(&pc);
+                    let since = std::time::Instant::now();
+                    stage.draw(&app, &cr, w, h, &mut out);
+                    since.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!("{v:?}: {:?}, at worst {:?}", took[20], took[39]);
+        }
+    }
+
+    /// Nor does one from any other side, near by or further away.
+    #[test]
+    fn no_label_stands_on_another_when_turned() {
+        let mut views = Vec::new();
+        for (i, yaw) in [0.3, 0.9, 1.6, 2.4, 3.1, -2.2, -1.5, -0.8]
+            .into_iter()
+            .enumerate()
+        {
+            for (k, zoom) in [1.0, 2.2, 0.6].into_iter().enumerate() {
+                views.push(View {
+                    yaw,
+                    pitch: [PITCHES.0, 0.5, 1.0, PITCHES.1][(i + k) % 4],
+                    zoom,
+                    pan: (0.0, 0.0),
+                });
+            }
+        }
+        std::thread::scope(|s| {
+            for variant in ["1", "threats", "process", "scan", "no-map"] {
+                for views in views.chunks(8) {
+                    s.spawn(move || {
+                        crate::ui::MOTION.with(|m| m.set(crate::model::Motion::Off));
+                        let app = crate::ui::app_with(Some(variant.into()));
+                        let wrong = check(&app, &words(11), &rooms(), views);
+                        assert!(
+                            wrong.is_empty(),
+                            "{variant}, {} wrong, such as:\n{}",
+                            wrong.len(),
+                            wrong[..wrong.len().min(8)].join("\n")
+                        );
+                    });
+                }
             }
         });
     }

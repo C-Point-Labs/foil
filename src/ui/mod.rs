@@ -417,7 +417,9 @@ fn notifications(gapp: &adw::Application, app: &Rc<App>) {
 /// At rest, where the scan's path stands while one runs: what the window
 /// answers to.
 const HINT: &str =
-    "Click a place, a program, a folder or a moment on the timeline. Press ? for keys.";
+    "Click anything for its card. Drag the sheets to turn them, scroll to zoom. Press ? for keys.";
+/// The same where a scroll moves the page.
+const HINT_STACKED: &str = "Click anything for its card. Drag the sheets to turn them, Ctrl and scroll to zoom. Press ? for keys.";
 
 thread_local! {
     /// The Motion setting in force: transitions and the sheets sliding apart.
@@ -816,6 +818,11 @@ impl App {
                 c.redraw();
             }
         }
+    }
+
+    /// Have the stage do something.
+    fn on_stage(&self, f: impl Fn(&Canvas) -> bool) -> bool {
+        (self.w.borrow().as_ref()).is_some_and(|w| f(&w.canvases[0]))
     }
 
     /// Everything Tab cycles through, in reading order.
@@ -2246,6 +2253,9 @@ impl App {
                     self.select(None);
                 }
             }
+            Cmd::Level => {
+                self.on_stage(Canvas::level);
+            }
             Cmd::Attention | Cmd::Review => self.start_review(),
             Cmd::ToggleLinked(head) => {
                 if let Some(w) = self.w.borrow().as_ref() {
@@ -3122,7 +3132,10 @@ impl App {
         // Where the scan is; at rest, in the same place, what the window
         // answers to.
         let here = match text::scan_where(&m) {
-            h if h.is_empty() && !running => HINT.to_string(),
+            h if h.is_empty() && !running => {
+                let stacked = w.mode.get().is_some_and(Mode::stacked);
+                (if stacked { HINT_STACKED } else { HINT }).to_string()
+            }
             h => h,
         };
         // A path loses its middle, the hint its end.
@@ -4446,6 +4459,7 @@ fn build_with(gapp: &adw::Application, variant: Option<String>) -> Rc<App> {
 /// expected, the side panel away), `scan-menu`, `quarantine-file:<path>`, `focus:<same forms>`,
 /// `row:<n>` (a click on the side panel's row n), `linked:<heading>` (its "Show all"), `shot:<png path>` (the whole page),
 /// `window:<png path>` (the window as shown, overlays included), `quit`,
+/// `turn:<dx>,<dy>` and `zoom:<times>` (the stage), `level` (it back),
 /// `verdict` (a click on the verdict), or a key: `a`, `e`, `r`, `u`,
 /// `right`, `esc`, `?`, `tab`, `enter`.
 fn demo_steps(app: &Rc<App>) {
@@ -4628,6 +4642,21 @@ fn demo_step(app: &Rc<App>, step: &str) {
             "away" => app.click_away(),
             // The way back on a sheet lying flat.
             "sheets" => app.run(Cmd::Sheets),
+            "level" => app.run(Cmd::Level),
+            // A drag over the stage by this many pixels: `turn:200,-40`.
+            s if s.starts_with("turn:") => {
+                if let Some((dx, dy)) = s[5..].split_once(',')
+                    && let (Ok(dx), Ok(dy)) = (dx.parse(), dy.parse())
+                {
+                    app.on_stage(|c| c.turn(dx, dy));
+                }
+            }
+            // The stage this many times as large: `zoom:1.6`.
+            s if s.starts_with("zoom:") => {
+                if let Ok(by) = s[5..].parse() {
+                    app.on_stage(|c| c.zoom_by(by, None));
+                }
+            }
             "verdict" => app.start_review(),
             "tab" => app.tab(false),
             "copy" => app.copy_main(),
@@ -4878,6 +4907,9 @@ enum KeyCmd {
     Network,
     Programs,
     Files,
+    Turn,
+    Zoom,
+    Level,
     AddFolder,
     PutBack,
     Delete,
@@ -5048,6 +5080,49 @@ const KEYS: &[Binding] = {
             what: "lay the files sheet flat: every folder with its subfolders, the last scan, the quarantine",
         },
         Binding {
+            cmd: KeyCmd::Turn,
+            keys: &[
+                (K::Left, true),
+                (K::Right, true),
+                (K::Up, true),
+                (K::Down, true),
+                (K::KP_Left, true),
+                (K::KP_Right, true),
+                (K::KP_Up, true),
+                (K::KP_Down, true),
+            ],
+            shown: "Ctrl+arrows",
+            what: "turn and tilt the three sheets, as a drag does",
+        },
+        Binding {
+            cmd: KeyCmd::Zoom,
+            keys: &[
+                (K::plus, false),
+                (K::equal, false),
+                (K::KP_Add, false),
+                (K::minus, false),
+                (K::KP_Subtract, false),
+                (K::plus, true),
+                (K::equal, true),
+                (K::KP_Add, true),
+                (K::minus, true),
+                (K::KP_Subtract, true),
+            ],
+            shown: "+  -",
+            what: "bring the three sheets nearer or further away, as a scroll does",
+        },
+        Binding {
+            cmd: KeyCmd::Level,
+            keys: &[
+                (K::_0, false),
+                (K::KP_0, false),
+                (K::_0, true),
+                (K::KP_0, true),
+            ],
+            shown: "0",
+            what: "turn the three sheets back to how they stand by themselves",
+        },
+        Binding {
             cmd: KeyCmd::AddFolder,
             keys: &[(K::f, false), (K::F, false)],
             shown: "f",
@@ -5146,7 +5221,7 @@ fn keys_panel() -> gtk::Box {
     scroll.set_child(Some(&grid));
     b.append(&scroll);
     let hint = label(
-        "Click a place, a program, a folder or a moment on the timeline for its card. Right-click one for more.",
+        "Click a place, a program, a folder or a moment on the timeline for its card. Right-click one for more. Drag the three sheets to turn them; scroll (with Ctrl in a narrow window) or pinch to zoom; double-click beside them to turn them back.",
         &["foil-muted", "foil-small"],
     );
     hint.set_wrap(true);
@@ -5316,6 +5391,20 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             KeyCmd::Network => app.pick(Target::Network),
             KeyCmd::Programs => app.pick(Target::Programs),
             KeyCmd::Files => app.pick(Target::Files),
+            KeyCmd::Turn => {
+                let (dx, dy) = match key {
+                    Key::Left | Key::KP_Left => (-30.0, 0.0),
+                    Key::Right | Key::KP_Right => (30.0, 0.0),
+                    Key::Up | Key::KP_Up => (0.0, -20.0),
+                    _ => (0.0, 20.0),
+                };
+                app.on_stage(|c| c.turn(dx, dy));
+            }
+            KeyCmd::Zoom => {
+                let out = matches!(key, Key::minus | Key::KP_Subtract);
+                app.on_stage(|c| c.zoom_by(if out { 1.0 / 1.15 } else { 1.15 }, None));
+            }
+            KeyCmd::Level => app.run(Cmd::Level),
             KeyCmd::Copy => {
                 if selecting(&win) {
                     return glib::Propagation::Proceed;

@@ -56,6 +56,8 @@ pub enum Cmd {
     /// From a sheet lying flat, and whatever is picked on it, back to the
     /// three sheets standing, in one step.
     Sheets,
+    /// Turn the three sheets back to how they stand by themselves.
+    Level,
     /// The list of what needs attention, in view.
     Attention,
     /// Start a review of everything that needs attention.

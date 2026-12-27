@@ -30,6 +30,9 @@
 # page), scanned / scanned-card (what the window says the moment a scan is
 # over: on its line, and in an open card; not in the default set),
 # unreadable (a folder page naming a file that could not be read),
+# turned / turned-back / turned-steep / turned-level / near / far (the three
+# sheets turned, seen from behind, from high up and from low down, brought
+# nearer and further away; none is in the default set),
 # threat-opinion (a long answer about a threat, with its card) and no-threat
 # (that threat marked as no threat, in the files' facts; neither is in the
 # default set),
@@ -178,6 +181,12 @@ steps_for() {
     remove-*) echo "$settle;remove:${state#remove-};wait:900;window:$png;quit" ;;
     quarantine|files) echo "$settle;files;wait:900;window:$png;quit" ;;
     network) echo "$settle;network;wait:900;window:$png;quit" ;;
+    turned) echo "$settle;turn:-170,0;wait:600;window:$png;quit" ;;
+    turned-back) echo "$settle;turn:440,30;wait:600;window:$png;quit" ;;
+    turned-steep) echo "$settle;turn:60,400;wait:600;window:$png;quit" ;;
+    turned-level) echo "$settle;turn:-300,-400;wait:600;window:$png;quit" ;;
+    near) echo "$settle;turn:-60,20;zoom:1.9;wait:600;window:$png;quit" ;;
+    far) echo "$settle;turn:-60,20;zoom:0.65;wait:600;window:$png;quit" ;;
     foil) echo "$settle;foil;wait:900;window:$png;quit" ;;
     # Every port expected and the review of the rest done: nothing left.
     rest) echo "$settle;calm;wait:900;window:$png;quit" ;;

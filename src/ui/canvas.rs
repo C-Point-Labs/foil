@@ -118,20 +118,23 @@ pub trait Painter {
     fn motion(&self, _snapshot: &gtk::Snapshot, _now: i64) -> bool {
         false
     }
-    /// Drag on empty space, for a drawing that can be turned or moved.
-    /// Returns true when handled.
+    /// A drag by this much, for a drawing that can be turned. Returns true
+    /// when handled.
     fn drag(&self, _dx: f64, _dy: f64) -> bool {
         false
     }
-    fn scroll(&self, _dy: f64) -> bool {
+    /// Make the drawing `by` times as large, with what is at `at` staying
+    /// there. Returns true when handled.
+    fn zoom(&self, _by: f64, _at: Option<(f64, f64)>) -> bool {
+        false
+    }
+    /// Turn the drawing back to how it stands by itself. Returns true when
+    /// there was something to turn back.
+    fn level(&self) -> bool {
         false
     }
     /// A click on empty space at (x, y) the painter handles itself.
     fn press(&self, _x: f64, _y: f64) -> bool {
-        false
-    }
-    /// A double click on empty space.
-    fn double_click(&self) -> bool {
         false
     }
     /// Something of the painter's own is clickable at (x, y).
@@ -171,6 +174,11 @@ mod imp {
         pub fit: std::cell::Cell<bool>,
         /// The view as last drawn; none when it has to be drawn again.
         pub kept: RefCell<Option<Kept>>,
+        /// Where the pointer is, while it is over the drawing.
+        pub pointer: Cell<Option<(f64, f64)>>,
+        /// A drag is turning the drawing: what passes under the pointer
+        /// meanwhile is not pointed at.
+        pub turning: Cell<bool>,
         /// The next frame of what moves is on its way.
         pub next: std::cell::Cell<bool>,
     }
@@ -457,46 +465,46 @@ impl Canvas {
         c.imp().app.replace(Rc::downgrade(app));
         c.set_hexpand(true);
         c.set_has_tooltip(true);
+        // Near by, what moves over a drawing can be past its edges.
+        c.set_overflow(gtk::Overflow::Hidden);
         c.update_property(&[gtk::accessible::Property::Label(label)]);
 
         let motion = gtk::EventControllerMotion::new();
         let weak = c.downgrade();
         motion.connect_motion(move |_, x, y| {
             if let Some(c) = weak.upgrade() {
+                c.imp().pointer.set(Some((x, y)));
                 c.hover_at(Some((x, y)));
             }
         });
         let weak = c.downgrade();
         motion.connect_leave(move |_| {
             if let Some(c) = weak.upgrade() {
+                c.imp().pointer.set(None);
                 c.hover_at(None);
             }
         });
         c.add_controller(motion);
 
         // One drag gesture does both: a short press is a click, a longer
-        // drag on empty space is handed to the painter.
+        // drag, wherever it starts, is handed to the painter.
         let drag = gtk::GestureDrag::new();
         let last = Rc::new(std::cell::Cell::new((0.0, 0.0, false)));
         let l = last.clone();
         drag.connect_drag_begin(move |_, _, _| l.set((0.0, 0.0, false)));
         let (weak, l, p) = (c.downgrade(), last.clone(), painter.clone());
-        drag.connect_drag_update(move |g, dx, dy| {
+        drag.connect_drag_update(move |_, dx, dy| {
             let (px, py, moving) = l.get();
             if !moving && dx.hypot(dy) < 4.0 {
                 return;
             }
-            let start = g.start_point().unwrap_or((0.0, 0.0));
-            if !moving
-                && weak
-                    .upgrade()
-                    .is_some_and(|c| c.target_at(start.0, start.1).is_some())
-            {
-                return; // A drag that starts on a thing does not rotate.
-            }
             if p.drag(dx - px, dy - py)
                 && let Some(c) = weak.upgrade()
             {
+                if !c.imp().turning.replace(true) {
+                    c.hover_at(None);
+                    c.set_cursor_from_name(Some("grabbing"));
+                }
                 c.redraw();
             }
             l.set((dx, dy, true));
@@ -504,6 +512,9 @@ impl Canvas {
         let weak = c.downgrade();
         drag.connect_drag_end(move |g, dx, dy| {
             let Some(c) = weak.upgrade() else { return };
+            if c.imp().turning.replace(false) {
+                c.set_cursor_from_name(Some("default"));
+            }
             if last.get().2 || dx.hypot(dy) >= 4.0 {
                 return;
             }
@@ -535,7 +546,7 @@ impl Canvas {
             if n == 2
                 && c.target_at(x, y).is_none()
                 && let Some(p) = c.imp().painter.borrow().as_ref()
-                && p.double_click()
+                && p.level()
             {
                 c.redraw();
             }
@@ -544,18 +555,43 @@ impl Canvas {
 
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let weak = c.downgrade();
-        scroll.connect_scroll(move |_, _, dy| {
+        scroll.connect_scroll(move |s, _, dy| {
             let Some(c) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if painter.scroll(dy) {
-                c.redraw();
+            // Where the window itself scrolls, that is what a scroll does;
+            // with Ctrl it is for the drawing there too.
+            let ctrl = (s.current_event_state()).contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            if !c.imp().fit.get() && !ctrl {
+                return glib::Propagation::Proceed;
+            }
+            // A wheel's notch, or a touchpad's pixels.
+            let step = match s.unit() {
+                gtk::gdk::ScrollUnit::Surface => 0.005,
+                _ => 0.12,
+            };
+            if c.zoom_by((-dy * step).exp(), c.imp().pointer.get()) {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         });
         c.add_controller(scroll);
+
+        // Two fingers on a touchpad: apart is nearer.
+        let pinch = gtk::GestureZoom::new();
+        let so_far = Rc::new(Cell::new(1.0));
+        let s = so_far.clone();
+        pinch.connect_begin(move |_, _| s.set(1.0));
+        let weak = c.downgrade();
+        pinch.connect_scale_changed(move |g, scale| {
+            if let Some(c) = weak.upgrade()
+                && scale > 0.0
+            {
+                c.zoom_by(scale / so_far.replace(scale), g.bounding_box_center());
+            }
+        });
+        c.add_controller(pinch);
 
         // A secondary click on a thing: its menu (copy, block, stop…).
         let menu = gtk::GestureClick::new();
@@ -571,7 +607,7 @@ impl Canvas {
         c.add_controller(menu);
 
         c.connect_query_tooltip(|c, x, y, _, tip| {
-            let app = c.imp().app.borrow().upgrade();
+            let app = (c.imp().app.borrow().upgrade()).filter(|_| !c.imp().turning.get());
             match (c.target_at(x as f64, y as f64), app) {
                 (Some(t), Some(app)) => {
                     tip.set_text(Some(&app.describe(&t)));
@@ -581,6 +617,31 @@ impl Canvas {
             }
         });
         c
+    }
+
+    /// Turn the drawing as a drag of this many pixels does, if it turns.
+    pub fn turn(&self, dx: f64, dy: f64) -> bool {
+        self.tell(|p| p.drag(dx, dy))
+    }
+
+    /// Bring the drawing nearer or further away, if it does that.
+    pub fn zoom_by(&self, by: f64, at: Option<(f64, f64)>) -> bool {
+        self.tell(|p| p.zoom(by, at))
+    }
+
+    /// Turn the drawing back to how it stands by itself.
+    pub fn level(&self) -> bool {
+        self.tell(|p| p.level())
+    }
+
+    /// Ask the painter for something, and draw again when it did it.
+    fn tell(&self, ask: impl Fn(&dyn Painter) -> bool) -> bool {
+        let painter = self.imp().painter.borrow().clone();
+        let did = painter.is_some_and(|p| ask(p.as_ref()));
+        if did {
+            self.redraw();
+        }
+        did
     }
 
     pub fn target_at(&self, x: f64, y: f64) -> Option<Target> {
@@ -684,11 +745,9 @@ impl Canvas {
                 (x0, y0, x1 - x0, y1 - y0)
             }
         };
-        Some(head_box(
-            (x, y, w, h),
-            (cx, cy),
-            matches!(*s, Shape::Rect(..)),
-        ))
+        // Near by, a thing can be out of view in part or whole.
+        let b = head_box((x, y, w, h), (cx, cy), matches!(*s, Shape::Rect(..)));
+        in_view(b, (f64::from(self.width()), f64::from(self.height())))
     }
 
     /// Where a thing is drawn: the middle of its hit region.
@@ -713,6 +772,9 @@ impl Canvas {
     }
 
     fn hover_at(&self, at: Option<(f64, f64)>) {
+        if self.imp().turning.get() && at.is_some() {
+            return;
+        }
         let t = at.and_then(|(x, y)| self.target_at(x, y));
         let own = at.is_some_and(|(x, y)| {
             self.link_at(x, y).is_some()
@@ -760,6 +822,13 @@ fn head_box(b: (f64, f64, f64, f64), mid: (f64, f64), flat: bool) -> (f64, f64, 
         w2,
         h2,
     )
+}
+
+/// The part of `b` inside a drawing of this size, if any.
+fn in_view(b: (f64, f64, f64, f64), (w, h): (f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (l, r) = (b.0.max(0.0), (b.0 + b.2).min(w));
+    let (o, u) = (b.1.max(0.0), (b.1 + b.3).min(h));
+    (l < r && o < u).then_some((l, o, r - l, u - o))
 }
 
 #[cfg(test)]

@@ -73,64 +73,76 @@ const BACK_ROW: f64 = 30.0;
 /// back; under it the sheet's own line has no room for it.
 const BACK_KEY_FROM: f64 = 640.0;
 
-/// The way back from a plan to the three sheets standing: a small stack of
-/// sheets, "all sheets" and, `with_key`, the key that does the same. At
-/// `at`: its left end, or its right end when `from_right`. Returns how wide
-/// it is.
-fn back(
-    cr: &cairo::Context,
-    out: &mut Out,
-    t: &Tones,
-    at: (f64, f64),
-    from_right: bool,
-    with_key: bool,
-) -> f64 {
-    let pc = out.pc.clone();
-    let words = pen::text(&pc, "all sheets", SMALL, false);
-    let key = pen::text(&pc, "Esc", 0.62, false);
-    let ((ww, wh), (kw, kh)) = (pen::size(&words), pen::size(&key));
-    let (icon, gap, inner) = (15.0, 7.0, 8.0);
-    let wide = inner + icon + gap + ww + if with_key { gap + kw + 8.0 } else { 0.0 } + inner;
-    let b = (
-        if from_right { at.0 - wide } else { at.0 },
-        at.1,
-        wide,
-        wh + 8.0,
-    );
-    rect(cr, b);
-    pen::set_a(cr, t.fg, 0.07);
-    let _ = cr.fill_preserve();
-    pen::set_a(cr, t.fg, 0.7);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-    let mut x = b.0 + inner;
-    let mid = b.1 + b.3 / 2.0;
-    // Three sheets, one above the other.
-    for i in 0..3 {
-        let y = (mid - 6.5 + f64::from(i) * 4.5).round();
-        cr.move_to(x + 3.0, y);
-        cr.line_to(x + icon, y);
-        cr.line_to(x + icon - 3.0, y + 3.0);
-        cr.line_to(x, y + 3.0);
-        cr.close_path();
+/// A way back to the three sheets as they stand by themselves: a small stack
+/// of sheets, a few words and, where there is room, the key that does the
+/// same.
+pub(super) struct Way {
+    words: gtk::pango::Layout,
+    key: Option<gtk::pango::Layout>,
+    cmd: Cmd,
+}
+
+impl Way {
+    const ICON: f64 = 15.0;
+    const GAP: f64 = 7.0;
+    const INNER: f64 = 8.0;
+
+    pub(super) fn new(pc: &gtk::pango::Context, words: &str, key: Option<&str>, cmd: Cmd) -> Way {
+        Way {
+            words: pen::text(pc, words, SMALL, false),
+            key: key.map(|k| pen::text(pc, k, 0.62, false)),
+            cmd,
+        }
     }
-    pen::set_a(cr, t.fg, 0.85);
-    let _ = cr.fill();
-    x += icon + gap;
-    out.text(&words, x, b.1 + 4.0, t.strong);
-    x += ww + gap;
-    if with_key {
-        let kb = (x, mid - kh / 2.0 - 1.0, kw + 8.0, kh + 2.0);
-        rect(cr, kb);
-        pen::set_a(cr, t.muted, 0.6);
+
+    pub(super) fn size(&self) -> (f64, f64) {
+        let (ww, wh) = pen::size(&self.words);
+        let key = (self.key.as_ref()).map_or(0.0, |k| Self::GAP + pen::size(k).0 + 8.0);
+        (
+            Self::INNER + Self::ICON + Self::GAP + ww + key + Self::INNER,
+            wh + 8.0,
+        )
+    }
+
+    /// Draw it with its left top at `at`.
+    pub(super) fn draw(self, cr: &cairo::Context, out: &mut Out, t: &Tones, at: (f64, f64)) {
+        let (wide, tall) = self.size();
+        let b = (at.0, at.1, wide, tall);
+        rect(cr, b);
+        pen::set_a(cr, t.fg, 0.07);
+        let _ = cr.fill_preserve();
+        pen::set_a(cr, t.fg, 0.7);
+        cr.set_line_width(1.0);
         let _ = cr.stroke();
-        out.text(&key, kb.0 + 4.0, kb.1 + 1.0, t.muted);
+        let mut x = b.0 + Self::INNER;
+        let mid = b.1 + b.3 / 2.0;
+        // Three sheets, one above the other.
+        for i in 0..3 {
+            let y = (mid - 6.5 + f64::from(i) * 4.5).round();
+            cr.move_to(x + 3.0, y);
+            cr.line_to(x + Self::ICON, y);
+            cr.line_to(x + Self::ICON - 3.0, y + 3.0);
+            cr.line_to(x, y + 3.0);
+            cr.close_path();
+        }
+        pen::set_a(cr, t.fg, 0.85);
+        let _ = cr.fill();
+        x += Self::ICON + Self::GAP;
+        out.text(&self.words, x, b.1 + 4.0, t.strong);
+        x += pen::size(&self.words).0 + Self::GAP;
+        if let Some(key) = &self.key {
+            let (kw, kh) = pen::size(key);
+            let kb = (x, mid - kh / 2.0 - 1.0, kw + 8.0, kh + 2.0);
+            rect(cr, kb);
+            pen::set_a(cr, t.muted, 0.6);
+            let _ = cr.stroke();
+            out.text(key, kb.0 + 4.0, kb.1 + 1.0, t.muted);
+        }
+        out.link(
+            Shape::Rect(b.0 - 2.0, b.1 - 2.0, b.2 + 4.0, b.3 + 4.0),
+            self.cmd,
+        );
     }
-    out.link(
-        Shape::Rect(b.0 - 2.0, b.1 - 2.0, b.2 + 4.0, b.3 + 4.0),
-        Cmd::Sheets,
-    );
-    wide
 }
 
 /// What the plan needs to know about where it is drawn.
@@ -283,11 +295,15 @@ pub(super) fn draw(
     // The way back to the three sheets standing, where a way back is
     // looked for: the top left corner. Where the names stand over the plan
     // it is at the right of this sheet's own line, over the side box.
-    let back_w = if tiny {
-        back(cr, out, &t, (w - pad, y0 - 30.0), true, w >= BACK_KEY_FROM)
+    let key = (!tiny || w >= BACK_KEY_FROM).then_some("Esc");
+    let way = Way::new(&pc, "all sheets", key, Cmd::Sheets);
+    let back_w = way.size().0;
+    let at = if tiny {
+        (w - pad - back_w, y0 - 30.0)
     } else {
-        back(cr, out, &t, (pad, 12.0), false, true)
+        (pad, 12.0)
     };
+    way.draw(cr, out, &t, at);
 
     // This sheet's name, what it says, and what is set for it.
     let (_, name, key, _) = all.iter().find(|a| a.0 == *sheet).expect("a sheet");

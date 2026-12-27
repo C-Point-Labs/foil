@@ -41,7 +41,7 @@ Three sheets stand above each other, and threads tie them together: from a progr
 | `2` | **Programs** | Every running program: a pillar as tall as its processor use, red when it shows signs of malware. |
 | `3` | **Files** | Your folders, scanned with ClamAV. A scan sweeps across the sheet; a threat stands out in red. |
 
-Above them, one sentence says whether this computer is all right. Below, the last 24 hours. A click on a thing puts a card at that thing: what it is, and what Foil can do about it.
+Above them, one sentence says whether this computer is all right. Below, the last 24 hours. A click on a thing puts a card at that thing: what it is, and what Foil can do about it. Drag the sheets to turn them, scroll to zoom.
 
 <table>
 <tr>

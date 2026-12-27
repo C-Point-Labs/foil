@@ -2,6 +2,12 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
+## 0.7.0
+
+- The three sheets turn. Drag them to look from any side, from low down or from high up, and scroll or pinch to zoom in on what is under the pointer. Everything can still be clicked from there. In a narrow window, where a scroll moves the page, zooming is Ctrl and scroll.
+- With the keyboard: Ctrl and the arrows turn them, `+` and `-` zoom.
+- **reset view** in the corner, `0`, or a double click beside the sheets puts them back.
+
 ## 0.6.3 (2026-12-27)
 
 - **No threat** on a flagged file: Foil leaves it where it is and stops flagging it, also in later scans. It counts for that one file as it is now: when it changes, or turns up at another place, Foil flags it again. **Undo** takes it back at once, and **Flag again** under **All facts** of the files laid flat does so later.
