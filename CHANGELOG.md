@@ -2,7 +2,7 @@
 
 What is new in Foil, for the people who use it. The newest version is at the top.
 
-## 0.7.0
+## 0.7.0 (2026-12-27)
 
 - The three sheets turn. Drag them to look from any side, from low down or from high up, and scroll or pinch to zoom in on what is under the pointer. Everything can still be clicked from there. In a narrow window, where a scroll moves the page, zooming is Ctrl and scroll.
 - With the keyboard: Ctrl and the arrows turn them, `+` and `-` zoom.
