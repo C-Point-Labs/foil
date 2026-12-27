@@ -575,4 +575,16 @@ mod tests {
         assert_eq!(peak(&[None, None]), None);
         assert_eq!(peak(&[Some(0)]), None);
     }
+
+    #[test]
+    fn the_height_asked_for_has_room_for_every_name() {
+        for lh in [11.0, 13.0, 15.0, 17.0, 20.0, 26.0, 34.0] {
+            LINE.with(|l| l.set(lh));
+            let h = Timeline.fit_height().unwrap_or(0) as f64;
+            for n in 1..=FIT_LANES {
+                let row = rows_in(n, h).4;
+                assert!(row >= lh - 1.0, "{n} lanes, letters {lh} high: {row}");
+            }
+        }
+    }
 }

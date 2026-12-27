@@ -64,6 +64,12 @@ impl Socket {
         self.proto == Proto::Udp && self.remote_port == 0 && self.remote.is_unspecified()
     }
 
+    /// It listens, or takes what anyone sends it (UDP that is connected to
+    /// nobody).
+    pub fn takes_from_anyone(&self) -> bool {
+        self.unconnected_udp() || (self.proto == Proto::Tcp && self.state == 0x0A)
+    }
+
     pub fn is_established(&self) -> bool {
         self.proto == Proto::Tcp && self.state == 0x01
     }
@@ -176,34 +182,15 @@ pub fn parse_proc_net(text: &str, proto: Proto) -> Vec<Socket> {
 }
 
 /// Map socket inodes to (pid, process name) for processes we may inspect.
-fn socket_owners(proc_root: &Path) -> HashMap<u64, (u32, String)> {
+/// Of several that hold one, the latest started counts: the service systemd
+/// opened the port for rather than systemd.
+fn socket_owners(proc_root: &Path, sockets: &[Socket]) -> HashMap<u64, (u32, String)> {
     let mut owners = HashMap::new();
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return owners;
-    };
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        let mut name = None;
-        for fd in fds.flatten() {
-            let Ok(target) = std::fs::read_link(fd.path()) else {
-                continue;
-            };
-            let t = target.to_string_lossy();
-            if let Some(inode) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
-                && let Ok(inode) = inode.parse()
-            {
-                let n = name.get_or_insert_with(|| {
-                    std::fs::read_to_string(entry.path().join("comm"))
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "?".into())
-                });
-                owners.insert(inode, (pid, n.clone()));
-            }
+    for (pid, inodes) in crate::sockets::held(proc_root, sockets) {
+        let name = std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
+            .map_or_else(|_| "?".into(), |s| s.trim().to_string());
+        for inode in inodes {
+            owners.insert(inode, (pid, name.clone()));
         }
     }
     owners
@@ -379,7 +366,8 @@ fn bridge_nets(route: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
-pub fn snapshot_from(proc_root: &Path) -> Snapshot {
+/// Every socket in `/proc/net`, as the kernel lists them.
+pub fn all_sockets(proc_root: &Path) -> Vec<Socket> {
     let mut sockets = Vec::new();
     for (file, proto) in [
         ("tcp", Proto::Tcp),
@@ -391,7 +379,12 @@ pub fn snapshot_from(proc_root: &Path) -> Snapshot {
             sockets.extend(parse_proc_net(&text, proto));
         }
     }
-    let owners = socket_owners(proc_root);
+    sockets
+}
+
+pub fn snapshot_from(proc_root: &Path) -> Snapshot {
+    let mut sockets = all_sockets(proc_root);
+    let owners = socket_owners(proc_root, &sockets);
     let bridges =
         bridge_nets(&std::fs::read_to_string(proc_root.join("net/route")).unwrap_or_default());
     let own = own_addresses(proc_root);

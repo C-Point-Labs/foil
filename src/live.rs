@@ -562,6 +562,7 @@ impl Live {
             let saved = scan::save_report(&report, scope, stopped)
                 .map_err(|e| format!("Could not save the scan result: {e}"));
             crate::beacon::refresh();
+            crate::memory::give_back();
             saved
         };
         if stopped {

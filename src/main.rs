@@ -21,6 +21,7 @@ mod icons;
 mod integrate;
 mod land;
 mod live;
+mod memory;
 mod model;
 mod net;
 mod no_threat;
@@ -34,6 +35,7 @@ mod scan_cache;
 mod settings;
 mod setup;
 mod skipped;
+mod sockets;
 mod status;
 mod steam;
 mod theme;
@@ -176,6 +178,7 @@ fn path_args(raw: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
 }
 
 fn main() -> std::process::ExitCode {
+    memory::few_pools();
     // A file name need not be valid text: the names go on as they are, and
     // the words Foil itself reads as text.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -390,7 +393,7 @@ fn self_check() -> std::process::ExitCode {
     let report = scan::load_report();
     // The same verdict as the window's and the bar's, the firewall and the
     // background watch included.
-    let mut verdict = beacon::verdict(&snap, report.as_ref());
+    let mut verdict = beacon::verdict(&snap, report.as_ref(), &procs::latest());
     // The map is optional: offered, never counted.
     verdict.checks.extend(status::map_check(&geo::db_state()));
     crate::out!("verdict:  {} ({:?})", verdict.headline, verdict.level);

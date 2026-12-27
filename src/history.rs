@@ -19,6 +19,8 @@ pub const WINDOW_SECS: u64 = 24 * 3600;
 pub const BUCKET_SECS: u64 = 360;
 /// At most one connection sample per this many seconds.
 const SAMPLE_EVERY: u64 = 60;
+/// Records older than the window stay in the file for up to this long.
+const SLACK: u64 = 3600;
 /// An open port is re-recorded this often, so a run of sightings with gaps
 /// no longer than `PORT_GAP` counts as "open the whole time".
 const PORT_REFRESH: u64 = 3600;
@@ -189,7 +191,9 @@ impl History {
             h.records.push(r);
             h.records.sort_by_key(Record::t);
             let cutoff = now.saturating_sub(WINDOW_SECS);
-            if h.records.first().is_some_and(|r| r.t() < cutoff) {
+            // Once a day is full, every minute one record grows too old. The
+            // file is written afresh for an hour of those at a time.
+            if h.records.first().is_some_and(|r| r.t() + SLACK < cutoff) {
                 h.records.retain(|r| r.t() >= cutoff);
                 return h.rewrite();
             }
@@ -515,9 +519,9 @@ mod tests {
     fn prunes_old_records_on_write() {
         let (_t, p) = fresh();
         let mut h = History::open(p.clone());
-        h.record_scan(NOW - WINDOW_SECS - 100, 5, 1, 0).unwrap();
-        h.record_signatures(NOW - WINDOW_SECS - 50, NOW - WINDOW_SECS - 60)
-            .unwrap();
+        let old = NOW - WINDOW_SECS - SLACK;
+        h.record_scan(old - 100, 5, 1, 0).unwrap();
+        h.record_signatures(old - 50, old - 60).unwrap();
         h.record_scan(NOW, 7, 2, 1).unwrap();
         let back = History::open(p.clone());
         assert_eq!(back.records().len(), 1);
@@ -537,6 +541,27 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn a_full_day_is_not_written_afresh_every_minute() {
+        use std::os::unix::fs::MetadataExt;
+        let (_t, p) = fresh();
+        let mut h = History::open(p.clone());
+        let minute = |h: &mut History, t: u64| h.record_connections(t, 1, &[]).unwrap();
+        let start = NOW - WINDOW_SECS;
+        minute(&mut h, start);
+        minute(&mut h, start + 60);
+        let file = std::fs::metadata(&p).unwrap().ino();
+        // Older than the window by now: left out of what is shown, still in
+        // the same file.
+        minute(&mut h, NOW + 600);
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), file);
+        let shown = h.timeline(NOW + 600).connections;
+        assert_eq!(shown.iter().flatten().count(), 1);
+        minute(&mut h, NOW + SLACK + 61);
+        assert_ne!(std::fs::metadata(&p).unwrap().ino(), file);
+        assert_eq!(h.records().len(), 2);
     }
 
     #[test]
@@ -565,7 +590,7 @@ mod tests {
         let (_t, p) = fresh();
         let mut window = History::open(p.clone());
         window
-            .record_connections(NOW - WINDOW_SECS - 500, 3, &[])
+            .record_connections(NOW - WINDOW_SECS - SLACK - 500, 3, &[])
             .unwrap();
         window.record_connections(NOW - 600, 4, &[]).unwrap();
 

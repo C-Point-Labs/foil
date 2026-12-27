@@ -123,11 +123,24 @@ pub struct Firewall {
 /// The firewall of this machine. "On" only when ufw is both set to on and
 /// was actually loaded: a firewall that is configured but not running
 /// protects nothing, and Foil must not say it does.
+///
+/// One look at the machine asks this more than once (the network, the
+/// verdict, what can be blocked): within `SAME_LOOK` the answer is the same.
 pub fn read() -> Firewall {
+    let mut last = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, fw)) = last.as_ref()
+        && at.elapsed() < SAME_LOOK
+    {
+        return fw.clone();
+    }
     let mut fw = read_from(Path::new("/"));
     fw.status = settle(fw.status, &running());
+    *last = Some((Instant::now(), fw.clone()));
     fw
 }
+
+const SAME_LOOK: Duration = Duration::from_secs(1);
+static READ: Mutex<Option<(Instant, Firewall)>> = Mutex::new(None);
 
 /// What ufw's files say, held against the firewall services that run. When
 /// ufw is not the one at work and another firewall is, that one counts: a
@@ -200,8 +213,9 @@ fn allowed(request: &Request, status: Status) -> Result<(), String> {
     }
 }
 
-/// Forget what `running` remembered: the firewall was just changed.
+/// Forget what `read` and `running` remembered: the firewall was just changed.
 fn forget_loaded() {
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 

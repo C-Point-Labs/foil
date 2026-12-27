@@ -1585,7 +1585,10 @@ fn run_in(
         .then(|| crate::scan_cache::signature_version(engine))
         .flatten();
     let cache = match (&version, reach.full) {
-        (Some(v), false) => crate::scan_cache::ScanCache::load(cache_path, v),
+        (Some(v), false) => {
+            let files = listing.files.iter().map(|(p, _)| p.as_path());
+            crate::scan_cache::ScanCache::load_for(cache_path, v, files)
+        }
         _ => Default::default(),
     };
     let bytes_total = listing.files.iter().map(|(_, s)| s.size).sum();

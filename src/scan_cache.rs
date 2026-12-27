@@ -33,6 +33,7 @@
 //! the whole file) is void as a whole.
 
 use crate::folders::FileStamp;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -104,19 +105,45 @@ pub struct ScanCache {
     entries: HashMap<Vec<u8>, (FileStamp, Mark)>,
 }
 
-fn read_entries(path: &Path) -> HashMap<Vec<u8>, (FileStamp, Mark)> {
-    let mut entries = HashMap::new();
-    let Ok(bytes) = std::fs::read(path) else {
-        return entries;
+/// Go through the record line by line, without ever holding all of it: a
+/// record of a whole home folder is tens of megabytes. Nothing when it is
+/// missing or in another format.
+fn each_line(path: &Path, mut f: impl FnMut(&[u8])) {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
     };
-    let mut lines = bytes.split(|b| *b == b'\n');
-    if lines.next().unwrap_or_default() != MAGIC.as_bytes() {
-        return entries;
+    let mut file = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        if !matches!(file.read_until(b'\n', &mut line), Ok(1..)) {
+            return;
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        if std::mem::take(&mut first) {
+            if text != MAGIC.as_bytes() {
+                return;
+            }
+        } else {
+            f(text);
+        }
     }
+}
+
+/// The files on record that `wanted` says yes to, by path.
+fn read_entries(
+    path: &Path,
+    wanted: impl Fn(&[u8]) -> bool,
+) -> HashMap<Vec<u8>, (FileStamp, Mark)> {
+    let mut entries = HashMap::new();
     // A handful of versions for all the lines: each is kept once.
     let mut versions: Vec<Arc<str>> = Vec::new();
-    for line in lines {
-        if let Some((p, s, day, v)) = parse_line(line) {
+    each_line(path, |line| {
+        if let Some((p, s, day, v)) = parse_line(line)
+            && wanted(&p)
+        {
             let signatures = match versions.iter().find(|k| &***k == v) {
                 Some(k) => k.clone(),
                 None => {
@@ -124,21 +151,37 @@ fn read_entries(path: &Path) -> HashMap<Vec<u8>, (FileStamp, Mark)> {
                     versions[versions.len() - 1].clone()
                 }
             };
-            if entries.len() < MAX_ENTRIES || entries.contains_key(&p) {
-                entries.insert(p, (s, Mark { day, signatures }));
+            if entries.len() < MAX_ENTRIES || entries.contains_key(&*p) {
+                entries.insert(p.into_owned(), (s, Mark { day, signatures }));
             }
         }
-    }
+    });
     entries
 }
 
 impl ScanCache {
     /// The record at `path`, to be asked about signatures `version`. Empty
     /// when it is missing, unreadable or in an older format.
+    #[cfg(test)]
     pub fn load(path: &Path, version: &str) -> ScanCache {
         ScanCache {
             version: version.to_string(),
-            entries: read_entries(path),
+            entries: read_entries(path, |_| true),
+        }
+    }
+
+    /// The same, of these files only: a file that just arrived is one line
+    /// of a record of tens of thousands.
+    pub fn load_for<'a>(
+        path: &Path,
+        version: &str,
+        files: impl IntoIterator<Item = &'a Path>,
+    ) -> ScanCache {
+        let files: std::collections::HashSet<&[u8]> =
+            (files.into_iter().map(|p| p.as_os_str().as_bytes())).collect();
+        ScanCache {
+            version: version.to_string(),
+            entries: read_entries(path, |p| files.contains(p)),
         }
     }
 
@@ -247,16 +290,21 @@ pub struct Standing {
 }
 
 pub fn standing(path: &Path, version: Option<&str>) -> Standing {
-    let mut entries = read_entries(path);
-    entries.retain(|_, (_, m)| !m.signatures.starts_with(CUT_SHORT));
+    use std::hash::{BuildHasher, RandomState};
+    // Per file only whether it counts and is current; a later line for the
+    // same file wins.
+    let key = RandomState::new();
+    let mut files: HashMap<u64, (bool, bool)> = HashMap::new();
+    each_line(path, |line| {
+        if let Some((p, _, _, v)) = parse_line(line) {
+            let how = (!v.starts_with(CUT_SHORT), Some(v) == version);
+            files.insert(key.hash_one(&*p), how);
+        }
+    });
+    let clean = files.values().filter(|(clean, _)| *clean);
     Standing {
-        files: entries.len(),
-        current: version.map_or(0, |v| {
-            entries
-                .values()
-                .filter(|(_, m)| &*m.signatures == v)
-                .count()
-        }),
+        files: clean.clone().count(),
+        current: clean.filter(|(_, current)| *current).count(),
     }
 }
 
@@ -272,32 +320,23 @@ pub fn clear(path: &Path) -> std::io::Result<()> {
 /// it is in now, whichever signatures that was with. Reads the record line
 /// by line and keeps nothing: for a question about one file.
 pub fn knows(cache: &Path, path: &Path) -> bool {
-    use std::io::BufRead;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    let Ok(file) = std::fs::File::open(cache) else {
         return false;
     };
     let now = FileStamp::of(&meta);
     let want = path.as_os_str().as_bytes();
-    let mut lines = std::io::BufReader::new(file).split(b'\n');
-    match lines.next() {
-        Some(Ok(header)) if header == MAGIC.as_bytes() => {}
-        _ => return false,
-    }
     // A path with a backslash or a newline is written differently.
     let plain = !want.iter().any(|b| matches!(b, b'\\' | b'\n'));
     // A later line for the same file wins.
     let mut known = false;
-    for line in lines.map_while(Result::ok) {
+    each_line(cache, |line| {
         if (!plain || line.ends_with(want))
-            && let Some((p, s, _, v)) = parse_line(&line)
-            && p == want
+            && let Some((p, s, _, v)) = parse_line(line)
+            && *p == *want
         {
             known = s == now && !v.starts_with(CUT_SHORT);
         }
-    }
+    });
     known
 }
 
@@ -383,14 +422,11 @@ pub fn merge_at<'a>(
                 .open(path)?
                 .write_all(&out);
         }
-        let kept = if same_format {
-            read_entries(path)
-        } else {
-            HashMap::new()
-        };
         let clean: Vec<(&[u8], FileStamp)> = clean.into_iter().collect();
         let waiting: Vec<(&[u8], FileStamp, Mark)> = waiting.into_iter().collect();
         let roots: Vec<&[u8]> = replaced.iter().map(|r| r.as_os_str().as_bytes()).collect();
+        // What this scan went through makes way for what it found.
+        let kept = read_entries(path, |p| !roots.iter().any(|r| inside(p, r)));
         let mut out = format!("{MAGIC}\n").into_bytes();
         let mut written: std::collections::HashSet<&[u8]> = Default::default();
         // A file listed twice (two targets hold it) is written once.
@@ -408,7 +444,7 @@ pub fn merge_at<'a>(
             if written.len() >= MAX_ENTRIES {
                 break;
             }
-            if !roots.iter().any(|r| inside(p, r)) && written.insert(&p[..]) {
+            if written.insert(&p[..]) {
                 write_line(&mut out, p, s, m.day, &m.signatures);
             }
         }
@@ -416,23 +452,8 @@ pub fn merge_at<'a>(
     })
 }
 
-fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp, u32, &str)> {
-    let mut parts = line.splitn(10, |b| *b == b' ');
-    let mut word = || std::str::from_utf8(parts.next()?).ok();
-    let size = word()?.parse().ok()?;
-    let mtime = word()?.parse().ok()?;
-    let nsec = word()?.parse().ok()?;
-    let ino = word()?.parse().ok()?;
-    let ctime = word()?.parse().ok()?;
-    let ctime_nsec = word()?.parse().ok()?;
-    let exec = match word()? {
-        "0" => false,
-        "1" => true,
-        _ => return None,
-    };
-    let day = word()?.parse().ok()?;
-    let signatures = word()?;
-    let raw = parts.next()?;
+/// A path as it was before `write_line` wrote it.
+fn unescaped(raw: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -451,6 +472,31 @@ fn parse_line(line: &[u8]) -> Option<(Vec<u8>, FileStamp, u32, &str)> {
             }
         }
     }
+    p
+}
+
+fn parse_line(line: &[u8]) -> Option<(Cow<'_, [u8]>, FileStamp, u32, &str)> {
+    let mut parts = line.splitn(10, |b| *b == b' ');
+    let mut word = || std::str::from_utf8(parts.next()?).ok();
+    let size = word()?.parse().ok()?;
+    let mtime = word()?.parse().ok()?;
+    let nsec = word()?.parse().ok()?;
+    let ino = word()?.parse().ok()?;
+    let ctime = word()?.parse().ok()?;
+    let ctime_nsec = word()?.parse().ok()?;
+    let exec = match word()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let day = word()?.parse().ok()?;
+    let signatures = word()?;
+    let raw = parts.next()?;
+    let p = if raw.contains(&b'\\') {
+        Cow::Owned(unescaped(raw))
+    } else {
+        Cow::Borrowed(raw)
+    };
     (!p.is_empty() && !signatures.is_empty()).then_some((
         p,
         FileStamp {
@@ -508,6 +554,31 @@ mod tests {
             ctime_nsec: 6,
             exec: false,
         }
+    }
+
+    #[test]
+    fn a_scan_of_one_file_takes_only_that_file_from_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scan-cache");
+        let odd = "/d/odd\nname\\x";
+        let files = [
+            (&b"/d/a.pdf"[..], stamp(10, 100)),
+            (&b"/d/b.pdf"[..], stamp(20, 100)),
+            (odd.as_bytes(), stamp(3, 7)),
+        ];
+        merge(&p, "1.5.5/1", &[], files).unwrap();
+        // Scanned again since: the later line counts.
+        merge(&p, "1.5.5/1", &[], [(&b"/d/a.pdf"[..], stamp(11, 200))]).unwrap();
+        let some = [Path::new("/d/a.pdf"), Path::new(odd), Path::new("/d/new")];
+        let c = ScanCache::load_for(&p, "1.5.5/1", some);
+        assert_eq!(c.len(), 2);
+        assert!(c.unchanged(Path::new("/d/a.pdf"), &stamp(11, 200)));
+        assert!(!c.unchanged(Path::new("/d/a.pdf"), &stamp(10, 100)));
+        assert!(c.unchanged(Path::new(odd), &stamp(3, 7)));
+        // The settings count every file once.
+        let all = standing(&p, Some("1.5.5/1"));
+        assert_eq!((all.files, all.current), (3, 3));
+        assert_eq!(standing(&p, Some("1.5.5/2")).current, 0);
     }
 
     #[test]

@@ -179,6 +179,13 @@ mod imp {
         /// A drag is turning the drawing: what passes under the pointer
         /// meanwhile is not pointed at.
         pub turning: Cell<bool>,
+        /// When what moves was last drawn (microseconds), and the time it was
+        /// drawn at (`moment`).
+        pub clock: Cell<(i64, i64)>,
+        /// How many frames of what moves were drawn, up to `A_SECOND`.
+        pub frames: Cell<u32>,
+        /// The processor does the drawing (`drawn_by_processor`).
+        pub heavy: Cell<bool>,
         /// The next frame of what moves is on its way.
         pub next: std::cell::Cell<bool>,
     }
@@ -207,6 +214,7 @@ mod imp {
             };
             if self.fit.get() {
                 let h = p.fit_height().unwrap_or(FIT_MIN);
+                self.asked.set((for_size, h));
                 return (h, h, -1, -1);
             }
             if for_size < 0 {
@@ -260,11 +268,23 @@ mod imp {
             );
             // A window nobody sees gets no frames, so this stops by itself
             // there and goes on when it is seen again.
+            // While the person works in another window it holds still as it
+            // is: a picture that moves for nobody costs power all the same.
+            // It goes on from there when Foil is in front again. Without a
+            // graphics card it holds still after a second.
+            let front = in_front(&obj) && !self.heavy.get();
             if super::super::animations()
                 && !saving_power()
-                && painter.motion(snapshot, super::super::now_us())
+                && painter.motion(snapshot, self.moment(super::super::now_us(), front))
+                && front
                 && !self.next.replace(true)
             {
+                if self.frames.get() < A_SECOND {
+                    self.frames.set(self.frames.get() + 1);
+                    if self.frames.get() == A_SECOND {
+                        self.heavy.set(drawn_by_processor(&obj));
+                    }
+                }
                 let weak = obj.downgrade();
                 glib::timeout_add_local_once(MOTION_FRAME, move || {
                     if let Some(c) = weak.upgrade() {
@@ -280,6 +300,11 @@ mod imp {
     }
 
     impl Canvas {
+        fn moment(&self, now: i64, moving: bool) -> i64 {
+            self.clock.set(passed(self.clock.get(), now, moving));
+            self.clock.get().1
+        }
+
         /// Draw the view: its picture as a texture, its labels as a node,
         /// and where a click lands.
         fn paint(
@@ -371,8 +396,7 @@ mod imp {
                 glib::idle_add_local_once(move || f());
             }
             // Label sizes or counts changed what this view needs: measure again.
-            let (fw, fh) = self.asked.get();
-            if !self.fit.get() && fw > 0 && painter.height_for(fw) != fh {
+            if outgrown(painter.as_ref(), self.fit.get(), self.asked.get()) {
                 obj.queue_resize();
             }
             Some(Kept {
@@ -384,10 +408,75 @@ mod imp {
     }
 }
 
+/// Whether a view needs another height than it asked for, now that it is
+/// drawn. `asked` is the width it was asked at, and the height it gave. The
+/// first drawing is what tells how tall the letters are, so the height asked
+/// before it can be wrong, also for a view that fills the window (`fit`).
+fn outgrown(p: &dyn Painter, fit: bool, (width, height): (i32, i32)) -> bool {
+    if fit {
+        p.fit_height().is_some_and(|h| h != height)
+    } else {
+        width > 0 && p.height_for(width) != height
+    }
+}
+
 /// How long one frame of what moves by itself stays: about 30 a second,
 /// whatever the screen could do. The light along a thread covers three
 /// pixels in that time.
 const MOTION_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+/// A longer time than this between two frames was a pause.
+const LONGEST_FRAME_US: i64 = 100_000;
+
+/// The clock what moves is drawn by, from (when it was last read, what it
+/// said) to the same for `now`. It runs only while the picture moves, so
+/// after a pause everything goes on from where it was.
+fn passed((last, at): (i64, i64), now: i64, moving: bool) -> (i64, i64) {
+    let gone = (now - last).clamp(0, LONGEST_FRAME_US);
+    (now, if moving { at + gone } else { at })
+}
+
+/// The window this is in is the one the person works in.
+fn in_front(c: &Canvas) -> bool {
+    c.root()
+        .and_downcast::<gtk::Window>()
+        .is_some_and(|w| w.is_active())
+}
+
+/// So many frames of what moves are about a second.
+const A_SECOND: u32 = 30;
+
+/// Whether the processor draws the window, for want of a graphics card (as in
+/// a virtual machine) or of a driver for it. What moves would then keep half
+/// a core busy. Known only once something was drawn.
+fn drawn_by_processor(c: &Canvas) -> bool {
+    let cairo = c
+        .native()
+        .and_then(|n| n.renderer())
+        .is_some_and(|r| r.type_().name() == "GskCairoRenderer");
+    cairo || software_threads(std::path::Path::new("/proc/self/task"))
+}
+
+/// Mesa draws without a graphics card in threads of this name. They can be
+/// there unused beside a card, so they must have done something.
+fn software_threads(tasks: &std::path::Path) -> bool {
+    let spent = |task: std::path::PathBuf| -> Option<u64> {
+        let name = std::fs::read_to_string(task.join("comm")).ok()?;
+        if !name.starts_with("llvmpipe") {
+            return None;
+        }
+        let time = std::fs::read_to_string(task.join("schedstat")).ok()?;
+        time.split(' ').next()?.parse().ok()
+    };
+    let all: u64 = std::fs::read_dir(tasks)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|t| spent(t.path()))
+        .sum();
+    all > SPENT_DRAWING_NS
+}
+
+const SPENT_DRAWING_NS: u64 = 50_000_000;
 
 /// The computer is saving power: then nothing moves by itself.
 fn saving_power() -> bool {
@@ -946,5 +1035,86 @@ pub mod pen {
         cr.set_line_width(1.0);
         cr.rectangle(x.round() + 0.5, y.round() + 0.5, w.round(), h.round());
         let _ = cr.stroke();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A view that fills the window at a height of its own, which its first
+    /// drawing can change.
+    struct Growing(Cell<i32>);
+
+    impl Painter for Growing {
+        fn height_for(&self, _width: i32) -> i32 {
+            self.0.get()
+        }
+        fn fit_height(&self) -> Option<i32> {
+            Some(self.0.get())
+        }
+        fn draw(&self, _: &App, _: &cairo::Context, _: f64, _: f64, _: &mut Out) {}
+    }
+
+    /// A view that takes whatever room there is.
+    struct Filling;
+
+    impl Painter for Filling {
+        fn height_for(&self, width: i32) -> i32 {
+            width
+        }
+        fn draw(&self, _: &App, _: &cairo::Context, _: f64, _: f64, _: &mut Out) {}
+    }
+
+    #[test]
+    fn what_moves_goes_on_from_where_it_was_after_a_pause() {
+        let start = passed((0, 0), 50_000_000, true);
+        let next = passed(start, 50_033_000, true);
+        assert_eq!(next.1 - start.1, 33_000);
+        // In another window for a minute, with a drawing now and then.
+        let away = passed(next, 80_000_000, false);
+        let away = passed(away, 110_000_000, false);
+        assert_eq!(away.1, next.1);
+        assert_eq!(passed(away, 110_033_000, true).1 - next.1, 33_000);
+        // Hidden meanwhile, so it was not drawn at all: no leap either.
+        let back = passed(next, 900_000_000, true);
+        assert_eq!(back.1 - next.1, LONGEST_FRAME_US);
+    }
+
+    #[test]
+    fn a_window_drawn_by_the_processor_is_known_by_its_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let thread = |id: &str, name: &str, ms: u64| {
+            let t = dir.path().join(id);
+            std::fs::create_dir_all(&t).unwrap();
+            std::fs::write(t.join("comm"), format!("{name}\n")).unwrap();
+            std::fs::write(t.join("schedstat"), format!("{} 12 3\n", ms * 1_000_000)).unwrap();
+        };
+        assert!(!software_threads(dir.path()));
+        // Foil's own work, and a software renderer that is there unused.
+        thread("1", "foil", 9000);
+        thread("2", "llvmpipe-0", 0);
+        thread("3", "llvmpipe-1", 2);
+        assert!(!software_threads(dir.path()));
+        thread("2", "llvmpipe-0", 40);
+        thread("3", "llvmpipe-1", 40);
+        assert!(software_threads(dir.path()));
+        assert!(!software_threads(&dir.path().join("none")));
+    }
+
+    #[test]
+    fn a_view_that_grew_is_measured_again() {
+        let p = Growing(Cell::new(200));
+        for fit in [true, false] {
+            p.0.set(200);
+            assert!(!outgrown(&p, fit, (900, 200)), "fit {fit}: nothing changed");
+            p.0.set(212);
+            assert!(outgrown(&p, fit, (900, 200)), "fit {fit}: it needs more");
+            assert!(!outgrown(&p, fit, (900, 212)), "fit {fit}: asked again");
+        }
+        // Filling the window, a view can be asked without a width.
+        assert!(outgrown(&p, true, (-1, 200)));
+        assert!(!outgrown(&p, false, (0, 0)), "never asked");
+        assert!(!outgrown(&Filling, true, (900, FIT_MIN)));
     }
 }

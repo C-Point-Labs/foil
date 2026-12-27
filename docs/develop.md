@@ -56,6 +56,7 @@ Overrides for testing:
 | `src/quarantine.rs` | The quarantine folder and its index: move, put back, delete |
 | `src/folders.rs` | The scan list and file counts per folder |
 | `src/net.rs` | `/proc/net` parsing and socket → process mapping |
+| `src/sockets.rs` | Which process holds which socket: remembered between looks and checked again, instead of read from every open file each time |
 | `src/procs.rs` | The running programs and their signs of malware; `--processes` |
 | `src/firewall.rs` | Reading ufw; Foil's own rules; the helper's digest |
 | `src/unit.rs` | The systemd service a program runs in |
@@ -75,6 +76,7 @@ Overrides for testing:
 | `src/desk.rs` | Desktop notifications and opening the window from a process that has none |
 | `src/integrate.rs` | Foil's place in the desktop: the file manager entries, the bar's mark, the watch (`integrations/` holds their files) |
 | `src/settings.rs` | Settings, from `settings.json` |
+| `src/memory.rs` | Giving memory back to the system after a scan |
 | `src/status.rs` | The checks behind the verdict, each with its fix; the one-line verdict, and `--self-check` |
 | `src/setup.rs` | Setting up from the window in the background: the city database, the helper's software requests, and how far each got |
 | `src/update.rs` | Updating from the window: asking GitHub for the newest, `foil --update` in the background step by step, opening the new Foil |
@@ -90,7 +92,7 @@ Overrides for testing:
 | `src/ui/attention.rs` | What needs attention, the verdict line, the review |
 | `src/ui/strata.rs` | The stage: files, programs and network as three sheets |
 | `src/ui/timeline.rs` | The last 24 hours |
-| `src/ui/canvas.rs`, `fit.rs`, `glyph.rs` | Drawing (kept as a texture until something changes; what moves is laid over it), sizes, Foil's icons |
+| `src/ui/canvas.rs`, `fit.rs`, `glyph.rs` | Drawing (kept as a texture until something changes; what moves is laid over it, and holds still while another window is in front or the processor does the drawing), sizes, Foil's icons |
 | `src/ui/prefs.rs` | The settings sheet |
 | `src/ui/foot.rs` | The foot of Foil's own settings: updating, and the way to About and to removing it |
 | `src/ui/remove.rs` | The dialog that removes Foil |

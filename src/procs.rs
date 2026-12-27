@@ -19,9 +19,11 @@
 //! everyone in this process (the window, the bar's status, the background
 //! watch).
 
+use crate::net::{Proto, Socket};
 use crate::quarantine::Held;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -898,8 +900,7 @@ pub fn read(proc: &Path, pid: u32, own_ns: Option<&str>) -> Option<Raw> {
             .flatten()
             .filter_map(|e| {
                 let fd = e.file_name().to_string_lossy().parse().ok()?;
-                let inode = socket_inode(&std::fs::read_link(e.path()).ok()?.to_string_lossy())?;
-                Some((fd, inode))
+                Some((fd, crate::sockets::inode_of(&e.path())?))
             })
             .collect();
         (
@@ -933,39 +934,18 @@ pub fn read(proc: &Path, pid: u32, own_ns: Option<&str>) -> Option<Raw> {
     })
 }
 
-fn socket_inode(link: &str) -> Option<u64> {
-    link.strip_prefix("socket:[")?
-        .strip_suffix(']')?
-        .parse()
-        .ok()
-}
-
 fn comm(proc: &Path, pid: u32) -> Option<String> {
     std::fs::read_to_string(proc.join(pid.to_string()).join("comm"))
         .ok()
         .map(|s| s.trim().to_string())
 }
 
-/// Every socket inode a process holds.
-fn sockets_of(proc: &Path, pid: u32) -> Vec<u64> {
-    std::fs::read_dir(proc.join(pid.to_string()).join("fd"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter_map(|t| socket_inode(&t.to_string_lossy()))
-        .collect()
-}
-
 /// Connected TCP sockets to another computer, by inode.
-fn remotes(proc: &Path) -> HashMap<u64, String> {
-    let mut out = HashMap::new();
-    for (file, proto) in [
-        ("tcp", crate::net::Proto::Tcp),
-        ("tcp6", crate::net::Proto::Tcp),
-    ] {
-        let text = std::fs::read_to_string(proc.join("net").join(file)).unwrap_or_default();
-        for s in crate::net::parse_proc_net(&text, proto) {
+fn remotes(sockets: &[Socket]) -> HashMap<u64, String> {
+    sockets
+        .iter()
+        .filter(|s| s.is_established())
+        .filter_map(|s| {
             let ip = match s.remote {
                 std::net::IpAddr::V6(v6) => v6
                     .to_ipv4_mapped()
@@ -973,12 +953,10 @@ fn remotes(proc: &Path) -> HashMap<u64, String> {
                     .unwrap_or(s.remote),
                 v4 => v4,
             };
-            if s.is_established() && !ip.is_loopback() && !ip.is_unspecified() {
-                out.insert(s.inode, crate::net::fmt_addr(&ip, s.remote_port));
-            }
-        }
-    }
-    out
+            (!ip.is_loopback() && !ip.is_unspecified())
+                .then(|| (s.inode, crate::net::fmt_addr(&ip, s.remote_port)))
+        })
+        .collect()
 }
 
 /// What a process has open to the network, by socket inode.
@@ -988,24 +966,15 @@ enum Open {
     Udp,
 }
 
-fn open_sockets(proc: &Path) -> HashMap<u64, Open> {
-    use crate::net::Proto;
+fn open_sockets(sockets: &[Socket]) -> HashMap<u64, Open> {
     let mut out = HashMap::new();
-    for (file, proto) in [
-        ("tcp", Proto::Tcp),
-        ("tcp6", Proto::Tcp),
-        ("udp", Proto::Udp),
-        ("udp6", Proto::Udp),
-    ] {
-        let text = std::fs::read_to_string(proc.join("net").join(file)).unwrap_or_default();
-        for s in crate::net::parse_proc_net(&text, proto) {
-            if s.is_listening() {
-                let at = crate::net::fmt_addr(&s.local, s.local_port);
-                let port = format!("{} {at}", proto.label().to_lowercase());
-                out.insert(s.inode, Open::Port(port));
-            } else if proto == Proto::Udp {
-                out.insert(s.inode, Open::Udp);
-            }
+    for s in sockets {
+        if s.is_listening() {
+            let at = crate::net::fmt_addr(&s.local, s.local_port);
+            let port = format!("{} {at}", s.proto.label().to_lowercase());
+            out.insert(s.inode, Open::Port(port));
+        } else if s.proto == Proto::Udp {
+            out.insert(s.inode, Open::Udp);
         }
     }
     out
@@ -1013,13 +982,29 @@ fn open_sockets(proc: &Path) -> HashMap<u64, Open> {
 
 /// The processes below `pid`, nearest first.
 pub fn below(pid: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
+    below_in(pid, &started_by(parents))
+}
+
+/// The processes each one started, from the parent of each.
+fn started_by(parents: &HashMap<u32, u32>) -> HashMap<u32, Vec<u32>> {
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, up) in parents {
+        out.entry(*up).or_default().push(*pid);
+    }
+    out
+}
+
+fn below_in(pid: u32, started: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
+    let mut seen = HashSet::from([pid]);
     let mut from = vec![pid];
     while !from.is_empty() {
-        let mut next: Vec<u32> = parents
+        let mut next: Vec<u32> = from
             .iter()
-            .filter(|(p, up)| from.contains(up) && **p != pid && !out.contains(p))
-            .map(|(p, _)| *p)
+            .filter_map(|p| started.get(p))
+            .flatten()
+            .copied()
+            .filter(|p| seen.insert(*p))
             .collect();
         next.sort_unstable();
         out.extend(&next);
@@ -1030,46 +1015,79 @@ pub fn below(pid: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
 
 /// The files installed packages put in the system folders, from pacman's
 /// own list. `None` on a system without pacman.
+///
+/// A desktop has some 300,000 of them, which as text take tens of megabytes
+/// for as long as Foil runs. Foil only ever asks whether one path is there,
+/// so it keeps a 64-bit hash of each, sorted. The hash is keyed with numbers
+/// drawn when the list is read: nobody can make up a path that passes for
+/// one in a package.
 pub struct Packages {
-    files: HashSet<Box<str>>,
+    key: RandomState,
+    files: Vec<u64>,
 }
 
 impl Packages {
     pub fn load(db: &Path) -> Option<Packages> {
-        let mut files = HashSet::new();
+        use std::io::Read;
+        let key = RandomState::new();
+        let mut files = Vec::new();
+        // One buffer for every list, and one for a path.
+        let mut text = Vec::new();
         for entry in std::fs::read_dir(db).ok()?.flatten() {
-            let Ok(text) = std::fs::read_to_string(entry.path().join("files")) else {
+            text.clear();
+            if std::fs::File::open(entry.path().join("files"))
+                .and_then(|mut f| f.read_to_end(&mut text))
+                .is_err()
+            {
                 continue;
-            };
+            }
             let mut listing = false;
-            for line in text.lines() {
-                if line.starts_with('%') {
-                    listing = line == "%FILES%";
+            for line in text.split(|b| *b == b'\n') {
+                if line.starts_with(b"%") {
+                    listing = line == b"%FILES%";
                     continue;
                 }
-                if listing
-                    && !line.ends_with('/')
-                    && (line.starts_with("usr/bin/")
-                        || line.starts_with("usr/lib/")
-                        || line.starts_with("usr/lib32/")
-                        || line.starts_with("usr/libexec/")
-                        || line.starts_with("usr/sbin/")
-                        || line.starts_with("usr/share/"))
-                {
-                    files.insert(format!("/{line}").into_boxed_str());
+                if listing && !line.ends_with(b"/") && in_system_folders(line) {
+                    files.push(key.hash_one(line));
                 }
             }
         }
-        (!files.is_empty()).then_some(Packages { files })
+        files.sort_unstable();
+        files.dedup();
+        files.shrink_to_fit();
+        (!files.is_empty()).then_some(Packages { key, files })
     }
 
     pub fn has(&self, path: &str) -> bool {
-        self.files.contains(path)
+        let there = |path: &str| {
+            path.strip_prefix('/').is_some_and(|p| {
+                self.files
+                    .binary_search(&self.key.hash_one(p.as_bytes()))
+                    .is_ok()
+            })
+        };
+        there(path)
             // /usr/sbin is a link to /usr/bin on Arch.
             || path
                 .strip_prefix("/usr/sbin/")
-                .is_some_and(|rest| self.files.contains(format!("/usr/bin/{rest}").as_str()))
+                .is_some_and(|rest| there(&format!("/usr/bin/{rest}")))
     }
+}
+
+/// Where programs are, as pacman writes it: without the first slash.
+fn in_system_folders(path: &[u8]) -> bool {
+    path.strip_prefix(b"usr/").is_some_and(|rest| {
+        [
+            &b"bin/"[..],
+            b"lib/",
+            b"lib32/",
+            b"libexec/",
+            b"sbin/",
+            b"share/",
+        ]
+        .iter()
+        .any(|dir| rest.starts_with(dir))
+    })
 }
 
 fn package_db() -> PathBuf {
@@ -1112,8 +1130,10 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
     let packages = packages();
     let has = |p: &str| packages.as_ref().is_some_and(|k| k.has(p));
     let packaged: Option<&dyn Fn(&str) -> bool> = packages.as_ref().map(|_| &has as _);
-    let remote = remotes(proc);
-    let open = open_sockets(proc);
+    let network = crate::net::all_sockets(proc);
+    let remote = remotes(&network);
+    let open = open_sockets(&network);
+    let holds = crate::sockets::held(proc, &network);
     let quarantine = crate::quarantine::Quarantine::default().lookup();
     let home = crate::headless::home();
     let cx = Ctx {
@@ -1152,14 +1172,14 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             parents.push(format!("{} ({})", p.name, p.pid));
             up = p.ppid;
         }
-        let sockets = sockets_of(proc, r.pid);
+        let sockets = holds.get(&r.pid).map_or(&[][..], |v| v);
         let mut remotes: Vec<String> = sockets
             .iter()
             .filter_map(|i| remote.get(i).cloned())
             .collect();
         let mut ports = Vec::new();
         let mut udp = 0;
-        for i in &sockets {
+        for i in sockets {
             match open.get(i) {
                 Some(Open::Port(p)) => ports.push(p.clone()),
                 Some(Open::Udp) => udp += 1,
@@ -1217,12 +1237,13 @@ pub fn look(proc: &Path, expected: &BTreeSet<String>, now: u64) -> Report {
             (p.pid, c)
         })
         .collect();
+    let started = started_by(&up);
     for p in &mut programs {
         // Everything is below the user's systemd: that says nothing.
         if p.name == "systemd" {
             continue;
         }
-        p.children = below(p.pid, &up)
+        p.children = below_in(p.pid, &started)
             .iter()
             .filter_map(|c| child.get(c).cloned())
             .take(MAX_CHILDREN)
@@ -1435,12 +1456,16 @@ pub const FRESH: Duration = Duration::from_secs(5);
 /// The latest look at the running programs, taken again when it is older
 /// than `FRESH` or `forget` was called.
 pub fn latest() -> Report {
-    static CACHE: Mutex<Option<(Instant, Report)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    latest_within(FRESH)
+}
+
+/// The same, but a look up to `age` old will do.
+pub fn latest_within(age: Duration) -> Report {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let stale = FORGET.swap(false, std::sync::atomic::Ordering::Relaxed);
-    if let Some((at, r)) = c.as_ref()
+    if let Some((at, r)) = last.as_ref()
         && !stale
-        && at.elapsed() < FRESH
+        && at.elapsed() < age
     {
         return r.clone();
     }
@@ -1449,8 +1474,7 @@ pub fn latest() -> Report {
         &crate::expected::load_from(&expected_path()),
         crate::scan::now(),
     );
-    *c = Some((Instant::now(), r.clone()));
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = r.clone();
+    *last = Some((Instant::now(), r.clone()));
     r
 }
 
@@ -1478,18 +1502,12 @@ pub fn shown() -> Report {
     if LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
         return latest();
     }
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.as_ref().map(|(_, r)| r.clone()).unwrap_or_default()
 }
 
-/// What the last look found, for `shown`.
-static LAST: Mutex<Report> = Mutex::new(Report {
-    time: 0,
-    running: 0,
-    partly: 0,
-    programs: Vec::new(),
-    preload_all: Vec::new(),
-    packages: false,
-});
+/// What the last look found, and when that was.
+static LAST: Mutex<Option<(Instant, Report)>> = Mutex::new(None);
 
 /// Mark a program as expected, or flag it again.
 pub fn set_expected(identity: &str, expected: bool) -> Result<(), String> {

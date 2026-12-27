@@ -109,7 +109,11 @@ pub struct Status {
 
 /// The verdict as every Foil gives it: the window's checks and the
 /// background watch's.
-pub fn verdict(snap: &Snapshot, report: Option<&ScanReport>) -> Verdict {
+pub fn verdict(
+    snap: &Snapshot,
+    report: Option<&ScanReport>,
+    programs: &crate::procs::Report,
+) -> Verdict {
     let v = status::evaluate(
         scan::detect_engine(),
         scan::signature_age(),
@@ -120,10 +124,9 @@ pub fn verdict(snap: &Snapshot, report: Option<&ScanReport>) -> Verdict {
     );
     let mut checks = v.checks;
     checks.push(status::watch_check(crate::watch::state()));
-    // The running programs, read now (or a few seconds ago): the watch
-    // writes this every minute, so the bar's mark knows of a suspicious
-    // program while the window is closed.
-    checks.extend(status::programs_check(&crate::procs::latest()));
+    // The watch looks at the running programs every minute, so the bar's
+    // mark knows of a suspicious one while the window is closed.
+    checks.extend(status::programs_check(programs));
     Verdict::of(checks)
 }
 
@@ -183,10 +186,10 @@ fn latest(home: &Path, now: u64) -> Option<Latest> {
 /// What this Foil is doing, when it is the background watch.
 static BUSY: Mutex<Option<Option<String>>> = Mutex::new(None);
 
-fn compute(snap: &Snapshot) -> Status {
+fn compute(snap: &Snapshot, programs: &crate::procs::Report) -> Status {
     let report = scan::load_report();
     let now = scan::now();
-    let v = verdict(snap, report.as_ref());
+    let v = verdict(snap, report.as_ref(), programs);
     // The watch says what it is doing; any other Foil leaves that as the
     // watch last wrote it.
     let mine = BUSY.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -236,24 +239,67 @@ fn write(status: &Status) {
 
 /// Read the machine and write the file, when it has news.
 pub fn refresh() {
-    write(&compute(&crate::net::snapshot()));
+    write(&compute(&crate::net::snapshot(), &crate::procs::latest()));
 }
 
 /// The same, with a network reading already taken.
 pub fn refresh_with(snap: &Snapshot) {
-    write(&compute(snap));
+    write(&compute(snap, &crate::procs::latest()));
+    remember();
 }
 
-/// The background watch started or ended a check.
-pub fn refresh_busy(doing: Option<String>) {
+/// The file as `refresh_with` or `refresh_busy` left it: which one it is and
+/// when it was written.
+type Left = Option<(u64, i64, i64)>;
+static LEFT: Mutex<Left> = Mutex::new(None);
+
+fn left(path: &Path) -> Left {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.ino(), m.mtime(), m.mtime_nsec()))
+}
+
+fn remember() {
+    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = left(&path());
+}
+
+/// Whether nobody wrote the file since: what `was` left is still there.
+fn untouched(was: Left, path: &Path) -> bool {
+    was.is_some() && was == left(path)
+}
+
+/// The background watch starts: whatever an earlier one was doing when it
+/// ended, this one is not. Written with the first reading.
+pub fn forget_busy() {
+    *BUSY.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+}
+
+/// How old the network and the programs may be for `refresh_busy`: the
+/// watch reads them every minute.
+const OF_THE_MINUTE: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The background watch started or ended a check. That changes nothing about
+/// the network or the running programs: what `snap`, the last reading of the
+/// minute, says is still said, and only the files are news. Unless another
+/// Foil wrote the file since: then something was changed (a port blocked, a
+/// program marked as expected), and the machine is read afresh.
+pub fn refresh_busy(doing: Option<String>, snap: Option<&Snapshot>) {
     *BUSY.lock().unwrap_or_else(|e| e.into_inner()) = Some(doing);
-    refresh();
+    let was = *LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    match snap {
+        Some(snap) if untouched(was, &path()) => {
+            write(&compute(snap, &crate::procs::latest_within(OF_THE_MINUTE)));
+            remember();
+        }
+        // Not remembered: the reading of this minute stays too old.
+        _ => refresh(),
+    }
 }
 
 /// `foil --status [--json]`: the file's content, read afresh. Exit 0 when
 /// protected, 1 when something needs attention.
 pub fn cli(args: &[String]) -> std::process::ExitCode {
-    let status = compute(&crate::net::snapshot());
+    let status = compute(&crate::net::snapshot(), &crate::procs::latest());
     write(&status);
     // Often read by a script that wants one line of it (`| head -1`).
     if args.iter().any(|a| a == "--json") {
@@ -310,6 +356,19 @@ mod tests {
             checks.push(status::scan_check(None, 0));
         }
         Verdict::of(checks)
+    }
+
+    #[test]
+    fn a_status_another_foil_wrote_is_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("status.json");
+        assert!(!untouched(left(&p), &p), "there is none yet");
+        crate::expected::write_private(&p, b"{}").unwrap();
+        let mine = left(&p);
+        assert!(untouched(mine, &p));
+        assert!(!untouched(None, &p));
+        crate::expected::write_private(&p, b"{} ").unwrap();
+        assert!(!untouched(mine, &p));
     }
 
     #[test]

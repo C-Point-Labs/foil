@@ -72,6 +72,8 @@ const WATCHDOG_SECS: u64 = 300;
 /// How long the watch leaves a scanner alone after it first became usable:
 /// while Foil sets one up, its fast scanner is still loading.
 const SETTLE_SECS: u64 = 180;
+/// A check that lasts longer than this is shown in the bar while it runs.
+const TELL_AFTER: Duration = Duration::from_secs(1);
 
 // ------------------------------------------------------------------ state
 
@@ -1067,6 +1069,10 @@ struct Watcher {
     _pause: RefCell<Option<gio::FileMonitor>>,
     ticking: Cell<bool>,
     desk: RefCell<Option<Desk<Click>>>,
+    /// The network as read this minute.
+    network: RefCell<Option<crate::net::Snapshot>>,
+    /// How many checks were started.
+    checks: Cell<u64>,
     /// The ports open to the network at the last look.
     ports: RefCell<Option<BTreeSet<String>>>,
     /// The programs seen connected to the internet.
@@ -1161,6 +1167,8 @@ pub fn run() -> ExitCode {
         _pause: RefCell::new(None),
         ticking: Cell::new(false),
         desk: RefCell::new(None),
+        network: RefCell::new(None),
+        checks: Cell::new(0),
         ports: RefCell::new(None),
         outbound: RefCell::default(),
         history: RefCell::new(crate::history::History::open_default()),
@@ -1186,7 +1194,7 @@ pub fn run() -> ExitCode {
     let (folders, capped) = (w.monitors.borrow().len(), w.capped.get());
     activity::record(What::Watching { folders, capped });
     // Whatever an earlier watch was doing when it ended, this one is not.
-    crate::beacon::refresh_busy(None);
+    crate::beacon::forget_busy();
     w.minute();
 
     for signal in [2, 15] {
@@ -1718,11 +1726,24 @@ impl Watcher {
             })
             .unwrap_or_default();
         self.scanning.set(true);
-        crate::beacon::refresh_busy(Some(match &job {
+        let doing = match &job {
             Job::Arrived(_) => "Checking new files".to_string(),
             Job::Game(g) => format!("Checking {}", g.name),
             Job::Daily => "Scanning your folders".to_string(),
-        }));
+        };
+        // Most checks are one small file and over at once: only one that
+        // takes a while is worth telling the bar about.
+        let check = self.checks.get() + 1;
+        self.checks.set(check);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(TELL_AFTER, move || {
+            if let Some(w) = weak.upgrade()
+                && w.scanning.get()
+                && w.checks.get() == check
+            {
+                crate::beacon::refresh_busy(Some(doing), w.network.borrow().as_ref());
+            }
+        });
         let stop = self.stop.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1741,7 +1762,8 @@ impl Watcher {
                 w.stop.store(false, Ordering::Relaxed);
                 w.put_back(job);
             }
-            crate::beacon::refresh_busy(None);
+            crate::beacon::refresh_busy(None, w.network.borrow().as_ref());
+            crate::memory::give_back();
             if w.quitting.get() {
                 w.main.quit();
             } else {
@@ -1979,6 +2001,7 @@ impl Watcher {
         }
         self.arm();
         crate::beacon::refresh_with(&snap);
+        self.network.replace(Some(snap));
     }
 }
 

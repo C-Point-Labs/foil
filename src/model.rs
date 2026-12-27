@@ -355,6 +355,39 @@ pub struct Model {
     pub processes: crate::procs::Report,
 }
 
+impl Model {
+    /// Whether `new` shows the same as this one: nothing happened but that
+    /// time passed, and programs used a little more or less of the processor
+    /// and the memory. The window is drawn again for what happened; for the
+    /// clock, once a minute will do.
+    pub fn looks_like(&self, new: &Model) -> bool {
+        let still = |m: &Model| {
+            let mut m = m.clone();
+            m.now = 0;
+            m.signature_age_secs = m.signature_age_secs.map(|_| 0);
+            for peer in m.places.iter_mut().flat_map(|p| &mut p.peers) {
+                peer.seen_secs = 0;
+            }
+            for port in &mut m.open_ports {
+                port.open_for_secs = 0;
+            }
+            for scan in &mut m.timeline.scans {
+                scan.ago_secs = 0;
+            }
+            m.timeline.signature_updates.fill(0);
+            m.processes.time = 0;
+            for p in &mut m.processes.programs {
+                p.cpu = p.cpu.round();
+                p.memory_kb = 0;
+            }
+            // Listed by how busy they are, down to what nobody can see.
+            m.processes.programs.sort_by_key(|p| p.pid);
+            m
+        };
+        still(self) == still(new)
+    }
+}
+
 /// A finished scan of chosen folders, in the words of the record of what
 /// Foil did: they name what was scanned, where the totals of the folder
 /// list would claim more.
@@ -1230,6 +1263,42 @@ pub fn program_totals(places: &[Place], also: &[String]) -> Vec<ProgramTotal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_happens_has_the_window_drawn_again() {
+        let old = demo();
+        assert!(!old.processes.programs.is_empty() && !old.places.is_empty());
+        // Two seconds went by.
+        let mut new = old.clone();
+        new.now += 2;
+        new.processes.time += 2;
+        for s in &mut new.timeline.scans {
+            s.ago_secs += 2;
+        }
+        for p in &mut new.places[0].peers {
+            p.seen_secs += 2;
+        }
+        for p in &mut new.processes.programs {
+            p.cpu = p.cpu.round() + 0.2;
+            p.memory_kb += 512;
+        }
+        new.processes.programs.reverse();
+        let mut rounded = old.clone();
+        for p in &mut rounded.processes.programs {
+            p.cpu = p.cpu.round();
+        }
+        assert!(old != new && rounded.looks_like(&new));
+        // Something happened in them.
+        let mut busy = new.clone();
+        busy.processes.programs[0].cpu += 40.0;
+        assert!(!rounded.looks_like(&busy));
+        let mut gone = new.clone();
+        gone.places[0].connections += 1;
+        assert!(!rounded.looks_like(&gone));
+        let mut ended = new;
+        ended.processes.programs.pop();
+        assert!(!rounded.looks_like(&ended));
+    }
 
     #[test]
     fn scan_full_is_the_windows_scan_everything_again() {

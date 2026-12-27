@@ -197,6 +197,8 @@ pub struct App {
     /// Each read of the model is numbered; an older one never replaces a newer.
     reload_seq: Cell<u64>,
     applied_seq: Cell<u64>,
+    /// The minute (since 1970) the window was last brought up to date in.
+    shown_minute: Cell<u64>,
     /// The page the window was started on (`foil --show PAGE`), until the
     /// first model is read: only then is there something to show on it.
     start_page: RefCell<Option<String>>,
@@ -1842,7 +1844,15 @@ impl App {
             {
                 app.applied_seq.set(seq);
                 app.hold_scan(&mut m);
-                if *app.model.borrow() != m {
+                // What is picked shows its own numbers, to the second.
+                let minute = m.now / 60;
+                let same = app.sel.borrow().is_none()
+                    && app.shown_minute.get() == minute
+                    && app.model.borrow().looks_like(&m);
+                if same {
+                    app.model.replace(m);
+                } else if *app.model.borrow() != m {
+                    app.shown_minute.set(minute);
                     app.model.replace(m);
                     app.after_change();
                 }
@@ -3904,6 +3914,7 @@ fn app_with(variant: Option<String>) -> Rc<App> {
         reload_again: Cell::new(false),
         reload_seq: Cell::new(0),
         applied_seq: Cell::new(0),
+        shown_minute: Cell::new(0),
         start_page: RefCell::new(None),
         layout_key: RefCell::new(String::new()),
         scan_was_running: Cell::new(false),
@@ -5504,6 +5515,11 @@ fn keyboard(app: &Rc<App>, window: &adw::ApplicationWindow) {
             && w.is_active()
         {
             app.signed_in();
+            // What moves held still while another window was in front.
+            app.on_stage(|c| {
+                gtk::prelude::WidgetExt::queue_draw(c);
+                true
+            });
         }
     });
     let weak = Rc::downgrade(app);
@@ -5683,12 +5699,32 @@ fn poll(app: &Rc<App>) {
     }
     app.reload();
     let weak = Rc::downgrade(app);
-    let tick = Rc::new(Cell::new(0u32));
-    let seen = Rc::new(Cell::new(model::revision()));
-    let pending = Rc::new(Cell::new(false));
-    glib::timeout_add_local(Duration::from_millis(150), move || {
+    let state = Rc::new(Poll {
+        read: Cell::new(Instant::now()),
+        seen: Cell::new(model::revision()),
+        pending: Cell::new(false),
+    });
+    glib::timeout_add_local_once(POLL_SHOWN, move || poll_again(weak, state));
+}
+
+/// How often the window looks whether there is something to read: often
+/// enough on screen that nothing seems late, and seldom while nobody sees it.
+const POLL_SHOWN: Duration = Duration::from_millis(150);
+const POLL_HIDDEN: Duration = Duration::from_secs(1);
+
+struct Poll {
+    /// When the model was last read again.
+    read: Cell<Instant>,
+    /// The data layer's revision at the last look.
+    seen: Cell<u64>,
+    /// Something changed that a hidden window has not read yet.
+    pending: Cell<bool>,
+}
+
+fn poll_again(weak: std::rc::Weak<App>, state: Rc<Poll>) {
+    let next = {
         let Some(app) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
+            return;
         };
         let shown = app
             .w
@@ -5696,30 +5732,31 @@ fn poll(app: &Rc<App>) {
             .as_ref()
             .is_some_and(|w| w.window.is_visible() && !w.window.is_suspended());
         let running = matches!(app.model.borrow().scan, ScanState::Running { .. });
-        let n = tick.get().wrapping_add(1);
-        tick.set(n);
         let rev = model::revision();
-        let changed = rev != seen.get();
-        seen.set(rev);
+        let changed = state.seen.replace(rev) != rev;
+        let since = state.read.get().elapsed();
         // The agent's answer streams in: follow it closely. Otherwise a few
         // times a second is plenty.
         let asking = app.asking();
-        if shown && (changed || (running || asking) && n.is_multiple_of(2) || n.is_multiple_of(13))
-        {
-            app.reload();
-            pending.set(false);
-        } else if !shown {
+        state.pending.set(state.pending.get() || changed);
+        let due = if shown {
+            state.pending.get()
+                || (running || asking) && since >= 2 * POLL_SHOWN
+                || since >= 13 * POLL_SHOWN
+        } else {
             // Hidden: still follow the data layer, so a scan that ends or
-            // finds something can be told on the desktop; about once a
-            // second after a change, else every half minute.
-            pending.set(pending.get() || changed);
-            if pending.get() && n.is_multiple_of(7) || n.is_multiple_of(200) {
-                app.reload();
-                pending.set(false);
-            }
+            // finds something can be told on the desktop; within a second
+            // after a change, else every half minute.
+            state.pending.get() || since >= Duration::from_secs(30)
+        };
+        if due {
+            app.reload();
+            state.pending.set(false);
+            state.read.set(Instant::now());
         }
-        glib::ControlFlow::Continue
-    });
+        if shown { POLL_SHOWN } else { POLL_HIDDEN }
+    };
+    glib::timeout_add_local_once(next, move || poll_again(weak, state));
 }
 
 #[cfg(test)]
